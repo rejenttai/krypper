@@ -4,7 +4,7 @@ use super::model_catalog::{
     cache_path_for_user_settings, catalog_from_snapshot, load_catalog, refresh_user_catalog,
     CatalogOrigin,
 };
-use super::settings::user_settings_paths;
+use super::settings::{migrate_previous_user_settings, user_settings_paths};
 use std::ffi::OsString;
 use std::io::{self, Write};
 
@@ -65,6 +65,11 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
         index += 1;
     }
 
+    // Only the parser can tell help from a value consumed by --id or --provider.
+    if let Err(error) = migrate_previous_user_settings() {
+        writeln!(err, "rejentt: cannot migrate user settings: {error}")?;
+        return Ok(1);
+    }
     let settings = user_settings_paths();
     let cache_path = settings
         .as_ref()

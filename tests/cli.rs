@@ -321,6 +321,8 @@ fn workspace_commands_and_subcommand_help_do_not_require_settings_migration() {
         vec!["list", "--help"],
         vec!["task", "--help"],
         vec!["models", "--help"],
+        vec!["models", "--id", "--help", "-h"],
+        vec!["models", "--provider", "-h", "--help"],
         vec!["setup", "--help"],
     ] {
         let mut command = command(Some(workspace.path()), &args);
@@ -339,6 +341,22 @@ fn workspace_commands_and_subcommand_help_do_not_require_settings_migration() {
             stderr(&output)
         );
         assert!(!stderr(&output).contains("cannot migrate user settings"));
+    }
+}
+
+#[test]
+fn models_consumed_help_values_still_require_settings_migration() {
+    let workspace = TempDir::new();
+    for args in [["models", "--id", "--help"], ["models", "--provider", "-h"]] {
+        let mut command = command(Some(workspace.path()), &args);
+        let xdg = command._config_root.path().join("xdg-config");
+        fs::create_dir_all(xdg.join("krypper")).unwrap();
+        fs::create_dir_all(xdg.join("rejentt")).unwrap();
+
+        let output = command.output().expect("run offline models command");
+        assert_eq!(output.status.code(), Some(1), "{}", args.join(" "));
+        assert!(stderr(&output).contains("cannot migrate user settings"));
+        assert!(xdg.join("krypper").is_dir() && xdg.join("rejentt").is_dir());
     }
 }
 
