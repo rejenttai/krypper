@@ -2,13 +2,13 @@ name: CI completion signal
 
 on:
   workflow_run:
-    workflows: [Verify, MSRV, Coverage, CodeQL]
+    workflows: [Verify, MSRV, Coverage, CodeQL, Audit]
     types: [completed]
 
 permissions: {}
 
 concurrency:
-  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}
+  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.name == 'Audit' && 'audit' || 'ci' }}
   cancel-in-progress: false
 
 jobs:
@@ -43,6 +43,13 @@ jobs:
               "CodeQL": "github-advanced-security",
           }
 
+          FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
+
+          def terminal_outcome(conclusion):
+              if conclusion == "success":
+                  return "passed"
+              return "failed" if conclusion in FAILURES else "not-passed"
+
           def verdict(checks, head):
               exact = {}
               for check in checks:
@@ -51,8 +58,7 @@ jobs:
                           and check["app"]["slug"] == CHECKS[name]
                           and (name not in exact or check["id"] > exact[name]["id"])):
                       exact[name] = check
-              if any(c["status"] == "completed" and c["conclusion"] in
-                     {"failure", "timed_out", "action_required", "startup_failure"}
+              if any(c["status"] == "completed" and c["conclusion"] in FAILURES
                      for c in exact.values()):
                   return "failed"
               if (set(exact) == set(CHECKS) and all(c["status"] == "completed"
@@ -87,20 +93,31 @@ jobs:
               if len(matching) != 1:
                   return
               number = matching[0]
-              # The CodeQL check can appear shortly after its workflow completes.
-              for attempt in range(5):
-                  checks = call(f"/commits/{head}/check-runs?filter=latest&per_page=100")
-                  if checks["total_count"] > 100:
-                      return  # Do not use a partial or ambiguous result.
-                  outcome = verdict(checks["check_runs"], head)
-                  if outcome:
-                      break
-                  if attempt < 4:
-                      wait(8)
+              if run.get("name") == "Audit":
+                  # Audit is path-filtered. Report its own result without making
+                  # an absent Audit a permanent blocker for unrelated PRs.
+                  if (run.get("path") != ".github/workflows/audit.yml"
+                          or run.get("status") != "completed"
+                          or not run.get("conclusion")):
+                      return
+                  marker, label = "rejentt-audit-signal:v1", "Audit"
+                  outcome = terminal_outcome(run["conclusion"])
               else:
-                  return
-              body = (f"<!-- rejentt-ci-signal:v1 {head} {outcome} -->\n"
-                      f"CI: **{outcome}** for `{head[:7]}`. "
+                  marker, label = "rejentt-ci-signal:v1", "CI"
+                  # The CodeQL check can appear shortly after its workflow completes.
+                  for attempt in range(5):
+                      checks = call(f"/commits/{head}/check-runs?filter=latest&per_page=100")
+                      if checks["total_count"] > 100:
+                          return  # Do not use a partial or ambiguous result.
+                      outcome = verdict(checks["check_runs"], head)
+                      if outcome:
+                          break
+                      if attempt < 4:
+                          wait(8)
+                  else:
+                      return
+              body = (f"<!-- {marker} {head} {outcome} -->\n"
+                      f"{label}: **{outcome}** for `{head[:7]}`. "
                       "See the Checks tab for details.")
               path = f"/issues/{number}/comments"
               # The comment is a signal, not authority. Do not duplicate it.

@@ -53,6 +53,7 @@ static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct CredentialStore {
     values: BTreeMap<String, String>,
     key_reference: Option<String>,
+    legacy_cleanup_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -395,7 +396,15 @@ impl CredentialStore {
         Self {
             values: BTreeMap::new(),
             key_reference: None,
+            legacy_cleanup_deferred: false,
         }
+    }
+
+    pub(super) fn ensure_writable(&self) -> Result<(), CredentialStoreError> {
+        if self.legacy_cleanup_deferred {
+            return Err(CredentialStoreError::VaultUnavailable);
+        }
+        Ok(())
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&str> {
@@ -784,12 +793,22 @@ fn load_credentials_unlocked(
                     .write_document(path, &bytes)
                     .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
             }
-            key_store
-                .complete_identity_migration(&key_reference)
-                .map_err(|cause| map_vault_error(path, cause))?;
+            // The current key and authenticated envelope are committed. Retry
+            // an unavailable legacy namespace on the next successful read,
+            // without rewriting the envelope. Explicit deletion remains strict.
+            let legacy_cleanup_deferred =
+                match key_store.complete_identity_migration(&key_reference) {
+                    Ok(()) => false,
+                    Err(VaultError::Unavailable) => true,
+                    Err(cause) => {
+                        zeroize_values(&mut values);
+                        return Err(map_vault_error(path, cause));
+                    }
+                };
             Ok(Some(CredentialStore {
                 values,
                 key_reference: Some(key_reference),
+                legacy_cleanup_deferred,
             }))
         }
     }
@@ -817,6 +836,7 @@ pub(super) fn load_legacy_credentials(
         ExistingCredentialDocument::Legacy(values) => Ok(CredentialStore {
             values,
             key_reference: None,
+            legacy_cleanup_deferred: false,
         }),
         ExistingCredentialDocument::Encrypted(_) | ExistingCredentialDocument::Missing => {
             Err(CredentialStoreError::InvalidJson(path.to_owned()))
@@ -831,8 +851,10 @@ pub(super) fn ensure_shared_credentials_unchanged(
     expected: &CredentialStore,
     expected_legacy: bool,
 ) -> Result<(), CredentialStoreError> {
+    expected.ensure_writable()?;
     let unchanged = match load_credentials(path) {
         Ok(Some(current)) => {
+            current.ensure_writable()?;
             !expected_legacy
                 && current.key_reference == expected.key_reference
                 && current.values == expected.values
@@ -973,6 +995,50 @@ fn save_credentials_with_legacy_replacement(
     )
 }
 
+// Called only by setup under the provider settings lock. Keep the isolated
+// lock through preflight and migration. Other operations take one credential
+// lock at a time, including reset, which releases shared before isolated.
+pub(super) fn save_nvidia_with_approved_migration(
+    paths: &UserSettingsPaths,
+    shared: &mut CredentialStore,
+    isolated: &mut CredentialStore,
+) -> Result<(), String> {
+    save_nvidia_migration_using(paths, shared, isolated, &PrivateCredentialFileWriter)
+}
+
+fn save_nvidia_migration_using(
+    paths: &UserSettingsPaths,
+    shared: &mut CredentialStore,
+    isolated: &mut CredentialStore,
+    isolated_writer: &dyn CredentialFileWriter,
+) -> Result<(), String> {
+    let path = paths.nvidia_nim_credentials();
+    if isolated.get(NVIDIA_NIM_API_KEY).is_none() {
+        return Err(CredentialStoreError::InvalidValue(path).to_string());
+    }
+    validate_credential_values(&path, &isolated.values).map_err(|error| error.to_string())?;
+    let mut migrated = false;
+    save_credentials_with_precommit(
+        &path,
+        isolated,
+        &*credential_vault::default_master_key_store(),
+        isolated_writer,
+        false,
+        || {
+            save_credentials_after_approved_migration(&paths.credentials, shared)?;
+            migrated = true;
+            Ok(())
+        },
+    )
+    .map_err(|error| {
+        if migrated {
+            format!("Shared credential migration completed, but NVIDIA setup did not finish; check settings and retry: {error}")
+        } else {
+            error.to_string()
+        }
+    })
+}
+
 fn save_credentials_using(
     path: &Path,
     credentials: &mut CredentialStore,
@@ -980,6 +1046,27 @@ fn save_credentials_using(
     writer: &dyn CredentialFileWriter,
     allow_legacy_replacement: bool,
 ) -> Result<(), CredentialStoreError> {
+    save_credentials_with_precommit(
+        path,
+        credentials,
+        key_store,
+        writer,
+        allow_legacy_replacement,
+        || Ok(()),
+    )
+}
+
+fn save_credentials_with_precommit(
+    path: &Path,
+    credentials: &mut CredentialStore,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+    allow_legacy_replacement: bool,
+    before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
+) -> Result<(), CredentialStoreError> {
+    // A brief recovery at preflight cannot make a deferred snapshot
+    // writable. Require a fresh authenticated load with successful cleanup.
+    credentials.ensure_writable()?;
     let _lock = CredentialFileLock::acquire(path)?;
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
     let mut existing = inspect_existing_document(path, open_private_file)?;
@@ -1023,6 +1110,13 @@ fn save_credentials_using(
     if plaintext.as_slice().len() > MAX_CREDENTIAL_PLAINTEXT_BYTES {
         return Err(CredentialStoreError::TooLarge(path.to_owned()));
     }
+    // A read can defer legacy cleanup, but rotation must retire the old
+    // key in both namespaces. Refuse a known outage before journaling.
+    if let Some(reference) = old_key_reference.as_deref() {
+        key_store
+            .complete_identity_migration(reference)
+            .map_err(|cause| map_vault_error(path, cause))?;
+    }
     let new_key_reference = uuid::Uuid::new_v4().to_string();
     let new_key = credential_vault::create_key().map_err(|cause| map_vault_error(path, cause))?;
     let nonce = credential_vault::create_nonce().map_err(|cause| map_vault_error(path, cause))?;
@@ -1031,6 +1125,7 @@ fn save_credentials_using(
         old_key_reference: old_key_reference.clone(),
         new_key_reference: Some(new_key_reference.clone()),
     };
+    before_rotation()?;
     write_credential_journal(path, &journal, writer)?;
 
     if key_store
