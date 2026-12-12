@@ -45,6 +45,7 @@ fn command(cwd: Option<&Path>, args: &[&str]) -> TestCommand {
     // Keep every test independent of a configuration file on the machine that
     // runs it; tests that exercise configuration set their own path afterward.
     let isolated_config_root = TempDir::with_prefix("rejentt-cli-test-config-");
+    command.env_remove("KRYPPER_CONFIG");
     command.env(
         "REJENTT_CONFIG",
         isolated_config_root.path().join("config.toml"),
@@ -341,6 +342,34 @@ fn workspace_commands_and_subcommand_help_do_not_require_settings_migration() {
             stderr(&output)
         );
         assert!(!stderr(&output).contains("cannot migrate user settings"));
+    }
+}
+
+#[test]
+fn retired_config_launcher_only_blocks_commands_that_need_migration() {
+    let workspace = TempDir::new();
+    for (args, expected) in [
+        (vec!["list"], 0),
+        (vec!["models", "--help"], 0),
+        (vec!["models"], 1),
+    ] {
+        let mut cmd = command(Some(workspace.path()), &args);
+        let previous = cmd._config_root.path().join("xdg-config/krypper");
+        fs::create_dir_all(&previous).unwrap();
+        let explicit = previous.join("project-config.toml");
+        fs::write(&explicit, b"model = \"example\"\n").unwrap();
+        let output = cmd
+            .env_remove("REJENTT_CONFIG")
+            .env("KRYPPER_CONFIG", &explicit)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(expected), "{args:?}");
+        assert_eq!(
+            stderr(&output).contains("rename KRYPPER_CONFIG to REJENTT_CONFIG"),
+            expected != 0
+        );
+        assert_eq!(fs::read(explicit).unwrap(), b"model = \"example\"\n");
+        assert!(!previous.with_file_name("rejentt").try_exists().unwrap());
     }
 }
 

@@ -750,13 +750,19 @@ fn previous_explicit_config_override_keeps_its_file_and_location() {
     let previous = directory.path().join("project-config.toml");
     fs::write(&previous, b"provider = \"anthropic\"\nmodel = \"claude\"\n").unwrap();
 
-    let effective = migrate_previous_user_settings_from(
-        Some(xdg.clone().into_os_string()),
-        None,
-        Some(previous.clone().into_os_string()),
-        None,
-    )
-    .unwrap();
+    let base = Some(xdg.into_os_string());
+    let launcher = Some(previous.clone().into_os_string());
+    for current in [None, Some(std::ffi::OsString::new())] {
+        let error =
+            migrate_previous_user_settings_from(base.clone(), None, launcher.clone(), current)
+                .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error
+            .to_string()
+            .contains("rename KRYPPER_CONFIG to REJENTT_CONFIG"));
+        assert!(!error.to_string().contains("project-config.toml"));
+    }
+    let effective = migrate_previous_user_settings_from(base, None, None, launcher).unwrap();
 
     assert_eq!(effective.as_deref(), Some(previous.as_path()));
     assert_eq!(
@@ -790,7 +796,7 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
 }
 
 #[test]
-fn legacy_explicit_defaults_remain_distinct_from_user_defaults_on_retry() {
+fn renamed_config_override_remains_distinct_from_user_defaults_on_retry() {
     use crate::cli::config::{config_path, load_model_defaults};
 
     let directory = TempDir::new();
@@ -803,22 +809,29 @@ fn legacy_explicit_defaults_remain_distinct_from_user_defaults_on_retry() {
     fs::write(&explicit, project).unwrap();
     fs::write(previous.join("config.toml"), user).unwrap();
 
-    // A fresh process can receive the same original launcher setting after the move.
+    let base = Some(xdg.clone().into_os_string());
+    let launcher = Some(explicit.into_os_string());
+    let error = migrate_previous_user_settings_from(base.clone(), None, launcher.clone(), None)
+        .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(
+        fs::read(previous.join("profiles/project.toml")).unwrap(),
+        project
+    );
+    assert_eq!(fs::read(previous.join("config.toml")).unwrap(), user);
+    assert!(!xdg.join("rejentt").try_exists().unwrap());
+
+    // Rename only the launcher variable. The original path also works on retry.
     for _ in 0..2 {
-        let base = Some(xdg.clone().into_os_string());
-        let migrated = migrate_previous_user_settings_from(
-            base.clone(),
-            None,
-            Some(explicit.clone().into_os_string()),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+        let migrated =
+            migrate_previous_user_settings_from(base.clone(), None, None, launcher.clone())
+                .unwrap()
+                .unwrap();
         let selected = config_path(Some(migrated.into_os_string()), base.clone(), None)
             .unwrap()
             .unwrap();
         let defaults = load_model_defaults(&selected).unwrap().unwrap();
-        let ordinary = ordinary_config_path(base, None).unwrap();
+        let ordinary = ordinary_config_path(base.clone(), None).unwrap();
         assert_eq!(defaults.path, xdg.join("rejentt/profiles/project.toml"));
         assert_ne!(defaults.path, ordinary);
         assert_eq!(defaults.provider.as_deref(), Some("openai"));

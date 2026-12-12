@@ -1007,6 +1007,11 @@ flags ignore the saved model/provider pair but can still use saved credentials.
 `REJENTT_CONFIG` overrides the model defaults read by `task`; `rejentt setup`
 always writes to the ordinary per-user configuration directory.
 
+If your launcher still sets `KRYPPER_CONFIG`, rename it to `REJENTT_CONFIG`
+and keep the absolute path. A nonempty current setting takes precedence.
+With only the retired setting populated, commands that require settings
+migration stop before moving files rather than silently choosing defaults.
+
 ### Browse provider connections
 
 Run `rejentt providers` to browse the bundled provider directory without

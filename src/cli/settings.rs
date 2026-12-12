@@ -466,6 +466,15 @@ fn migrate_previous_user_settings_from(
     previous_config_override: Option<std::ffi::OsString>,
     current_config_override: Option<std::ffi::OsString>,
 ) -> io::Result<Option<PathBuf>> {
+    let current_override = current_config_override.filter(|value| !value.is_empty());
+    if current_override.is_none() && previous_config_override.is_some_and(|value| !value.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "rename KRYPPER_CONFIG to REJENTT_CONFIG and specify an absolute path; no settings were moved",
+        ));
+    }
+
     let canonical = ordinary_config_path(xdg_config_home.clone(), home.clone());
     let (previous_directory, canonical_directory) = if let Some(config_path) = canonical.as_deref()
     {
@@ -487,22 +496,7 @@ fn migrate_previous_user_settings_from(
         (None, None)
     };
 
-    let current_override = current_config_override.filter(|value| !value.is_empty());
-    let legacy_override = if current_override.is_none() {
-        previous_config_override.filter(|value| !value.is_empty())
-    } else {
-        None
-    };
-    if let Some(value) = legacy_override.as_ref() {
-        if !Path::new(value).is_absolute() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the previous explicit config path is relative; set REJENTT_CONFIG to an absolute path; no settings were moved",
-            ));
-        }
-    }
-    let selected_override = current_override.or(legacy_override);
-    let effective_override = selected_override.map(PathBuf::from).map(|path| {
+    let effective_override = current_override.map(PathBuf::from).map(|path| {
         match (
             previous_directory.as_deref(),
             canonical_directory.as_deref(),
