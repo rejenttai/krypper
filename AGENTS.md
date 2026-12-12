@@ -27,3 +27,18 @@ Apply to changed source, runtime, interfaces, tests, dependencies, documentation
 - **Documentation:** Flag material mismatches with implemented behavior and unsupported claims of readiness, safety, compatibility or completeness. Distinguish implemented, experimental, unavailable and proposed capabilities.
 
 Review changes proportionately to risk; do not expand the PR scope or expose non-public material in public artifacts.
+
+### Deep, evidence-based review procedure
+
+- Establish the exact base/head and scope. Inspect the whole diff and trace affected callers, state transitions, dependencies, contracts and relevant unchanged code; review all material paths, not just changed lines or failing CI. Apply depth proportionately to risk.
+- For consequential changes, explicitly consider normal and boundary inputs, invalid/untrusted inputs, authorization denials, partial failures, retries, cancellation, concurrent operations, resource lifetime and upgrade/recovery paths as applicable. Check cross-platform and downstream compatibility; seek counterexamples to assumptions.
+- Challenge test quality: check that fixtures actually reach the intended branch, assertions fail if the protection is removed, and mocks do not conceal real integration failures. Identify missing regression coverage. Verify claims against the exact revision; record material untested paths or unavailable evidence without inventing results.
+- Examine performance and maintainability where a concrete regression or future failure mechanism is supported. Do not impose arbitrary resource limits or prefer smaller code at the expense of useful behavior.
+- Report each distinct introduced, actionable finding, including substantiated P2/P3 defects, with severity, confidence/uncertainty, precise changed-line location when possible, causal mechanism, trigger, impact, focused remediation and regression test. Avoid duplicate comments, style-only noise and hypothetical defects without a credible path. Separate confirmed defects from questions and limitations; do not imply a clean review proves correctness.
+- Review independently of the implementing agent's summary. In review-only tasks do not modify code, change permissions, merge or deploy. Use existing authorized checks and tools; no new approval or merge gate is created. If the review interface supports a summary, state the reviewed revision, material scope and verification limits; otherwise use its native finding format.
+
+### Additional Product review focus
+
+- Follow the affected runtime path from CLI/TUI/App Server input through Core, Brain, Harness, Tools and actual effect boundaries. Check provider/streaming events, session/checkpoint compatibility, cancellation, backpressure and typed error propagation when relevant.
+- For migrations, inspect actual old and new storage/credential/permission contracts, conflict handling, concurrent upgrade and rollback/retry behavior. Check sandbox runner identity, lease/recovery records and fail-closed controls; never accept weakened validation or data loss as a rebranding fix.
+- Verify build/installer/release references, MSRV and relevant native platform behavior; preserve existing support limitations and license obligations.
