@@ -108,10 +108,11 @@ pub(super) fn create_key() -> Result<SecretBytes, VaultError> {
 }
 
 pub(super) fn create_nonce() -> Result<SecretBytes, VaultError> {
-    let mut nonce = SecretBytes::new(vec![0_u8; NONCE_BYTES]);
-    SystemRandom::new()
-        .fill(&mut nonce.0)
-        .map_err(|_| VaultError::RandomSourceUnavailable)?;
+    let mut bytes = ring::rand::generate::<[u8; NONCE_BYTES]>(&SystemRandom::new())
+        .map_err(|_| VaultError::RandomSourceUnavailable)?
+        .expose();
+    let nonce = SecretBytes::new(bytes.to_vec());
+    bytes.zeroize();
     Ok(nonce)
 }
 
