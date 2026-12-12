@@ -74,9 +74,10 @@ impl HostLease {
             _locks: locks,
             receipt: directory.join(CURRENT_RECEIPT_NAME),
         };
+        // Retire the compatibility record last, including during recovery.
         for receipt in [
-            directory.join(LEGACY_RECEIPT_NAME),
             directory.join(CURRENT_RECEIPT_NAME),
+            directory.join(LEGACY_RECEIPT_NAME),
         ] {
             lease.recover_previous_at(&receipt, &query_state)?;
         }
@@ -169,29 +170,41 @@ impl HostLease {
         if text.is_empty() {
             return Err(io::Error::other("cleanup receipt cannot be empty"));
         }
-        let directory = receipt_parent(&self.receipt)?;
-        let temporary = directory.join(format!(".rejentt-cargo-{}", Uuid::new_v4()));
-        let update = (|| -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(&temporary)?;
-            file.write_all(text.as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temporary, &self.receipt)
-        })();
-        if update.is_err() {
-            let _ = fs::remove_file(temporary);
-        }
-        update?;
-        File::open(directory)?.sync_all()
+        // Publish the compatibility copy first. Previous readers reject the
+        // current unit name and hold until a current reader verifies cleanup.
+        // Independent files preserve the single-link invariant of both readers.
+        record_at(
+            &receipt_parent(&self.receipt)?.join(LEGACY_RECEIPT_NAME),
+            text,
+        )?;
+        record_at(&self.receipt, text)
     }
 
     pub(super) fn clear_receipt(&mut self) -> io::Result<()> {
-        clear_receipt_at(&self.receipt)
+        clear_receipt_at(&self.receipt)?;
+        clear_receipt_at(&receipt_parent(&self.receipt)?.join(LEGACY_RECEIPT_NAME))
     }
+}
+
+fn record_at(receipt: &Path, text: &str) -> io::Result<()> {
+    let directory = receipt_parent(receipt)?;
+    let temporary = directory.join(format!(".rejentt-cargo-{}", Uuid::new_v4()));
+    let update = (|| -> io::Result<()> {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        fs::rename(&temporary, receipt)
+    })();
+    if update.is_err() {
+        let _ = fs::remove_file(temporary);
+    }
+    update?;
+    File::open(directory)?.sync_all()
 }
 
 fn acquire_lease_files(directory: &Path, uid: u32) -> Result<Vec<File>, HostLeaseError> {
@@ -417,6 +430,28 @@ mod recovery_state_tests {
             )),
             Err(HostLeaseError::CleanupUnconfirmed(_))
         ));
+    }
+
+    #[test]
+    fn current_lease_keeps_both_recovery_records_until_confirmed_cleanup() {
+        let directory = TempDirectory::new();
+        let current = directory.path().join(super::CURRENT_RECEIPT_NAME);
+        let previous = directory.path().join(LEGACY_RECEIPT_NAME);
+        let unit = format!("rejentt-test-{}.service", uuid::Uuid::new_v4().simple());
+        let mut lease = super::HostLease::acquire_in(directory.path(), |_| unreachable!()).unwrap();
+        for record in [
+            format!("{unit}\n"),
+            format!("{unit}\n/sys/fs/cgroup/{unit}\n"),
+        ] {
+            lease.record(&record).unwrap();
+            for path in [&current, &previous] {
+                assert_eq!(fs::read_to_string(path).unwrap(), record);
+                assert_eq!(fs::metadata(path).unwrap().nlink(), 1);
+            }
+        }
+        lease.clear_receipt().unwrap();
+        assert!(!current.try_exists().unwrap());
+        assert!(!previous.try_exists().unwrap());
     }
 
     #[test]
