@@ -610,3 +610,52 @@ fn task_history_rejects_invalid_input_and_non_regular_checkpoints() {
     assert!(non_regular.stdout.is_empty());
     assert!(stderr(&non_regular).contains("checkpoint must be a regular file"));
 }
+
+// Captured from d4002b75304bda6dd73dd1fa1a89c77255d39f5c with a synthetic
+// create + continue task and task-history --limit 1. Only the workspace
+// binding is replaced; never derive the old cursor from the current encoder.
+#[cfg(unix)]
+#[test]
+fn task_history_reads_a_pre_rename_v2_cursor_without_resuming() {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let dir = TempDir::new();
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let metadata = fs::metadata(&workspace).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(include_str!("pre_rename_checkpoint.json")).unwrap();
+    let task = &mut saved["tasks"][0];
+    task["workspace_path"] = serde_json::json!(workspace.as_os_str().as_bytes());
+    task["workspace_device"] = metadata.dev().into();
+    task["workspace_inode"] = metadata.ino().into();
+    let checkpoint = dir.path().join("checkpoint.json");
+    let original = serde_json::to_vec(&saved).unwrap();
+    fs::write(&checkpoint, &original).unwrap();
+    let sentinel = workspace.join("sample.txt");
+    fs::write(&sentinel, "changed").unwrap();
+
+    let output = run_with_input_allowing_early_close(
+        &workspace,
+        &[
+            "task-history",
+            checkpoint.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--after",
+            "Am13yxopLUQWsreYoxM6h3yPdZZBgxdM67aV_vF6aB49AAAAAAAAAAEAAAAAAAAAAX3WdRUnuiWpStnelraACog5SElvidLCr-G4iujaA4Cc",
+        ],
+        b"create must-not-exist.txt never\n",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["task_id"], saved["tasks"][0]["id"]);
+    assert_eq!(page["lifecycle"][0]["position"], 2);
+    assert_eq!(page["lifecycle"][0]["kind"], "turn_created");
+    assert_eq!(page["activity"][0]["position"], 2);
+    assert_eq!(page["activity"][0]["kind"], "continued");
+    assert_eq!(fs::read(&checkpoint).unwrap(), original);
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "changed");
+    assert!(!workspace.join("must-not-exist.txt").exists());
+}
