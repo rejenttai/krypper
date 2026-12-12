@@ -9,6 +9,18 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 
 pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
+    run_with_cache_path(args, out, err, || {
+        migrate_previous_user_settings()?;
+        Ok(user_settings_paths().map(|paths| cache_path_for_user_settings(&paths.model)))
+    })
+}
+
+fn run_with_cache_path(
+    args: &[OsString],
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+    resolve_cache_path: impl FnOnce() -> io::Result<Option<std::path::PathBuf>>,
+) -> io::Result<i32> {
     let mut provider: Option<&str> = None;
     let mut id: Option<&str> = None;
     let mut json = false;
@@ -66,14 +78,13 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
     }
 
     // Only the parser can tell help from a value consumed by --id or --provider.
-    if let Err(error) = migrate_previous_user_settings() {
-        writeln!(err, "rejentt: cannot migrate user settings: {error}")?;
-        return Ok(1);
-    }
-    let settings = user_settings_paths();
-    let cache_path = settings
-        .as_ref()
-        .map(|paths| cache_path_for_user_settings(&paths.model));
+    let cache_path = match resolve_cache_path() {
+        Ok(path) => path,
+        Err(error) => {
+            writeln!(err, "rejentt: cannot migrate user settings: {error}")?;
+            return Ok(1);
+        }
+    };
     let loaded = if refresh {
         let Some(cache_path) = cache_path.as_deref() else {
             return usage(
@@ -424,17 +435,30 @@ fn usage(err: &mut dyn Write, message: &str) -> io::Result<i32> {
 mod tests {
     use super::*;
 
+    fn run_bundled(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
+        run_with_cache_path(args, out, err, || Ok(None))
+    }
+
     #[test]
     fn help_and_invalid_args() {
         let mut out = Vec::new();
         let mut err = Vec::new();
         assert_eq!(
-            run(&[OsString::from("--help")], &mut out, &mut err).unwrap(),
+            run_with_cache_path(&[OsString::from("--help")], &mut out, &mut err, || panic!(
+                "unexpected settings access"
+            ))
+            .unwrap(),
             0
         );
         assert!(String::from_utf8(out).unwrap().contains("offline"));
         assert_eq!(
-            run(&[OsString::from("--bogus")], &mut Vec::new(), &mut err).unwrap(),
+            run_with_cache_path(
+                &[OsString::from("--bogus")],
+                &mut Vec::new(),
+                &mut err,
+                || panic!("unexpected settings access")
+            )
+            .unwrap(),
             2
         );
     }
@@ -443,7 +467,7 @@ mod tests {
     fn unknown_model_is_empty_not_an_error() {
         let mut out = Vec::new();
         assert_eq!(
-            run(
+            run_bundled(
                 &[
                     OsString::from("--id"),
                     OsString::from("__unknown__"),
@@ -463,7 +487,7 @@ mod tests {
         fn models_for(provider: &str) -> Vec<serde_json::Value> {
             let mut out = Vec::new();
             assert_eq!(
-                run(
+                run_bundled(
                     &[
                         OsString::from("--provider"),
                         OsString::from(provider),
@@ -500,7 +524,7 @@ mod tests {
     fn human_output_groups_models_by_provider_and_shows_catalog_details() {
         let mut output = Vec::new();
         assert_eq!(
-            run(
+            run_bundled(
                 &[
                     OsString::from("--provider"),
                     OsString::from("cloudflare-ai-gateway"),
@@ -557,7 +581,7 @@ mod tests {
     fn provenance_output_is_opt_in_and_keeps_plain_json_array_contract() {
         let mut output = Vec::new();
         assert_eq!(
-            run(&[OsString::from("--json")], &mut output, &mut Vec::new()).unwrap(),
+            run_bundled(&[OsString::from("--json")], &mut output, &mut Vec::new()).unwrap(),
             0
         );
         let plain: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
@@ -565,7 +589,7 @@ mod tests {
 
         output.clear();
         assert_eq!(
-            run(
+            run_bundled(
                 &[OsString::from("--json"), OsString::from("--provenance")],
                 &mut output,
                 &mut Vec::new()
