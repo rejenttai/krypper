@@ -999,6 +999,11 @@ prompt in `rejentt setup`; replacement is atomic, while old backups and
 filesystem snapshots are outside Rejentt's control. Credentials are never
 written to the project workspace, printed, or logged.
 
+After the current vault key and encrypted file are in place, a temporary
+failure to remove the previous key copy does not block access. The old copy
+may remain until a later successful read retries cleanup. Explicit credential
+removal and reset still require deletion from both vault namespaces.
+
 Environment variables override each matching saved credential. A set but
 invalid environment value does not fall back to the saved value. `--no-config`
 ignores saved model defaults and saved credentials for one run; provider

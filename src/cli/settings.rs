@@ -784,9 +784,16 @@ fn load_credentials_unlocked(
                     .write_document(path, &bytes)
                     .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
             }
-            key_store
-                .complete_identity_migration(&key_reference)
-                .map_err(|cause| map_vault_error(path, cause))?;
+            // The current key and authenticated envelope are committed. Retry
+            // an unavailable legacy namespace on the next successful read,
+            // without rewriting the envelope. Explicit deletion remains strict.
+            match key_store.complete_identity_migration(&key_reference) {
+                Ok(()) | Err(VaultError::Unavailable) => {}
+                Err(cause) => {
+                    zeroize_values(&mut values);
+                    return Err(map_vault_error(path, cause));
+                }
+            }
             Ok(Some(CredentialStore {
                 values,
                 key_reference: Some(key_reference),

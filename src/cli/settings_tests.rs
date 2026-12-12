@@ -9,6 +9,7 @@ use std::sync::Mutex;
 struct TestKeyStore {
     keys: Mutex<HashMap<String, Vec<u8>>>,
     locked: bool,
+    retry_cleanup: Option<Mutex<usize>>,
 }
 
 impl TestKeyStore {
@@ -40,6 +41,18 @@ impl MasterKeyStore for TestKeyStore {
             .cloned()
             .map(SecretBytes::new)
             .ok_or(VaultError::MissingKey)
+    }
+
+    fn complete_identity_migration(&self, key_reference: &str) -> Result<(), VaultError> {
+        if let Some(attempts) = &self.retry_cleanup {
+            assert!(self.keys.lock().unwrap().contains_key(key_reference));
+            let mut attempts = attempts.lock().unwrap();
+            *attempts += 1;
+            if *attempts == 1 {
+                return Err(VaultError::Unavailable);
+            }
+        }
+        Ok(())
     }
 
     fn delete(&self, key_reference: &str) -> Result<(), VaultError> {
@@ -1027,7 +1040,12 @@ fn saved_credentials_round_trip_and_error_without_secret_disclosure() {
 fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() {
     let directory = TempDir::new();
     let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
-    let key_store = TestKeyStore::default();
+    let key_store = TestKeyStore {
+        retry_cleanup: Some(Mutex::new(0)),
+        keys: Mutex::new(HashMap::new()),
+        locked: false,
+    };
+    let attempts = || *key_store.retry_cleanup.as_ref().unwrap().lock().unwrap();
     let writer = PrivateCredentialFileWriter;
     let key_reference = uuid::Uuid::new_v4().to_string();
     let key = [47_u8; 32];
@@ -1063,6 +1081,7 @@ fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() 
         interrupted,
         CredentialStoreError::TransactionInterrupted(_)
     ));
+    assert_eq!(attempts(), 0);
     assert_eq!(fs::read(&path).unwrap(), old_bytes);
     assert_eq!(key_store.retrieve(&key_reference).unwrap().as_slice(), key);
 
@@ -1074,6 +1093,7 @@ fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() 
         loaded.get("REJENTT_PROVIDER_MY_WORKER_API_KEY"),
         Some("profile-secret")
     );
+    assert_eq!(attempts(), 1);
     let migrated = CredentialsEnvelope::parse(&fs::read(&path).unwrap()).unwrap();
     assert!(!migrated.needs_identity_migration());
     let migrated_key = key_store.retrieve(&key_reference).unwrap();
@@ -1104,6 +1124,7 @@ fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() 
     let selected = crate::cli::provider_profiles::credential_name("my-worker");
     assert_eq!(reopened.get(&selected), Some("profile-secret"));
     assert_eq!(reopened.get("OPENAI_API_KEY"), Some("existing-secret"));
+    assert_eq!(attempts(), 2);
     assert_eq!(fs::read(&path).unwrap(), committed);
     assert_eq!(key_store.key_count(), 1);
 }
@@ -1222,6 +1243,7 @@ fn unavailable_or_missing_vault_key_never_falls_back_to_plaintext() {
     let locked_store = TestKeyStore {
         keys: Mutex::new(HashMap::new()),
         locked: true,
+        retry_cleanup: None,
     };
     let locked = credential_error(load_credentials_using(
         &path,

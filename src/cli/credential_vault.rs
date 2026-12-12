@@ -405,6 +405,66 @@ mod tests {
         current.delete(&reference).unwrap();
     }
 
+    struct UnavailableStore {
+        missing_on_read: bool,
+    }
+
+    impl MasterKeyStore for UnavailableStore {
+        fn store(&self, _: &str, _: &[u8]) -> Result<(), VaultError> {
+            assert!(
+                self.missing_on_read,
+                "unavailable reads must not trigger a copy"
+            );
+            Err(VaultError::Unavailable)
+        }
+
+        fn retrieve(&self, _: &str) -> Result<SecretBytes, VaultError> {
+            if self.missing_on_read {
+                Err(VaultError::MissingKey)
+            } else {
+                Err(VaultError::Unavailable)
+            }
+        }
+
+        fn delete(&self, _: &str) -> Result<(), VaultError> {
+            Err(VaultError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn unavailable_current_read_or_copy_never_returns_the_legacy_key() {
+        let legacy = TestMasterKeyStore { service: "legacy" };
+        let reference = uuid::Uuid::new_v4().to_string();
+        legacy.store(&reference, &[37; KEY_BYTES]).unwrap();
+        for missing_on_read in [false, true] {
+            let current = UnavailableStore { missing_on_read };
+            assert!(matches!(
+                retrieve_with_legacy(&current, &legacy, &reference),
+                Err(VaultError::Unavailable)
+            ));
+            assert!(legacy.retrieve(&reference).is_ok());
+        }
+        legacy.delete(&reference).unwrap();
+    }
+
+    #[test]
+    fn explicit_deletion_reports_unavailable_legacy_namespace() {
+        let current = TestMasterKeyStore { service: "current" };
+        let legacy = UnavailableStore {
+            missing_on_read: false,
+        };
+        let reference = uuid::Uuid::new_v4().to_string();
+        current.store(&reference, &[37; KEY_BYTES]).unwrap();
+        assert!(matches!(
+            delete_from_both(&current, &legacy, &reference),
+            Err(VaultError::Unavailable)
+        ));
+        assert!(matches!(
+            current.retrieve(&reference),
+            Err(VaultError::MissingKey)
+        ));
+    }
+
     #[test]
     fn credential_key_deletion_cleans_both_namespaces() {
         let current = TestMasterKeyStore { service: "current" };
