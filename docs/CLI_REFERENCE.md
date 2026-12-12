@@ -1029,11 +1029,13 @@ by a secure environment, use `--provider nvidia_nim --model <model-id>`.
 Browse the bundled NVIDIA records with `rejentt providers --provider nvidia`.
 The underscore in the built-in selector keeps any existing custom profile
 called `nvidia` distinct; its credentials and destination are unchanged.
-When saved by setup, the built-in key uses a separate encrypted credential
-file so older builds released under the Rejentt name can still read their
-original credentials. Use the current build's `rejentt setup --reset` to
-remove both stores; an older build does not know about the NVIDIA NIM
-credential file. Reset attempts key
+Setup saves the built-in NVIDIA NIM key in an encrypted file separate from
+the shared provider credentials. If migration moves the per-user settings
+directory, an older build that looks in the previous location will not find
+the moved credentials. Rolling back the binary alone does not restore them.
+
+Use the current build's `rejentt setup --reset` to remove both stores.
+Reset attempts key
 removal in both stores before deleting unrelated settings. If Rejentt cannot
 establish its private setup/reset lock, reset stops without deleting settings
 or credentials. Resolve the reported lock error before retrying; do not remove
