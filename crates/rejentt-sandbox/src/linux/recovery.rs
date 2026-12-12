@@ -456,20 +456,26 @@ mod recovery_state_tests {
 
     #[test]
     fn previous_receipt_blocks_acquisition_until_the_unit_stops() {
-        let directory = TempDirectory::new();
-        let receipt = directory.path().join("krypper-offline-cargo.receipt");
-        let unit = format!("krypper-test-{}.service", uuid::Uuid::new_v4());
-        let contents = format!("{unit}\n");
-        fs::write(&receipt, &contents).unwrap();
-
         for state in ["active", "inactive"] {
+            // A concurrent fork can briefly inherit an open flock descriptor
+            // before exec closes it. Use independent leases for the two states
+            // so this test does not depend on immediate lock reacquisition.
+            let directory = TempDirectory::new();
+            let receipt = directory.path().join(LEGACY_RECEIPT_NAME);
+            let unit = format!("krypper-test-{}.service", uuid::Uuid::new_v4());
+            let contents = format!("{unit}\n");
+            fs::write(&receipt, &contents).unwrap();
             let queried = std::cell::Cell::new(false);
             let result = super::HostLease::acquire_in(directory.path(), |name| {
                 assert_eq!(name, unit);
                 queried.set(true);
                 Ok(format!("LoadState=loaded\nActiveState={state}\n"))
             });
-            assert!(queried.get());
+            assert!(
+                queried.get(),
+                "state {state}: recovery did not query the unit; error: {:?}",
+                result.as_ref().err()
+            );
             if state == "active" {
                 assert!(matches!(result, Err(HostLeaseError::CleanupUnconfirmed(_))));
                 assert_eq!(fs::read_to_string(&receipt).unwrap(), contents);
