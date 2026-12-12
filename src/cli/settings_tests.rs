@@ -982,6 +982,22 @@ fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() 
             ),
         ])
     );
+
+    // Reopening an already migrated store must not require another write.
+    let committed = fs::read(&path).unwrap();
+    let reopened = load_credentials_using(
+        &path,
+        &key_store,
+        open_private_file,
+        &FailBeforeCredentialReplace,
+    )
+    .unwrap()
+    .unwrap();
+    let selected = crate::cli::provider_profiles::credential_name("my-worker");
+    assert_eq!(reopened.get(&selected), Some("profile-secret"));
+    assert_eq!(reopened.get("OPENAI_API_KEY"), Some("existing-secret"));
+    assert_eq!(fs::read(&path).unwrap(), committed);
+    assert_eq!(key_store.key_count(), 1);
 }
 
 #[test]
