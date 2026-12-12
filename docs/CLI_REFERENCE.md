@@ -1002,7 +1002,9 @@ written to the project workspace, printed, or logged.
 After the current vault key and encrypted file are in place, a temporary
 failure to remove the previous key copy does not block access. The old copy
 may remain until a later read completes cleanup. Credentials loaded while
-cleanup is deferred are read-only. Once the vault recovers, run `rejentt setup`
+cleanup is deferred are read-only. NVIDIA NIM setup also requires the shared
+store to be writable, even though its key is saved separately.
+Once the vault recovers, run `rejentt setup`
 again to reload them before saving. An outage during a write can still require
 transaction recovery when the vault is available again. Explicit credential
 removal and reset still require deletion from both vault namespaces.

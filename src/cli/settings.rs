@@ -400,6 +400,13 @@ impl CredentialStore {
         }
     }
 
+    pub(super) fn ensure_writable(&self) -> Result<(), CredentialStoreError> {
+        if self.legacy_cleanup_deferred {
+            return Err(CredentialStoreError::VaultUnavailable);
+        }
+        Ok(())
+    }
+
     pub(super) fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
     }
@@ -844,8 +851,10 @@ pub(super) fn ensure_shared_credentials_unchanged(
     expected: &CredentialStore,
     expected_legacy: bool,
 ) -> Result<(), CredentialStoreError> {
+    expected.ensure_writable()?;
     let unchanged = match load_credentials(path) {
         Ok(Some(current)) => {
+            current.ensure_writable()?;
             !expected_legacy
                 && current.key_reference == expected.key_reference
                 && current.values == expected.values
@@ -995,9 +1004,7 @@ fn save_credentials_using(
 ) -> Result<(), CredentialStoreError> {
     // A brief recovery at preflight cannot make a deferred snapshot
     // writable. Require a fresh authenticated load with successful cleanup.
-    if credentials.legacy_cleanup_deferred {
-        return Err(CredentialStoreError::VaultUnavailable);
-    }
+    credentials.ensure_writable()?;
     let _lock = CredentialFileLock::acquire(path)?;
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
     let mut existing = inspect_existing_document(path, open_private_file)?;

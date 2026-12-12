@@ -529,6 +529,77 @@ fn setup_status_preserves_writer_errors() {
 }
 
 #[test]
+fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
+    use crate::cli::credential_vault::{defer_next_cleanup_for, CredentialsEnvelope};
+
+    for (shared, at_commit) in [(true, false), (false, false), (true, true), (false, true)] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = settings_paths(&directory);
+        let isolated = paths.nvidia_nim_credentials();
+        for (path, name) in [
+            (&paths.credentials, "OPENAI_API_KEY"),
+            (&isolated, NVIDIA_NIM_API_KEY),
+        ] {
+            let mut store = CredentialStore::empty();
+            store.insert(name, "synthetic-existing-key".to_owned());
+            save_credentials(path, &mut store).unwrap();
+        }
+        let before = fs::read(&paths.credentials).unwrap();
+        let nim_before = fs::read(&isolated).unwrap();
+        let envelope =
+            CredentialsEnvelope::parse(if shared { &before } else { &nim_before }).unwrap();
+        if !at_commit {
+            defer_next_cleanup_for(envelope.key_reference());
+        }
+
+        let mut input =
+            &b"y\nNVIDIA NIM\nnvidia/nemotron-3-nano-omni-30b-a3b-reasoning\ny\nn\n"[..];
+        let mut error = Vec::new();
+        let mut collected = false;
+        let result = configure_with_credentials(
+            &paths,
+            &mut input,
+            &mut Vec::new(),
+            &mut error,
+            |_, _, _, selected| {
+                collected = true;
+                selected.insert(NVIDIA_NIM_API_KEY, "synthetic-replacement".to_owned());
+                defer_next_cleanup_for(envelope.key_reference());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(collected, at_commit);
+        assert_eq!(result, 2);
+        assert!(String::from_utf8_lossy(&error).contains("vault is unavailable"));
+        assert!(!paths.model.try_exists().unwrap());
+        assert_eq!(fs::read(&paths.credentials).unwrap(), before);
+        assert_eq!(fs::read(&isolated).unwrap(), nim_before);
+        for path in [&paths.credentials, &isolated] {
+            assert!(!path
+                .with_file_name("credentials.json.pending")
+                .try_exists()
+                .unwrap());
+        }
+        assert_eq!(
+            load_credentials(&paths.credentials)
+                .unwrap()
+                .unwrap()
+                .get("OPENAI_API_KEY"),
+            Some("synthetic-existing-key")
+        );
+        assert_eq!(
+            load_credentials(&isolated)
+                .unwrap()
+                .unwrap()
+                .get(NVIDIA_NIM_API_KEY),
+            Some("synthetic-existing-key")
+        );
+        super::super::settings::remove_settings(&paths).unwrap();
+    }
+}
+
+#[test]
 fn nvidia_builtin_setup_preserves_the_original_encrypted_credential_generation() {
     let directory = crate::test_support::TempDir::new();
     let paths = settings_paths(&directory);
