@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
 import stat
 import tempfile
@@ -90,14 +91,14 @@ class WorkspaceSkillMigrationTests(unittest.TestCase):
         source = self.previous / "review.json"
         original = self.manifest()
         source.write_bytes(original)
-        rename = MIGRATOR._rename_directory_no_replace
+        rename = MIGRATOR._rename_no_replace
 
         def create_destination_then_rename(origin, destination):
             destination.mkdir(parents=True)
             return rename(origin, destination)
 
         with patch.object(
-            MIGRATOR, "_rename_directory_no_replace", side_effect=create_destination_then_rename
+            MIGRATOR, "_rename_no_replace", side_effect=create_destination_then_rename
         ):
             with self.assertRaises(MIGRATOR.MigrationError):
                 MIGRATOR.migrate(self.workspace, apply=True)
@@ -125,6 +126,100 @@ class WorkspaceSkillMigrationTests(unittest.TestCase):
             json.loads((self.canonical / "review.json").read_bytes())["schema"],
             "rejentt-skill/v1",
         )
+
+    def test_save_after_pending_read_survives_canonical_retry(self):
+        self.canonical.parent.mkdir()
+        self.previous.rename(self.canonical)
+        target = self.canonical / "review.json"
+        target.write_bytes(self.manifest())
+        edited = self.manifest(instructions="Updated in editor")
+        replace = MIGRATOR._replace_manifest
+
+        def save_then_replace(path, expected, contents):
+            path.write_bytes(edited)
+            replace(path, expected, contents)
+
+        with patch.object(MIGRATOR, "_replace_manifest", side_effect=save_then_replace):
+            with self.assertRaises(MIGRATOR.MigrationError):
+                MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
+        self.assertEqual(json.loads(target.read_bytes())["instructions"], "Updated in editor")
+        self.assertEqual((self.canonical / "review.json.rejentt-original").read_bytes(), edited)
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (0, False))
+
+    def test_concurrent_publish_keeps_both_versions_and_closes_stage(self):
+        (self.previous / "review.json").write_bytes(self.manifest())
+        target = self.canonical / "review.json"
+        edited = self.manifest(instructions="Saved during publish")
+        rename = MIGRATOR._rename_no_replace
+        make = tempfile.mkstemp
+        descriptors = []
+
+        def remember_stage(*args, **kwargs):
+            fd, name = make(*args, **kwargs)
+            descriptors.append(fd)
+            return fd, name
+
+        def concurrent_save(origin, destination):
+            if destination == target and origin.name.startswith(".rejentt-manifest-"):
+                with self.assertRaises(OSError):
+                    os.fstat(descriptors[0])
+                target.write_bytes(edited)
+            rename(origin, destination)
+
+        with patch.object(tempfile, "mkstemp", side_effect=remember_stage), patch.object(
+            MIGRATOR, "_rename_no_replace", side_effect=concurrent_save
+        ):
+            with self.assertRaisesRegex(MIGRATOR.MigrationError, "both preserved"):
+                MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual(target.read_bytes(), edited)
+        self.assertEqual((self.canonical / "review.json.rejentt-original").read_bytes(), self.manifest())
+
+    def test_interruption_leaves_recoverable_original_and_requires_recovery(self):
+        (self.previous / "review.json").write_bytes(self.manifest())
+        target = self.canonical / "review.json"
+        rename = MIGRATOR._rename_no_replace
+
+        def interrupt(origin, destination):
+            if destination == target:
+                raise KeyboardInterrupt
+            rename(origin, destination)
+
+        with patch.object(MIGRATOR, "_rename_no_replace", side_effect=interrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                MIGRATOR.migrate(self.workspace, apply=True)
+        with self.assertRaisesRegex(MIGRATOR.MigrationError, "restore"):
+            MIGRATOR.migrate(self.workspace, apply=True)
+        backup = self.canonical / "review.json.rejentt-original"
+        self.assertEqual(backup.read_bytes(), self.manifest())
+        backup.rename(target)
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
+
+    def test_rename_syncs_both_parents_and_workspace_even_without_manifests(self):
+        synced = []
+        with patch.object(MIGRATOR, "_sync_directory", side_effect=synced.append):
+            MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual(synced, [
+            self.canonical.parent.resolve(), self.previous.parent.resolve(),
+            self.workspace.resolve(), self.workspace.resolve(),
+        ])
+
+    def test_sync_failure_propagates_and_retry_can_finish(self):
+        (self.previous / "review.json").write_bytes(self.manifest())
+        with patch.object(MIGRATOR, "_sync_directory", side_effect=OSError("sync failed")):
+            with self.assertRaisesRegex(OSError, "sync failed"):
+                MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual((self.canonical / "review.json").read_bytes(), self.manifest())
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
+
+    def test_existing_backup_and_manifest_are_not_overwritten(self):
+        (self.previous / "review.json").write_bytes(self.manifest())
+        (self.previous / "review.json.rejentt-original").write_bytes(b"earlier edit")
+        with self.assertRaisesRegex(MIGRATOR.MigrationError, "existing backup"):
+            MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual((self.canonical / "review.json").read_bytes(), self.manifest())
+        self.assertEqual((self.canonical / "review.json.rejentt-original").read_bytes(), b"earlier edit")
 
     def test_canonical_collision_preserves_both_directories(self):
         source = self.previous / "review.json"

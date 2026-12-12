@@ -19,6 +19,7 @@ PREVIOUS_DIRECTORY = Path(".krypper/skills")
 CANONICAL_DIRECTORY = Path(".rejentt/skills")
 PREVIOUS_SCHEMA = "krypper-skill/v1"
 CANONICAL_SCHEMA = "rejentt-skill/v1"
+BACKUP_SUFFIX = ".rejentt-original"
 
 
 class MigrationError(Exception):
@@ -47,7 +48,15 @@ def _entry_paths(root: Path) -> set[Path]:
 
 def _manifest_paths(root: Path) -> list[Path]:
     manifests = []
-    for relative in sorted(path for path in _entry_paths(root) if path.suffix == ".json"):
+    entries = _entry_paths(root)
+    for relative in sorted(entries):
+        if relative.name.endswith(".json" + BACKUP_SUFFIX):
+            target = relative.with_suffix("")
+            if target not in entries:
+                raise MigrationError(
+                    f"interrupted update: restore {relative} to {target} before retrying"
+                )
+    for relative in sorted(path for path in entries if path.suffix == ".json"):
         path = root / relative
         mode = path.lstat().st_mode
         if not stat.S_ISREG(mode):
@@ -153,13 +162,15 @@ def _sync_directory(path: Path) -> None:
         os.close(descriptor)
 
 
-def _replace_manifest(path: Path, contents: bytes) -> None:
+def _replace_manifest(path: Path, expected: bytes, contents: bytes) -> None:
     original = path.stat(follow_symlinks=False)
+    backup = path.with_name(path.name + BACKUP_SUFFIX)
+    if not stat.S_ISREG(original.st_mode) or original.st_nlink != 1:
+        raise MigrationError(f"manifest changed before migration: {path}")
     descriptor, temporary_name = tempfile.mkstemp(
         prefix=".rejentt-manifest-", dir=path.parent
     )
     temporary = Path(temporary_name)
-    source_mode = stat.S_IMODE(original.st_mode)
     try:
         with os.fdopen(descriptor, "wb", closefd=False) as staged:
             staged.write(contents)
@@ -179,20 +190,36 @@ def _replace_manifest(path: Path, contents: bytes) -> None:
             )
         os.fsync(descriptor)
 
-        if os.name == "nt" and not source_mode & stat.S_IWRITE:
-            os.chmod(path, source_mode | stat.S_IWRITE)
+        # Windows cannot rename the stage while mkstemp still holds it open.
+        closing, descriptor = descriptor, None
+        os.close(closing)
+
+        # Claim the actual directory entry, preserving it even if a writer
+        # still holds an open handle. Never replace an editor's new file.
         try:
-            os.replace(temporary, path)
-        except OSError:
-            if os.name == "nt" and not source_mode & stat.S_IWRITE:
-                os.chmod(path, source_mode)
+            _rename_no_replace(path, backup)
+        except FileExistsError as error:
+            raise MigrationError(
+                f"compare {path} and existing backup {backup} before retrying"
+            ) from error
+        try:
+            _sync_directory(path.parent)
+            claimed = backup.lstat()
+            if (
+                not stat.S_ISREG(claimed.st_mode)
+                or claimed.st_nlink != 1
+                or not os.path.samestat(original, claimed)
+                or backup.read_bytes() != expected
+            ):
+                raise MigrationError(f"manifest changed; retry migration: {path}")
+            _rename_no_replace(temporary, path)
+        except (OSError, MigrationError) as error:
+            _restore_original(backup, path, error)
             raise
         _sync_directory(path.parent)
     finally:
-        try:
+        if descriptor is not None:
             os.close(descriptor)
-        except OSError:
-            pass
         try:
             if os.name == "nt" and temporary.exists():
                 temporary.chmod(stat.S_IMODE(temporary.stat().st_mode) | stat.S_IWRITE)
@@ -201,7 +228,17 @@ def _replace_manifest(path: Path, contents: bytes) -> None:
             pass
 
 
-def _rename_directory_no_replace(source: Path, destination: Path) -> None:
+def _restore_original(backup: Path, path: Path, error: Exception) -> None:
+    try:
+        _rename_no_replace(backup, path)
+    except FileExistsError:
+        raise MigrationError(
+            f"concurrent save: compare {path} and {backup} before retrying; both preserved"
+        ) from error
+    _sync_directory(path.parent)
+
+
+def _rename_no_replace(source: Path, destination: Path) -> None:
     source_bytes = os.fsencode(source)
     destination_bytes = os.fsencode(destination)
     if sys.platform.startswith("linux"):
@@ -214,7 +251,7 @@ def _rename_directory_no_replace(source: Path, destination: Path) -> None:
     elif sys.platform == "darwin":
         function = getattr(ctypes.CDLL(None, use_errno=True), "renamex_np", None)
         if function is None:
-            raise MigrationError("this macOS runtime does not provide exclusive directory rename")
+            raise MigrationError("this macOS runtime does not provide exclusive rename")
         function.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
         function.restype = ctypes.c_int
         result = function(source_bytes, destination_bytes, 0x00000004)
@@ -222,7 +259,7 @@ def _rename_directory_no_replace(source: Path, destination: Path) -> None:
         os.rename(source, destination)
         return
     else:
-        raise MigrationError("this platform does not provide a verified no-replace directory rename")
+        raise MigrationError("this platform does not provide a verified no-replace rename")
 
     if result != 0:
         error_number = ctypes.get_errno()
@@ -231,7 +268,7 @@ def _rename_directory_no_replace(source: Path, destination: Path) -> None:
         raise OSError(error_number, os.strerror(error_number), destination)
 
 
-def _pending_manifests(root: Path, manifests: list[Path]) -> list[tuple[Path, bytes]]:
+def _pending_manifests(root: Path, manifests: list[Path]) -> list[tuple[Path, bytes, bytes]]:
     pending = []
     for manifest in manifests:
         original = manifest.read_bytes()
@@ -241,13 +278,13 @@ def _pending_manifests(root: Path, manifests: list[Path]) -> list[tuple[Path, by
                 raise MigrationError(
                     f"a legacy skill manifest has hard links and cannot be renamed safely: {manifest.relative_to(root)}"
                 )
-            pending.append((manifest, transformed))
+            pending.append((manifest, original, transformed))
     return pending
 
 
-def _apply_manifest_updates(root: Path, pending: list[tuple[Path, bytes]]) -> None:
-    for manifest, transformed in pending:
-        _replace_manifest(root / manifest.relative_to(root), transformed)
+def _apply_manifest_updates(root: Path, pending: list[tuple[Path, bytes, bytes]]) -> None:
+    for manifest, original, transformed in pending:
+        _replace_manifest(root / manifest.relative_to(root), original, transformed)
 
 
 def migrate(workspace: Path, apply: bool) -> tuple[int, bool]:
@@ -281,20 +318,29 @@ def migrate(workspace: Path, apply: bool) -> tuple[int, bool]:
     validate_tree(source)
     manifests = _manifest_paths(source)
     pending = _pending_manifests(source, manifests)
-    needed = previous.exists() or bool(pending)
+    # A retry may follow a failed directory sync after a successful rename.
+    if apply and source == canonical:
+        _sync_directory(canonical_parent)
+        if previous_parent.is_dir():
+            _sync_directory(previous_parent)
+        _sync_directory(root)
+    needed = source == previous or bool(pending)
     if not needed:
         return 0, False
     if not apply:
         return len(pending), True
 
-    if previous.exists():
+    if source == previous:
         canonical_parent.mkdir(parents=True, exist_ok=True)
         try:
-            _rename_directory_no_replace(previous, canonical)
+            _rename_no_replace(previous, canonical)
         except FileExistsError as error:
             raise MigrationError(
                 "the canonical skill directory appeared during migration; the previous directory was preserved"
             ) from error
+        _sync_directory(canonical_parent)
+        _sync_directory(previous_parent)
+        _sync_directory(root)
         source = canonical
         manifests = _manifest_paths(source)
         pending = _pending_manifests(source, manifests)
@@ -308,6 +354,8 @@ def migrate(workspace: Path, apply: bool) -> tuple[int, bool]:
         previous_parent.rmdir()
     except OSError:
         pass
+    else:
+        _sync_directory(root)
     return len(pending), True
 
 
@@ -330,7 +378,7 @@ def main() -> int:
         print("No previous skill directory or legacy schema values were found.")
     elif args.apply:
         print(
-            f"Renamed repository-local skill data and updated {count} legacy schema value(s)."
+            f"Renamed repository-local skill data and updated {count} legacy schema value(s). Review retained .rejentt-original backups."
         )
     else:
         print(
