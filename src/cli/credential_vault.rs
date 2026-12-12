@@ -350,7 +350,26 @@ static TEST_MASTER_KEYS: std::sync::OnceLock<std::sync::Mutex<TestMasterKeyMap>>
     std::sync::OnceLock::new();
 
 #[cfg(test)]
+std::thread_local! {
+    static DEFER_NEXT_CLEANUP: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn defer_next_cleanup_for(reference: &str) {
+    DEFER_NEXT_CLEANUP.set(Some(reference.to_owned()));
+}
+
+#[cfg(test)]
 impl MasterKeyStore for TestMasterKeyStore {
+    fn complete_identity_migration(&self, key_reference: &str) -> Result<(), VaultError> {
+        let pending = DEFER_NEXT_CLEANUP.take();
+        if pending.as_deref() == Some(key_reference) {
+            return Err(VaultError::Unavailable);
+        }
+        DEFER_NEXT_CLEANUP.set(pending);
+        Ok(())
+    }
+
     fn store(&self, key_reference: &str, key: &[u8]) -> Result<(), VaultError> {
         let keys = TEST_MASTER_KEYS.get_or_init(Default::default);
         keys.lock().map_err(|_| VaultError::Unavailable)?.insert(
@@ -403,6 +422,66 @@ mod tests {
         legacy.delete(&reference).unwrap();
         assert_eq!(current.retrieve(&reference).unwrap().as_slice(), expected);
         current.delete(&reference).unwrap();
+    }
+
+    struct UnavailableStore {
+        missing_on_read: bool,
+    }
+
+    impl MasterKeyStore for UnavailableStore {
+        fn store(&self, _: &str, _: &[u8]) -> Result<(), VaultError> {
+            assert!(
+                self.missing_on_read,
+                "unavailable reads must not trigger a copy"
+            );
+            Err(VaultError::Unavailable)
+        }
+
+        fn retrieve(&self, _: &str) -> Result<SecretBytes, VaultError> {
+            if self.missing_on_read {
+                Err(VaultError::MissingKey)
+            } else {
+                Err(VaultError::Unavailable)
+            }
+        }
+
+        fn delete(&self, _: &str) -> Result<(), VaultError> {
+            Err(VaultError::Unavailable)
+        }
+    }
+
+    #[test]
+    fn unavailable_current_read_or_copy_never_returns_the_legacy_key() {
+        let legacy = TestMasterKeyStore { service: "legacy" };
+        let reference = uuid::Uuid::new_v4().to_string();
+        legacy.store(&reference, &[37; KEY_BYTES]).unwrap();
+        for missing_on_read in [false, true] {
+            let current = UnavailableStore { missing_on_read };
+            assert!(matches!(
+                retrieve_with_legacy(&current, &legacy, &reference),
+                Err(VaultError::Unavailable)
+            ));
+            assert!(legacy.retrieve(&reference).is_ok());
+        }
+        legacy.delete(&reference).unwrap();
+    }
+
+    #[test]
+    fn explicit_deletion_reports_unavailable_legacy_namespace() {
+        let current = TestMasterKeyStore { service: "current" };
+        let legacy = UnavailableStore {
+            missing_on_read: false,
+        };
+        let reference = uuid::Uuid::new_v4().to_string();
+        current.store(&reference, &[37; KEY_BYTES]).unwrap();
+        assert!(matches!(
+            delete_from_both(&current, &legacy, &reference),
+            Err(VaultError::Unavailable)
+        ));
+        assert!(matches!(
+            current.retrieve(&reference),
+            Err(VaultError::MissingKey)
+        ));
     }
 
     #[test]
