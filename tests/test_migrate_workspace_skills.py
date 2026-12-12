@@ -66,6 +66,33 @@ class WorkspaceSkillMigrationTests(unittest.TestCase):
         self.assertEqual(nested["instructions"], "krypper-skill/v1")
         self.assertFalse(self.previous.exists())
 
+    def test_json_directory_preserves_contents_and_converts_nested_manifest(self):
+        group = self.previous / "nested" / "group.json"
+        group.mkdir(parents=True)
+        original = self.manifest()
+        (group / "review.json").write_bytes(original)
+        (group / "notes.txt").write_bytes(b"preserve me")
+
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=False), (1, True))
+        self.assertEqual((group / "review.json").read_bytes(), original)
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
+        moved = self.canonical / "nested" / "group.json"
+        self.assertEqual(
+            (moved / "review.json").read_bytes(),
+            original.replace(b"krypper-skill/v1", b"rejentt-skill/v1"),
+        )
+        self.assertEqual((moved / "notes.txt").read_bytes(), b"preserve me")
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (0, False))
+
+    def test_json_directory_is_not_a_recovered_manifest(self):
+        (self.previous / "review.json").mkdir()
+        backup = self.previous / "review.json.rejentt-original"
+        backup.write_bytes(self.manifest())
+        with self.assertRaises(MIGRATOR.MigrationError):
+            MIGRATOR.migrate(self.workspace, apply=True)
+        self.assertEqual(backup.read_bytes(), self.manifest())
+        self.assertFalse(self.canonical.exists())
+
     def test_nested_schema_properties_are_not_rewritten_as_top_level_manifests(self):
         source = self.previous / "metadata.json"
         source.write_bytes(b'{"metadata":{"schema":"krypper-skill/v1"}}')

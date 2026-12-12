@@ -59,6 +59,10 @@ def _manifest_paths(root: Path) -> list[Path]:
     for relative in sorted(path for path in entries if path.suffix == ".json"):
         path = root / relative
         mode = path.lstat().st_mode
+        if stat.S_ISDIR(mode):
+            # A directory cannot stand in for the target of an interrupted update.
+            if relative.with_name(relative.name + BACKUP_SUFFIX) not in entries:
+                continue
         if not stat.S_ISREG(mode):
             raise MigrationError(f"a discovered skill manifest is not a regular file: {relative}")
         manifests.append(path)
