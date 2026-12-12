@@ -80,6 +80,12 @@ class BrandIdentityTests(unittest.TestCase):
         scanner = GUARD.Scanner()
         with self.assertRaises((OSError, EOFError)):
             scanner.scan(b"\x1f\x8b" + b"invalid", "broken.gz")
+        with self.assertRaises(zipfile.BadZipFile):
+            scanner.scan(b"not an archive", "broken.zip")
+        with self.assertRaises(tarfile.TarError):
+            scanner.scan(gzip.compress(b"not a tar"), "broken.tar.gz")
+        with self.assertRaises(ValueError):
+            scanner.scan(b"not an archive", "fake.gz")
 
 
 if __name__ == "__main__":

@@ -82,11 +82,14 @@ class Scanner:
         self.expanded += len(data)
         if self.expanded > MAX_EXPANDED:
             raise ValueError("expanded scan exceeds budget; split artifact checks")
-        if data.startswith(b"\x1f\x8b"):
+        name = label.lower()
+        if name.endswith((".gz", ".tgz")) or data.startswith(b"\x1f\x8b"):
+            if not data.startswith(b"\x1f\x8b"):
+                raise ValueError(f"expected gzip archive: {label}")
             with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
                 self.scan(read_bounded(archive), label + "::<gzip>", depth + 1)
             return
-        if data.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(data)):
+        if name.endswith(".zip") or (data.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(data))):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 for member in archive.infolist():
                     member_label = f"{label}::{member.filename}"
@@ -95,7 +98,9 @@ class Scanner:
                         with archive.open(member) as file:
                             self.scan(read_bounded(file), member_label, depth + 1)
             return
-        if data[257:262] == b"ustar":
+        if name.endswith((".tar", ".tar.gz::<gzip>", ".tgz::<gzip>")) or (
+            data[257:262] == b"ustar"
+        ):
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
                 for member in archive:
                     member_label = f"{label}::{member.name}"
