@@ -1,3 +1,109 @@
+#[test]
+fn native_stream_environment_selects_only_the_requested_provider() {
+    use crate::agent_loop::{BoundedDecisionSource, WorkspaceAction};
+    use std::sync::atomic::AtomicBool;
+
+    const FLAGS: [&str; 4] = [
+        "REJENTT_OLLAMA_STREAM",
+        "REJENTT_ANTHROPIC_STREAM",
+        "REJENTT_GEMINI_STREAM",
+        "REJENTT_RESPONSES_STREAM",
+    ];
+    const CASE: &str = "REJENTT_TEST_NATIVE_STREAM_CASE";
+    // Isolate process-wide flags from other decision tests running concurrently.
+    let Ok(selected) = std::env::var(CASE) else {
+        let name = std::thread::current();
+        for selected in std::iter::once("default").chain(FLAGS) {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child
+                .args(["--exact", name.name().expect("test name")])
+                .env(CASE, selected);
+            for flag in FLAGS {
+                child.env_remove(flag);
+            }
+            if selected != "default" {
+                child.env(selected, "1");
+            }
+            let output = child.output().expect("run isolated stream case");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{selected}: {stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        return;
+    };
+
+    for (index, flag) in FLAGS.into_iter().enumerate() {
+        let active = AtomicBool::new(false);
+        for cancellation in [None, Some(&active)] {
+            // Inspect the outbound request, independent of any valid model response.
+            let (endpoint, server) = serve_local_response(429, "quota", 5);
+            let mut source: Box<dyn BoundedDecisionSource> = match index {
+                0 => Box::new(super::OllamaDecisionSource::with_endpoint_and_extensions(
+                    "test-model",
+                    1,
+                    endpoint.strip_prefix("http://").unwrap().parse().unwrap(),
+                    &[],
+                )),
+                1 => Box::new(super::AnthropicDecisionSource::with_endpoint(
+                    "test-model",
+                    "local-test-key",
+                    1,
+                    endpoint,
+                )),
+                2 => Box::new(super::GeminiDecisionSource::with_stream_endpoint_for_test(
+                    format!("{endpoint}/default"),
+                    format!("{endpoint}/stream"),
+                )),
+                _ => Box::new(super::ResponsesDecisionSource::with_endpoint(
+                    "test-model",
+                    super::ResponsesProvider::OpenAi,
+                    "local-test-key",
+                    1,
+                    endpoint,
+                )),
+            };
+            let cancelled = AtomicBool::new(true);
+            assert_eq!(
+                source
+                    .choose_action_with_metadata("goal", &[], None, Some(&cancelled))
+                    .action,
+                WorkspaceAction::Cancel
+            );
+            let action = source
+                .choose_action_with_metadata("goal", &[], None, cancellation)
+                .action;
+            assert!(
+                matches!(&action, WorkspaceAction::Unsupported { action } if action.starts_with("decision_failure:provider_rate_limited")),
+                "{action:?}"
+            );
+            let request = server.join().expect("local request");
+            let enabled = selected == flag;
+            if index == 2 {
+                let route = if enabled {
+                    "POST /stream "
+                } else {
+                    "POST /default "
+                };
+                assert!(request.starts_with(route.as_bytes()), "{flag}: {selected}");
+            } else {
+                let end = request
+                    .windows(4)
+                    .position(|bytes| bytes == b"\r\n\r\n")
+                    .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&request[end + 4..]).unwrap();
+                assert_eq!(
+                    body["stream"].as_bool().unwrap_or(false),
+                    enabled,
+                    "{flag}: {selected}"
+                );
+            }
+        }
+    }
+}
+
 use super::{
     CloudflareAccountId, CloudflareGatewayId, OpenAiCompatibleCredentials, OpenAiCompatibleParts,
     OpenAiCompatibleProvider,
