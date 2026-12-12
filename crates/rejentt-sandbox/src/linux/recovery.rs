@@ -456,32 +456,57 @@ mod recovery_state_tests {
 
     #[test]
     fn previous_receipt_blocks_acquisition_until_the_unit_stops() {
+        use std::time::{Duration, Instant};
+
         let directory = TempDirectory::new();
-        let receipt = directory.path().join("krypper-offline-cargo.receipt");
+        let receipt = directory.path().join(LEGACY_RECEIPT_NAME);
         let unit = format!("krypper-test-{}.service", uuid::Uuid::new_v4());
         let contents = format!("{unit}\n");
         fs::write(&receipt, &contents).unwrap();
 
-        for state in ["active", "inactive"] {
-            let queried = std::cell::Cell::new(false);
-            let result = super::HostLease::acquire_in(directory.path(), |name| {
+        let queried = std::cell::Cell::new(false);
+        let attempt = |state| {
+            queried.set(false);
+            super::HostLease::acquire_in(directory.path(), |name| {
                 assert_eq!(name, unit);
                 queried.set(true);
                 Ok(format!("LoadState=loaded\nActiveState={state}\n"))
-            });
-            assert!(queried.get());
-            if state == "active" {
-                assert!(matches!(result, Err(HostLeaseError::CleanupUnconfirmed(_))));
-                assert_eq!(fs::read_to_string(&receipt).unwrap(), contents);
-            } else {
-                let lease = result.unwrap();
-                assert_eq!(
-                    lease.receipt,
-                    directory.path().join("rejentt-offline-cargo.receipt")
-                );
-                assert!(!receipt.try_exists().unwrap());
+            })
+        };
+        let active = attempt("active");
+        assert!(
+            queried.get() && matches!(&active, Err(HostLeaseError::CleanupUnconfirmed(_))),
+            "active recovery did not reach an expected denial: {:?}",
+            active.as_ref().err()
+        );
+        assert_eq!(fs::read_to_string(&receipt).unwrap(), contents);
+
+        // A parallel test can briefly retain an inherited descriptor before exec.
+        // Retry only lock contention before the query, on the original receipt.
+        // A lock that remains held still fails this test.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let lease = loop {
+            match attempt("inactive") {
+                Ok(lease) => break lease,
+                Err(HostLeaseError::Unavailable(error))
+                    if !queried.get()
+                        && error.to_string() == "another offline profile is active"
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("inactive recovery did not release the lease: {error:?}"),
             }
-        }
+        };
+        assert!(
+            queried.get(),
+            "inactive recovery did not query the original unit"
+        );
+        assert_eq!(
+            lease.receipt,
+            directory.path().join(super::CURRENT_RECEIPT_NAME)
+        );
+        assert!(!receipt.try_exists().unwrap());
     }
 
     #[test]
