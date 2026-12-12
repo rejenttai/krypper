@@ -270,6 +270,34 @@ class WorkspaceSkillMigrationTests(unittest.TestCase):
         self.assertEqual((self.canonical / "review.json").read_bytes(), self.manifest())
         self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
 
+    def test_retry_syncs_nested_manifest_parent_after_publication_failure(self):
+        nested = self.previous / "nested"
+        nested.mkdir()
+        (nested / "review.json").write_bytes(self.manifest())
+        target = self.canonical / "nested" / "review.json"
+        backup = target.with_name(target.name + MIGRATOR.BACKUP_SUFFIX)
+        sync = MIGRATOR._sync_directory
+
+        def fail_after_publish(parent):
+            if parent == target.parent.resolve() and target.exists() and backup.exists():
+                raise OSError("publication sync failed")
+            sync(parent)
+
+        with patch.object(MIGRATOR, "_sync_directory", side_effect=fail_after_publish):
+            with self.assertRaisesRegex(OSError, "publication sync failed"):
+                MIGRATOR.migrate(self.workspace, apply=True)
+            published = target.read_bytes()
+            self.assertEqual(json.loads(published)["schema"], MIGRATOR.CANONICAL_SCHEMA)
+            self.assertEqual(MIGRATOR.migrate(self.workspace, apply=False), (0, False))
+            with self.assertRaisesRegex(OSError, "publication sync failed"):
+                MIGRATOR.migrate(self.workspace, apply=True)
+
+        with patch.object(MIGRATOR, "_sync_directory", wraps=sync) as retried:
+            self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (0, False))
+            retried.assert_any_call(target.parent.resolve())
+        self.assertEqual(target.read_bytes(), published)
+        self.assertEqual(backup.read_bytes(), self.manifest())
+
     def test_existing_backup_and_manifest_are_not_overwritten(self):
         (self.previous / "review.json").write_bytes(self.manifest())
         (self.previous / "review.json.rejentt-original").write_bytes(b"earlier edit")

@@ -326,6 +326,10 @@ def migrate(workspace: Path, apply: bool) -> tuple[int, bool]:
     pending = _pending_manifests(source, manifests)
     # A retry may follow a failed directory sync after a successful rename.
     if apply and source == canonical:
+        # Publication may have succeeded before its parent sync failed, leaving
+        # no pending schema change to trigger another sync on this retry.
+        for parent in sorted({manifest.parent for manifest in manifests}):
+            _sync_directory(parent)
         _sync_directory(canonical_parent)
         if previous_parent.is_dir():
             _sync_directory(previous_parent)
