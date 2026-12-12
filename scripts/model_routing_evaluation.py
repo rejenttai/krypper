@@ -74,13 +74,20 @@ ROUTE_LINE = re.compile(
 )
 
 
+def _isolated_environment(base: dict[str, str] | None) -> dict[str, str]:
+    # Setup and task can migrate an inherited legacy override before loading settings.
+    environment = (os.environ if base is None else base).copy()
+    environment.pop("REJENTT_CONFIG", None)
+    environment.pop("KRYPPER_CONFIG", None)
+    return environment
+
+
 def environment_without_provider_credentials(
     base_environment: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    environment = (os.environ if base_environment is None else base_environment).copy()
+    environment = _isolated_environment(base_environment)
     for name in PROVIDER_CREDENTIALS:
         environment.pop(name, None)
-    environment.pop("REJENTT_CONFIG", None)
     return environment
 
 
@@ -90,11 +97,10 @@ def environment_for_provider(
     required = set(PROVIDER_REQUIRED_CREDENTIALS.get(provider, ()))
     if provider == "cloudflare-ai-gateway" and base_environment.get("CLOUDFLARE_AI_GATEWAY_ID"):
         required.add("CLOUDFLARE_AI_GATEWAY_ID")
-    environment = base_environment.copy()
+    environment = _isolated_environment(base_environment)
     for name in PROVIDER_CREDENTIALS:
         if name not in required:
             environment.pop(name, None)
-    environment.pop("REJENTT_CONFIG", None)
     return environment
 
 
@@ -230,8 +236,7 @@ def arm_environment(
         config_path.chmod(0o600)
     except OSError:
         pass
-    environment = base_environment.copy()
-    environment.pop("REJENTT_CONFIG", None)
+    environment = _isolated_environment(base_environment)
     environment["XDG_CONFIG_HOME"] = str(xdg_config_home)
     return environment, copied
 

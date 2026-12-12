@@ -90,6 +90,34 @@ class ModelRoutingEvaluationTests(unittest.TestCase):
             self.assertFalse((destination / "credentials.json").exists())
             self.assertFalse((destination / "provider-profiles.json").exists())
 
+    def test_evaluation_children_ignore_current_and_previous_config_overrides(self):
+        for legacy in ("/host/config.toml", "relative.toml"):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                settings = root / "isolated"
+                base = {
+                    "KRYPPER_CONFIG": legacy,
+                    "REJENTT_CONFIG": "/host/current.toml",
+                    "PATH": "/bin",
+                }
+                original = base.copy()
+                offline = evaluation.environment_without_provider_credentials(base)
+                provider = evaluation.environment_for_provider("cloudflare", base)
+                arm, copied = evaluation.arm_environment(
+                    base, root / "empty", settings, "cloudflare", "@cf/model", "automatic"
+                )
+                for child in (offline, provider, arm):
+                    self.assertNotIn("KRYPPER_CONFIG", child)
+                    self.assertNotIn("REJENTT_CONFIG", child)
+                    self.assertEqual(child["PATH"], "/bin")
+                self.assertEqual(base, original)
+                self.assertEqual(copied, [])
+                self.assertEqual(arm["XDG_CONFIG_HOME"], str(settings))
+                self.assertEqual(
+                    (settings / "rejentt" / "config.toml").read_text(encoding="utf-8"),
+                    evaluation.config_contents("cloudflare", "@cf/model", "automatic"),
+                )
+
     def test_offline_environment_removes_provider_secrets(self):
         environment = evaluation.environment_without_provider_credentials(
             {
