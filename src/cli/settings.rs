@@ -496,18 +496,6 @@ fn migrate_previous_user_settings_from(
         (None, None)
     };
 
-    let effective_override = current_override.map(PathBuf::from).map(|path| {
-        match (
-            previous_directory.as_deref(),
-            canonical_directory.as_deref(),
-        ) {
-            (Some(previous), Some(canonical)) => {
-                remap_path_under_directory(&path, previous, canonical)
-            }
-            _ => path,
-        }
-    });
-
     if let (Some(previous), Some(canonical)) = (
         previous_directory.as_deref(),
         canonical_directory.as_deref(),
@@ -520,9 +508,25 @@ fn migrate_previous_user_settings_from(
                 )
             })?;
             let _lock = SettingsMigrationLock::acquire(parent)?;
-            migrate_directory(previous, canonical)?;
+            migrate_directory(
+                previous,
+                canonical,
+                current_override.as_deref().map(Path::new),
+            )?;
         }
     }
+
+    let effective_override = current_override.map(PathBuf::from).map(|path| {
+        match (
+            previous_directory.as_deref(),
+            canonical_directory.as_deref(),
+        ) {
+            (Some(previous), Some(canonical)) => {
+                remap_path_under_directory(&path, previous, canonical)
+            }
+            _ => path,
+        }
+    });
 
     Ok(effective_override)
 }
@@ -581,7 +585,7 @@ impl Drop for SettingsMigrationLock {
     }
 }
 
-fn migrate_directory(previous: &Path, canonical: &Path) -> io::Result<()> {
+fn migrate_directory(previous: &Path, canonical: &Path, explicit: Option<&Path>) -> io::Result<()> {
     let Some(metadata) = path_metadata(previous)? else {
         return Ok(());
     };
@@ -596,6 +600,22 @@ fn migrate_directory(previous: &Path, canonical: &Path) -> io::Result<()> {
             io::ErrorKind::AlreadyExists,
             "both previous and canonical settings directories exist; neither directory was replaced",
         ));
+    }
+    // A non-prefix spelling can still select a file inside the directory.
+    // Resolve only to detect that ambiguity, never to change the selected
+    // path or its authority. A missing external file has no defaults to move.
+    if let Some(path) = explicit.filter(|path| path.is_absolute() && !path.starts_with(previous)) {
+        match fs::canonicalize(path) {
+            Ok(target) if target.starts_with(fs::canonicalize(previous)?) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "set REJENTT_CONFIG to the direct absolute path under the previous settings directory and retry; no settings were moved",
+                ));
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     match fs::rename(previous, canonical) {
         Ok(()) => Ok(()),

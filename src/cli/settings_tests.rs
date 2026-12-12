@@ -796,6 +796,38 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
 }
 
 #[test]
+fn indirect_config_override_stops_before_move_and_accepts_direct_retry() {
+    let directory = TempDir::new();
+    let xdg = directory.path().join("xdg");
+    let previous = xdg.join("krypper");
+    fs::create_dir_all(&previous).unwrap();
+    fs::create_dir(xdg.join("other")).unwrap();
+    let direct = previous.join("project.toml");
+    let contents = b"model = \"example\"\n";
+    fs::write(&direct, contents).unwrap();
+    let indirect = xdg.join("other/../krypper/project.toml");
+    assert_eq!(fs::read(&indirect).unwrap(), contents);
+    let select = |path: PathBuf| {
+        migrate_previous_user_settings_from(
+            Some(xdg.clone().into_os_string()),
+            None,
+            None,
+            Some(path.into_os_string()),
+        )
+    };
+
+    let error = select(indirect.clone()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    assert!(error.to_string().contains("REJENTT_CONFIG"));
+    assert_eq!(fs::read(indirect).unwrap(), contents);
+    assert!(!xdg.join("rejentt").try_exists().unwrap());
+
+    let selected = select(direct).unwrap().unwrap();
+    assert_eq!(selected, xdg.join("rejentt/project.toml"));
+    assert_eq!(fs::read(selected).unwrap(), contents);
+}
+
+#[test]
 fn renamed_config_override_remains_distinct_from_user_defaults_on_retry() {
     use crate::cli::config::{config_path, load_model_defaults};
 
