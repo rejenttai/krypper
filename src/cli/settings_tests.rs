@@ -790,6 +790,46 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
 }
 
 #[test]
+fn legacy_explicit_defaults_remain_distinct_from_user_defaults_on_retry() {
+    use crate::cli::config::{config_path, load_model_defaults};
+
+    let directory = TempDir::new();
+    let xdg = directory.path().join("xdg");
+    let previous = xdg.join("krypper");
+    fs::create_dir_all(previous.join("profiles")).unwrap();
+    let explicit = previous.join("profiles/project.toml");
+    let project = b"provider = \"openai\"\nmodel = \"gpt-4.1\"\n";
+    let user = b"provider = \"anthropic\"\nmodel = \"claude\"\n";
+    fs::write(&explicit, project).unwrap();
+    fs::write(previous.join("config.toml"), user).unwrap();
+
+    // A fresh process can receive the same original launcher setting after the move.
+    for _ in 0..2 {
+        let base = Some(xdg.clone().into_os_string());
+        let migrated = migrate_previous_user_settings_from(
+            base.clone(),
+            None,
+            Some(explicit.clone().into_os_string()),
+            None,
+        )
+        .unwrap()
+        .unwrap();
+        let selected = config_path(Some(migrated.into_os_string()), base.clone(), None)
+            .unwrap()
+            .unwrap();
+        let defaults = load_model_defaults(&selected).unwrap().unwrap();
+        let ordinary = ordinary_config_path(base, None).unwrap();
+        assert_eq!(defaults.path, xdg.join("rejentt/profiles/project.toml"));
+        assert_ne!(defaults.path, ordinary);
+        assert_eq!(defaults.provider.as_deref(), Some("openai"));
+        assert_eq!(defaults.model, "gpt-4.1");
+        assert_eq!(fs::read(selected).unwrap(), project);
+        assert_eq!(fs::read(ordinary).unwrap(), user);
+        assert!(!previous.try_exists().unwrap());
+    }
+}
+
+#[test]
 fn current_config_override_wins_without_moving_either_override_file() {
     let directory = TempDir::new();
     let xdg = directory.path().join("xdg");
