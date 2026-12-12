@@ -1086,6 +1086,13 @@ environment, or save a value under that exact name in the separate per-user
 file stores only the fixed credential reference; it cannot define headers,
 authentication schemes, aliases, endpoint templates, or code.
 
+When upgrading a launcher, rename the selected profile's environment variable
+from `KRYPPER_PROVIDER_MY_WORKER_API_KEY` to `REJENTT_PROVIDER_MY_WORKER_API_KEY`.
+The retired name is never used for authentication. If only that name is set,
+selection stops rather than silently switching to a saved account. Remove the
+retired variable to intentionally use saved credentials, or set the current
+variable to keep an explicit launcher override.
+
 Select a profile explicitly with `--provider my-worker` and a model. A saved
 `provider = "my-worker"` default in the existing model configuration is also
 supported when it is in the ordinary per-user model configuration. A

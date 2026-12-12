@@ -165,6 +165,57 @@ fn task_cli_uses_per_user_profiles_env_precedence_and_no_config_selection() {
 }
 
 #[test]
+fn retired_profile_override_cannot_silently_select_a_saved_account() {
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _config = RestoreEnvironmentVariable::remove("REJENTT_CONFIG");
+    let current = "REJENTT_PROVIDER_TEST_WORKER_API_KEY";
+    let retired = "KRYPPER_PROVIDER_TEST_WORKER_API_KEY";
+    let _current = RestoreEnvironmentVariable::remove(current);
+    let _retired = RestoreEnvironmentVariable::remove(retired);
+    let settings = home.path().join("rejentt");
+    add_profile(
+        &settings.join("provider-profiles.json"),
+        ProviderProfile {
+            id: "test-worker".to_owned(),
+            label: "Test worker".to_owned(),
+            enabled: true,
+            protocol: ProfileProtocol::OpenAiCompatibleChat,
+            endpoint: "https://example.invalid/v1/chat/completions".to_owned(),
+            credential_ref: Some("profile:test-worker:api-key".to_owned()),
+        },
+    )
+    .unwrap();
+    let mut saved = CredentialStore::empty();
+    saved.insert(current, "fixture-saved".to_owned());
+    save_credentials(&settings.join("credentials.json"), &mut saved).unwrap();
+    // Only prepare a source. No request is sent.
+    let prepare = |use_saved| {
+        prepare_model_source_for_selection(
+            Some("fixture-model".to_owned()),
+            Some(ProviderSelection::Profile("test-worker".to_owned())),
+            1,
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            use_saved,
+        )
+    };
+    let _other = RestoreEnvironmentVariable::set("KRYPPER_PROVIDER_OTHER_API_KEY", "fixture");
+    assert!(prepare(true).is_ok());
+    assert!(prepare(false).is_err());
+    let _old = RestoreEnvironmentVariable::set(retired, "fixture-launcher");
+    for use_saved in [true, false] {
+        assert!(matches!(
+            prepare(use_saved),
+            Err("rename the selected profile's launcher variable from KRYPPER_PROVIDER_ to REJENTT_PROVIDER_ or unset it to use saved settings")
+        ));
+    }
+    let _new = RestoreEnvironmentVariable::set(current, "fixture-current");
+    assert!(prepare(false).is_ok());
+    assert!(prepare(true).is_ok());
+}
+
+#[test]
 fn custom_profile_defaults_are_rejected_from_rejentt_config_overrides() {
     let _lock = lock_environment();
     let config_home = TempDir::new();
