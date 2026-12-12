@@ -534,27 +534,11 @@ fn migrate_previous_user_settings_from(
 }
 
 fn remap_path_under_directory(path: &Path, previous: &Path, canonical: &Path) -> PathBuf {
-    let normalized_path = normalize_absolute_path(path);
-    let normalized_previous = normalize_absolute_path(previous);
-    let normalized_canonical = normalize_absolute_path(canonical);
-    normalized_path
-        .strip_prefix(&normalized_previous)
-        .map(|relative| normalized_canonical.join(relative))
+    // Replace only the directory prefix. Leave parent components for the
+    // filesystem to resolve: a preceding component may be a symbolic link.
+    path.strip_prefix(previous)
+        .map(|relative| canonical.join(relative))
         .unwrap_or_else(|_| path.to_owned())
-}
-
-fn normalize_absolute_path(path: &Path) -> PathBuf {
-    let mut normalized = PathBuf::new();
-    for component in path.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                normalized.pop();
-            }
-            other => normalized.push(other.as_os_str()),
-        }
-    }
-    normalized
 }
 
 struct SettingsMigrationLock(File);
