@@ -87,6 +87,36 @@ class WorkspaceSkillMigrationTests(unittest.TestCase):
         self.assertEqual(json.loads(migrated.read_bytes())["schema"], "rejentt-skill/v1")
         self.assertEqual(stat.S_IMODE(migrated.stat().st_mode), 0o444)
 
+    def test_hard_link_requires_an_independent_manifest_before_retry(self):
+        source = self.previous / "review.json"
+        original = self.manifest()
+        source.write_bytes(original)
+        other = self.workspace / "shared.json"
+        try:
+            os.link(source, other)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"hard links unavailable on this filesystem: {error}")
+
+        for apply in (False, True):
+            with self.assertRaisesRegex(
+                MIGRATOR.MigrationError, r"review\.json.*independent copy.*dry run"
+            ):
+                MIGRATOR.migrate(self.workspace, apply=apply)
+            self.assertFalse(self.canonical.exists())
+            self.assertTrue(source.samefile(other))
+            self.assertEqual(other.read_bytes(), original)
+
+        retained = self.workspace / "retained.json"
+        source.rename(retained)
+        source.write_bytes(original)
+        self.assertFalse(source.samefile(other))
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=False), (1, True))
+        self.assertEqual(MIGRATOR.migrate(self.workspace, apply=True), (1, True))
+        self.assertTrue(retained.samefile(other))
+        self.assertEqual(other.read_bytes(), original)
+        migrated = self.canonical / "review.json"
+        self.assertEqual(json.loads(migrated.read_bytes())["schema"], "rejentt-skill/v1")
+
     def test_empty_destination_created_during_rename_is_not_replaced(self):
         source = self.previous / "review.json"
         original = self.manifest()

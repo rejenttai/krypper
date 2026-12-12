@@ -190,6 +190,15 @@ mode does not authorize extensions or bypass their exact approval.
   crash leaves only the backup, restore it to the missing original name,
   then rerun. If both exist, preserve both and reconcile edits before moving
   the backup aside and retrying. Never overwrite an editor's new file.
+- If a manifest needing a schema update has multiple hard links, both dry
+  run and apply refuse it. Retrying unchanged will not help. Pause writers
+  and confirm that the manifest may be separated from its other names.
+  Preserve the original outside the skill tree under an unused name on
+  the same filesystem. Put an independent regular copy at the reported
+  path without overwriting any new file. Verify identical contents, owner,
+  permissions and a link count of one before rerunning the dry run, then
+  `--apply`. Never edit the shared file in place. If sharing is required
+  or permissions cannot be preserved, leave the original intact and stop.
 - Backward compatibility: additive crate-private module with no new dependency,
   grant, registry entry, provider schema or CLI change.
 

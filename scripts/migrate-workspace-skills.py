@@ -276,7 +276,9 @@ def _pending_manifests(root: Path, manifests: list[Path]) -> list[tuple[Path, by
         if transformed != original:
             if manifest.stat(follow_symlinks=False).st_nlink > 1:
                 raise MigrationError(
-                    f"a legacy skill manifest has hard links and cannot be renamed safely: {manifest.relative_to(root)}"
+                    f"legacy skill manifest has hard links: {manifest.relative_to(root)}; "
+                    "pause writers, preserve the original, and use an independent copy "
+                    "at this path before retrying the dry run (docs/extension-bridge-safety.md)"
                 )
             pending.append((manifest, original, transformed))
     return pending
