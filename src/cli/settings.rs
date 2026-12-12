@@ -1030,6 +1030,13 @@ fn save_credentials_using(
     if plaintext.as_slice().len() > MAX_CREDENTIAL_PLAINTEXT_BYTES {
         return Err(CredentialStoreError::TooLarge(path.to_owned()));
     }
+    // A read can defer legacy cleanup, but rotation must retire the old
+    // key in both namespaces. Refuse a known outage before journaling.
+    if let Some(reference) = old_key_reference.as_deref() {
+        key_store
+            .complete_identity_migration(reference)
+            .map_err(|cause| map_vault_error(path, cause))?;
+    }
     let new_key_reference = uuid::Uuid::new_v4().to_string();
     let new_key = credential_vault::create_key().map_err(|cause| map_vault_error(path, cause))?;
     let nonce = credential_vault::create_nonce().map_err(|cause| map_vault_error(path, cause))?;
