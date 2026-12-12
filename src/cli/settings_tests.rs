@@ -1233,6 +1233,11 @@ fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers
             .unwrap()
             .unwrap()
     };
+    // A clean snapshot still requires a successful preflight at save time.
+    assert!(matches!(
+        save_credentials_using(&path, &mut original, &keys, &NoWrites, false),
+        Err(CredentialStoreError::VaultUnavailable)
+    ));
     let mut pending = read(&keys);
     pending.insert("OPENAI_API_KEY", "updated-key".to_owned());
     assert!(matches!(
@@ -1247,9 +1252,24 @@ fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers
     assert_eq!(unchanged.get("OPENAI_API_KEY"), Some("first-key"));
     assert_eq!(unchanged.get("ANTHROPIC_API_KEY"), Some("other-key"));
 
+    // Even if preflight would now succeed, a deferred snapshot is read-only.
     keys.legacy_unavailable = false;
-    save_credentials_using(&path, &mut pending, &keys, &writer, false).unwrap();
-    assert_ne!(pending.key_reference.as_ref(), Some(&old));
+    assert!(matches!(
+        save_credentials_using(&path, &mut pending, &keys, &NoWrites, false),
+        Err(CredentialStoreError::VaultUnavailable)
+    ));
+    assert_eq!(pending.key_reference.as_ref(), Some(&old));
+    assert_eq!(keys.key_count(), 1);
+    assert_eq!(fs::read(&path).unwrap(), committed);
+    assert!(!credential_journal_path(&path).try_exists().unwrap());
+
+    keys.legacy_unavailable = true;
+    assert_eq!(read(&keys).get("ANTHROPIC_API_KEY"), Some("other-key"));
+    keys.legacy_unavailable = false;
+    let mut fresh = read(&keys);
+    fresh.insert("OPENAI_API_KEY", "updated-key".to_owned());
+    save_credentials_using(&path, &mut fresh, &keys, &writer, false).unwrap();
+    assert_ne!(fresh.key_reference.as_ref(), Some(&old));
     assert!(matches!(keys.retrieve(&old), Err(VaultError::MissingKey)));
     assert_eq!(keys.key_count(), 1);
     assert!(!credential_journal_path(&path).try_exists().unwrap());
@@ -1415,6 +1435,7 @@ fn interrupted_migration_before_replacement_preserves_plaintext_and_cleans_new_k
     let mut credentials = CredentialStore {
         values: legacy,
         key_reference: None,
+        legacy_cleanup_deferred: false,
     };
     let key_store = TestKeyStore::default();
 

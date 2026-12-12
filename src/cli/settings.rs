@@ -53,6 +53,7 @@ static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct CredentialStore {
     values: BTreeMap<String, String>,
     key_reference: Option<String>,
+    legacy_cleanup_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -395,6 +396,7 @@ impl CredentialStore {
         Self {
             values: BTreeMap::new(),
             key_reference: None,
+            legacy_cleanup_deferred: false,
         }
     }
 
@@ -787,16 +789,19 @@ fn load_credentials_unlocked(
             // The current key and authenticated envelope are committed. Retry
             // an unavailable legacy namespace on the next successful read,
             // without rewriting the envelope. Explicit deletion remains strict.
-            match key_store.complete_identity_migration(&key_reference) {
-                Ok(()) | Err(VaultError::Unavailable) => {}
-                Err(cause) => {
-                    zeroize_values(&mut values);
-                    return Err(map_vault_error(path, cause));
-                }
-            }
+            let legacy_cleanup_deferred =
+                match key_store.complete_identity_migration(&key_reference) {
+                    Ok(()) => false,
+                    Err(VaultError::Unavailable) => true,
+                    Err(cause) => {
+                        zeroize_values(&mut values);
+                        return Err(map_vault_error(path, cause));
+                    }
+                };
             Ok(Some(CredentialStore {
                 values,
                 key_reference: Some(key_reference),
+                legacy_cleanup_deferred,
             }))
         }
     }
@@ -824,6 +829,7 @@ pub(super) fn load_legacy_credentials(
         ExistingCredentialDocument::Legacy(values) => Ok(CredentialStore {
             values,
             key_reference: None,
+            legacy_cleanup_deferred: false,
         }),
         ExistingCredentialDocument::Encrypted(_) | ExistingCredentialDocument::Missing => {
             Err(CredentialStoreError::InvalidJson(path.to_owned()))
@@ -987,6 +993,11 @@ fn save_credentials_using(
     writer: &dyn CredentialFileWriter,
     allow_legacy_replacement: bool,
 ) -> Result<(), CredentialStoreError> {
+    // A brief recovery at preflight cannot make a deferred snapshot
+    // writable. Require a fresh authenticated load with successful cleanup.
+    if credentials.legacy_cleanup_deferred {
+        return Err(CredentialStoreError::VaultUnavailable);
+    }
     let _lock = CredentialFileLock::acquire(path)?;
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
     let mut existing = inspect_existing_document(path, open_private_file)?;

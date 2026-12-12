@@ -1001,7 +1001,10 @@ written to the project workspace, printed, or logged.
 
 After the current vault key and encrypted file are in place, a temporary
 failure to remove the previous key copy does not block access. The old copy
-may remain until a later successful read retries cleanup. Explicit credential
+may remain until a later read completes cleanup. Credentials loaded while
+cleanup is deferred are read-only. Once the vault recovers, run `rejentt setup`
+again to reload them before saving. An outage during a write can still require
+transaction recovery when the vault is available again. Explicit credential
 removal and reset still require deletion from both vault namespaces.
 
 Environment variables override each matching saved credential. A set but
