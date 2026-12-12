@@ -1,7 +1,7 @@
 # Extension bridge safety
 
 PR 3 exposes host-registered extension tools through the existing Brain schema
-adapters and Harness dispatch. The `krypper::extensions` module provides the
+adapters and Harness dispatch. The `rejentt::extensions` module provides the
 host-facing declaration and turn APIs. A provider supplies only a registered
 tool name and a JSON argument object. The provider cannot install a handler,
 mint a grant, or choose an arbitrary executor.
@@ -54,7 +54,7 @@ mode does not authorize extensions or bypass their exact approval.
   `WorkspaceObservation::ExtensionCompleted` is an explicitly scoped public API
   migration. Downstream exhaustive matches must add a wildcard arm or the new
   variants.
-- The `krypper::extensions` module adds host-facing declaration, request-builder,
+- The `rejentt::extensions` module adds host-facing declaration, request-builder,
   decision-source and dispatch APIs; the approved dispatch and turn APIs are
   additive and require no changes to built-in provider configuration. Existing
   direct dispatch APIs without a prompt remain source-compatible and fail closed
@@ -114,7 +114,7 @@ mode does not authorize extensions or bypass their exact approval.
   `connect_stdio_authorized`, no child process is launched and all existing
   behaviour is unchanged. The raw handshake is crate-module-private, so callers
   cannot bypass the authorized entry point.
-- The transport is not re-exported through `krypper::extensions`; discovery and
+- The transport is not re-exported through `rejentt::extensions`; discovery and
   invocation are separate opt-in host calls with their own grants and schemas.
 
 ## MCP tool discovery and invocation (PR 5)
@@ -162,7 +162,7 @@ mode does not authorize extensions or bypass their exact approval.
 
 ## Skills manifest loading (PR 6)
 
-- `tools::skills` reads explicit JSON manifests from `.krypper/skills/*.json` and
+- `tools::skills` reads explicit JSON manifests from `.rejentt/skills/*.json` and
   host-supplied workspace-relative paths. It is crate-private and read-only, with
   no CLI default and no tool registration.
 - Bounds: 64 manifests per load, 16 KiB per manifest, 8 KiB of instructions,
@@ -178,6 +178,27 @@ mode does not authorize extensions or bypass their exact approval.
   commands, grants or policy; loading never activates a skill, injects context,
   downloads content or changes authority. Bounded selection and injection are a
   separate later subtask.
+- Existing repository-local manifests can be converted with
+  `python3 scripts/migrate-workspace-skills.py --workspace PATH --apply`. The
+  script defaults to a dry run and atomically renames the entire skill directory,
+  preserving its files, permissions, links and other directory metadata. It
+  updates only a parsed top-level `schema` value in JSON manifests, including
+  manifests under nested host-supplied paths. Pause editors before applying.
+  The script moves each original to a sibling with suffix `.rejentt-original`
+  before publishing without replacement. The manifest can briefly be absent.
+  Compare retained originals for late edits before removing backups. If a
+  crash leaves only the backup, restore it to the missing original name,
+  then rerun. If both exist, preserve both and reconcile edits before moving
+  the backup aside and retrying. Never overwrite an editor's new file.
+- If a manifest needing a schema update has multiple hard links, both dry
+  run and apply refuse it. Retrying unchanged will not help. Pause writers
+  and confirm that the manifest may be separated from its other names.
+  Preserve the original outside the skill tree under an unused name on
+  the same filesystem. Put an independent regular copy at the reported
+  path without overwriting any new file. Verify identical contents, owner,
+  permissions and a link count of one before rerunning the dry run, then
+  `--apply`. Never edit the shared file in place. If sharing is required
+  or permissions cannot be preserved, leave the original intact and stop.
 - Backward compatibility: additive crate-private module with no new dependency,
   grant, registry entry, provider schema or CLI change.
 

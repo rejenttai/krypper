@@ -85,6 +85,15 @@ pub fn inspect_local_saved_task(
 /// Runs Rejentt using the process arguments and standard streams.
 pub fn run() -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if needs_settings_before_dispatch(&args) {
+        if let Err(error) = settings::migrate_previous_user_settings() {
+            let _ = writeln!(
+                io::stderr().lock(),
+                "rejentt: cannot migrate user settings: {error}"
+            );
+            return 1;
+        }
+    }
     let stdin = io::stdin();
     let stdout = io::stdout();
     let stderr = io::stderr();
@@ -96,9 +105,23 @@ pub fn run() -> i32 {
     ) {
         Ok(code) => code,
         Err(error) => {
-            let _ = writeln!(io::stderr().lock(), "krypper: error: {error}");
+            let _ = writeln!(io::stderr().lock(), "rejentt: error: {error}");
             1
         }
+    }
+}
+
+fn needs_settings_before_dispatch(args: &[OsString]) -> bool {
+    let Some(command) = args.first().and_then(|argument| argument.to_str()) else {
+        return false;
+    };
+    if contains_help_before_terminator(&args[1..]) {
+        return false;
+    }
+    match command {
+        "setup" => true,
+        "task" => !task::is_settings_independent(&args[1..]),
+        _ => false,
     }
 }
 
@@ -125,7 +148,7 @@ fn run_with(
         if !arguments.is_empty() {
             return usage_error(error, None, &unrecognized_arguments(arguments, 0));
         }
-        writeln!(output, "krypper {}", env!("CARGO_PKG_VERSION"))?;
+        writeln!(output, "rejentt {}", env!("CARGO_PKG_VERSION"))?;
         return Ok(0);
     }
 
@@ -343,7 +366,7 @@ mod tests {
         );
         assert!(String::from_utf8(output)
             .unwrap()
-            .contains("usage: krypper write"));
+            .contains("usage: rejentt write"));
         assert!(error.is_empty());
     }
 

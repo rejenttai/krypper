@@ -48,6 +48,22 @@ use std::sync::Arc;
 // Leave room for the action command and path beside a maximum-size file body.
 const MAX_TASK_ACTION_LINE_BYTES: usize = super::MAX_FILE_SIZE + 4096;
 
+// --no-config can also be a literal option value. Only the task parser
+// can establish an opt-out; profiles, sandbox policy and resume routing
+// still need per-user state even when saved defaults are disabled.
+pub(super) fn is_settings_independent(arguments: &[OsString]) -> bool {
+    matches!(
+        parse_task_arguments(arguments),
+        Ok(TaskArguments {
+            no_config: true,
+            provider: None | Some(super::model_selection::ProviderSelection::BuiltIn(_)),
+            sandbox_profile_offline: false,
+            resume: None,
+            ..
+        })
+    )
+}
+
 pub(super) fn run_task(
     arguments: &[OsString],
     input: &mut dyn Read,
@@ -818,7 +834,7 @@ mod task_routing_state_error_tests {
         assert_eq!(usage_error(&mut output, Some("task"), &message).unwrap(), 2);
         let output = String::from_utf8(output).unwrap();
         assert!(
-            output.ends_with("krypper task: error: task routing state is invalid or unsupported\n")
+            output.ends_with("rejentt task: error: task routing state is invalid or unsupported\n")
         );
         assert!(!output.contains("EOF while parsing"));
     }

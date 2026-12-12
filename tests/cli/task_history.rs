@@ -610,3 +610,124 @@ fn task_history_rejects_invalid_input_and_non_regular_checkpoints() {
     assert!(non_regular.stdout.is_empty());
     assert!(stderr(&non_regular).contains("checkpoint must be a regular file"));
 }
+
+// Captured from d4002b75304bda6dd73dd1fa1a89c77255d39f5c with a synthetic
+// create + continue task and task-history --limit 1. Only the workspace
+// binding is replaced; never derive the old cursor from the current encoder.
+#[cfg(unix)]
+const PRE_RENAME_CURSOR: &str = "Am13yxopLUQWsreYoxM6h3yPdZZBgxdM67aV_vF6aB49AAAAAAAAAAEAAAAAAAAAAX3WdRUnuiWpStnelraACog5SElvidLCr-G4iujaA4Cc";
+
+#[cfg(unix)]
+fn prepare_pre_rename_checkpoint(dir: &TempDir) -> serde_json::Value {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    let workspace = workspace.canonicalize().unwrap();
+    let metadata = fs::metadata(&workspace).unwrap();
+    let mut saved: serde_json::Value =
+        serde_json::from_str(include_str!("pre_rename_checkpoint.json")).unwrap();
+    let task = &mut saved["tasks"][0];
+    task["workspace_path"] = serde_json::json!(workspace.as_os_str().as_bytes());
+    task["workspace_device"] = metadata.dev().into();
+    task["workspace_inode"] = metadata.ino().into();
+    let checkpoint = dir.path().join("checkpoint.json");
+    let original = serde_json::to_vec(&saved).unwrap();
+    fs::write(&checkpoint, &original).unwrap();
+    let sentinel = workspace.join("sample.txt");
+    fs::write(&sentinel, "changed").unwrap();
+
+    saved
+}
+
+#[cfg(unix)]
+#[test]
+fn task_history_reads_a_pre_rename_v2_cursor_without_resuming() {
+    let dir = TempDir::new();
+    let saved = prepare_pre_rename_checkpoint(&dir);
+    let workspace = dir.path().join("workspace");
+    let checkpoint = dir.path().join("checkpoint.json");
+    let original = fs::read(&checkpoint).unwrap();
+    let sentinel = workspace.join("sample.txt");
+    let output = run_with_input_allowing_early_close(
+        &workspace,
+        &[
+            "task-history",
+            checkpoint.to_str().unwrap(),
+            "--limit",
+            "1",
+            "--after",
+            PRE_RENAME_CURSOR,
+        ],
+        b"create must-not-exist.txt never\n",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let page: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(page["task_id"], saved["tasks"][0]["id"]);
+    assert_eq!(page["lifecycle"][0]["position"], 2);
+    assert_eq!(page["lifecycle"][0]["kind"], "turn_created");
+    assert_eq!(page["activity"][0]["position"], 2);
+    assert_eq!(page["activity"][0]["kind"], "continued");
+    assert_eq!(fs::read(&checkpoint).unwrap(), original);
+    assert_eq!(fs::read_to_string(&sentinel).unwrap(), "changed");
+    assert!(!workspace.join("must-not-exist.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn live_resume_accepts_a_pre_rename_v2_cursor_without_replaying_effects() {
+    let dir = TempDir::new();
+    let saved = prepare_pre_rename_checkpoint(&dir);
+    let workspace = dir.path().join("workspace");
+    let checkpoint = dir.path().join("checkpoint.json");
+    let original = fs::read(&checkpoint).unwrap();
+
+    // Finish the synthetic session in memory; do not request any file action.
+    let output = super::run_with_input_before_deadline(
+        &workspace,
+        &[
+            "task",
+            "--json",
+            "--task-history-events",
+            "--task-outcome-events",
+            "--no-config",
+            "--resume",
+            checkpoint.to_str().unwrap(),
+            "--task-history-after",
+            PRE_RENAME_CURSOR,
+            "--max-actions",
+            "3",
+        ],
+        b"complete done\n",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    let events: Vec<serde_json::Value> = stdout(&output)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(events
+        .iter()
+        .all(|event| event["task_id"] == saved["tasks"][0]["id"]));
+    let mut lifecycle = 1;
+    let mut activity = 1;
+    for event in &events {
+        if let Some(position) = event["history_position"].as_u64() {
+            assert_eq!(position, lifecycle + 1);
+            lifecycle = position;
+        } else if event["type"] == "task_activity_recorded" {
+            assert_eq!(event["activity_position"], activity + 1);
+            activity += 1;
+            if activity == 2 {
+                assert_eq!(event["kind"], "continued");
+            }
+        }
+    }
+    assert!(lifecycle > saved["tasks"][0]["history"].as_array().unwrap().len() as u64);
+    assert!(activity >= 2);
+    assert_eq!(events.last().unwrap()["outcome"], "succeeded");
+    assert_eq!(fs::read(checkpoint).unwrap(), original);
+    assert_eq!(
+        fs::read_to_string(workspace.join("sample.txt")).unwrap(),
+        "changed"
+    );
+}

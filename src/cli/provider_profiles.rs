@@ -327,14 +327,21 @@ pub(super) fn selected_profile(
         .protocol
         .endpoint_for_model(&profile.endpoint, model);
     validate_endpoint(&endpoint).map_err(|_| "invalid provider profile endpoint")?;
-    Ok((
-        profile.protocol.decision_protocol(),
-        endpoint,
-        profile
-            .protocol
-            .has_api_key()
-            .then(|| credential_name(&profile.id)),
-    ))
+    let name = profile
+        .protocol
+        .has_api_key()
+        .then(|| credential_name(&profile.id));
+    if let Some(current) = &name {
+        // Detect a stale launcher before readiness or dispatch can fall back
+        // to a different saved account. Never use the retired value for auth.
+        if std::env::var_os(current).is_none()
+            && std::env::var_os(current.replacen("REJENTT_PROVIDER_", "KRYPPER_PROVIDER_", 1))
+                .is_some()
+        {
+            return Err("rename the selected profile's launcher variable from KRYPPER_PROVIDER_ to REJENTT_PROVIDER_ or unset it to use saved settings");
+        }
+    }
+    Ok((profile.protocol.decision_protocol(), endpoint, name))
 }
 
 pub(super) fn is_profile_id_candidate(id: &str) -> bool {
@@ -343,7 +350,7 @@ pub(super) fn is_profile_id_candidate(id: &str) -> bool {
 
 pub(super) fn credential_name(id: &str) -> String {
     format!(
-        "KRYPPER_PROVIDER_{}_API_KEY",
+        "REJENTT_PROVIDER_{}_API_KEY",
         id.replace('-', "_").to_ascii_uppercase()
     )
 }
@@ -426,7 +433,7 @@ mod tests {
     #[test]
     fn profiles_round_trip_in_deterministic_id_order_without_secret_fields() {
         let directory = TempDir::new();
-        let path = directory.path().join("krypper/provider-profiles.json");
+        let path = directory.path().join("rejentt/provider-profiles.json");
         save_provider_profiles(
             &path,
             &[
@@ -446,7 +453,7 @@ mod tests {
     #[test]
     fn rejects_unknown_fields_duplicate_ids_and_untrusted_endpoints() {
         let directory = TempDir::new();
-        let path = directory.path().join("krypper/provider-profiles.json");
+        let path = directory.path().join("rejentt/provider-profiles.json");
         save_provider_profiles(
             &path,
             &[
@@ -611,8 +618,8 @@ mod tests {
     #[test]
     fn profile_lifecycle_adds_replaces_disables_enables_and_removes_last_secret() {
         let directory = TempDir::new();
-        let profile_path = directory.path().join("krypper/provider-profiles.json");
-        let credential_path = directory.path().join("krypper/credentials.json");
+        let profile_path = directory.path().join("rejentt/provider-profiles.json");
+        let credential_path = directory.path().join("rejentt/credentials.json");
         let first = compatible_profile("mock", "https://first.example/v1/chat/completions");
         add_profile(&profile_path, first.clone()).unwrap();
         assert!(add_profile(&profile_path, first.clone()).is_err());
@@ -637,7 +644,7 @@ mod tests {
     fn profile_environment_name_is_derived_from_canonical_id() {
         assert_eq!(
             credential_name("my-provider2"),
-            "KRYPPER_PROVIDER_MY_PROVIDER2_API_KEY"
+            "REJENTT_PROVIDER_MY_PROVIDER2_API_KEY"
         );
         assert!(validate_profile(&compatible_profile(
             "openai",
