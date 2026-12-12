@@ -6,7 +6,8 @@ It does not measure model quality, task completion, latency or token savings.
 
 The earlier retrieval snapshot at `ef75809` is historical. The following reflects the current
 Product source at the pinned revision; update the revision and this map together when those
-contracts change.
+contracts change. The commands below use `krypper`, the binary at that revision; the current
+CLI is `rejentt`.
 
 ## Ownership and active paths
 
@@ -19,8 +20,8 @@ contracts change.
 - **Brain / model context contract** owns prompt formatting and provider request encoding. The
   shared formatter inserts goal, observations and optional project guidance; optional repository
   excerpts are appended as untrusted data.
-- **CLI `rejentt context`** emits bounded-search JSON by default or a module-map JSON with
-  `--repository-map`. **CLI `rejentt task --repository-context-json PATH`** accepts either a
+- **CLI `krypper context`** emits bounded-search JSON by default or a module-map JSON with
+  `--repository-map`. **CLI `krypper task --repository-context-json PATH`** accepts either a
   `snippets` or `modules` array, validates its declared and measured byte counts, and passes it to
   an OpenAI-compatible provider. Task does not collect repository context automatically in this
   CLI path.
