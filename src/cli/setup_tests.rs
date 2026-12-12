@@ -600,6 +600,73 @@ fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
 }
 
 #[test]
+fn combined_nvidia_setup_checks_isolated_rotation_before_shared_migration() {
+    use crate::cli::credential_vault::{defer_next_cleanup_for, CredentialsEnvelope};
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let isolated = paths.nvidia_nim_credentials();
+    let mut store = CredentialStore::empty();
+    store.insert(NVIDIA_NIM_API_KEY, "synthetic-existing".to_owned());
+    save_credentials(&isolated, &mut store).unwrap();
+    let before = fs::read(&isolated).unwrap();
+    let envelope = CredentialsEnvelope::parse(&before).unwrap();
+    let plaintext = br#"{"OPENAI_API_KEY":"synthetic-shared"}"#;
+    super::super::settings::write_private_file(&paths.credentials, plaintext, "credential store")
+        .unwrap();
+
+    for outage in [true, false] {
+        let mut input =
+            &b"y\ny\nNVIDIA NIM\nnvidia/nemotron-3-nano-omni-30b-a3b-reasoning\ny\nn\n"[..];
+        let mut error = Vec::new();
+        let result = configure_with_credentials(
+            &paths,
+            &mut input,
+            &mut Vec::new(),
+            &mut error,
+            |_, _, _, selected| {
+                selected.insert(NVIDIA_NIM_API_KEY, "synthetic-updated".to_owned());
+                if outage {
+                    defer_next_cleanup_for(envelope.key_reference());
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        if outage {
+            assert_eq!(result, 2);
+            assert!(String::from_utf8_lossy(&error).contains("vault is unavailable"));
+            assert!(!paths.model.try_exists().unwrap());
+            assert!(fs::read(&paths.credentials).unwrap() == plaintext);
+            assert_eq!(fs::read(&isolated).unwrap(), before);
+            for path in [&paths.credentials, &isolated] {
+                assert!(!path
+                    .with_file_name("credentials.json.pending")
+                    .try_exists()
+                    .unwrap());
+            }
+        } else {
+            assert_eq!(result, 0);
+            assert!(paths.model.try_exists().unwrap());
+            assert_eq!(
+                load_credentials(&paths.credentials)
+                    .unwrap()
+                    .unwrap()
+                    .get("OPENAI_API_KEY"),
+                Some("synthetic-shared")
+            );
+            assert_eq!(
+                load_credentials(&isolated)
+                    .unwrap()
+                    .unwrap()
+                    .get(NVIDIA_NIM_API_KEY),
+                Some("synthetic-updated")
+            );
+        }
+    }
+    super::super::settings::remove_settings(&paths).unwrap();
+}
+
+#[test]
 fn nvidia_builtin_setup_preserves_the_original_encrypted_credential_generation() {
     let directory = crate::test_support::TempDir::new();
     let paths = settings_paths(&directory);

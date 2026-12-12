@@ -1009,6 +1009,11 @@ again to reload them before saving. An outage during a write can still require
 transaction recovery when the vault is available again. Explicit credential
 removal and reset still require deletion from both vault namespaces.
 
+When NVIDIA setup also migrates an approved plaintext store, Rejentt checks
+the isolated save before replacing the shared file. The two stores commit
+separately. If the second write fails, the shared migration can remain in
+place. Check `rejentt setup --status` and retry setup after recovery.
+
 Environment variables override each matching saved credential. A set but
 invalid environment value does not fall back to the saved value. `--no-config`
 ignores saved model defaults and saved credentials for one run; provider

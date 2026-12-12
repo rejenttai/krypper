@@ -24,8 +24,8 @@ use super::help::{usage_error, write_setup_help};
 use super::settings::{
     ensure_shared_credentials_unchanged, load_credentials, load_legacy_credentials,
     lock_provider_settings, save_credentials, save_credentials_after_approved_migration,
-    save_model_configuration, user_settings_paths, CredentialStore, CredentialStoreError,
-    UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    save_model_configuration, save_nvidia_with_approved_migration, user_settings_paths,
+    CredentialStore, CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use super::setup_probe::test_connection;
 use crate::brain::ProviderDescriptor;
@@ -287,19 +287,20 @@ fn configure_with_credentials(
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }
     }
-    let save_result = (|| {
-        if migration_approved {
-            save_credentials_after_approved_migration(&paths.credentials, &mut credentials)?;
-        } else if !nvidia_nim {
-            save_credentials(&paths.credentials, &mut credentials)?;
+    let save_result = match (migration_approved, nvidia_nim) {
+        (true, true) => save_nvidia_with_approved_migration(paths, &mut credentials, &mut isolated),
+        (true, false) => {
+            save_credentials_after_approved_migration(&paths.credentials, &mut credentials)
+                .map_err(|error| error.to_string())
         }
-        if nvidia_nim {
-            save_credentials(&isolated_path, &mut isolated)?;
+        (false, true) => {
+            save_credentials(&isolated_path, &mut isolated).map_err(|error| error.to_string())
         }
-        Ok::<(), CredentialStoreError>(())
-    })();
+        (false, false) => save_credentials(&paths.credentials, &mut credentials)
+            .map_err(|error| error.to_string()),
+    };
     if let Err(message) = save_result {
-        return usage_error(error, Some("setup"), &message.to_string());
+        return usage_error(error, Some("setup"), &message);
     }
     let routing = existing_defaults.as_ref();
     if let Err(message) = save_model_configuration(
@@ -310,6 +311,9 @@ fn configure_with_credentials(
         routing.is_some_and(|value| value.allow_cross_provider_data_transfer),
         routing.and_then(|value| value.fallback_budget_micro_usd),
     ) {
+        if migration_approved && nvidia_nim {
+            writeln!(error, "Shared migration and NVIDIA credential save completed; check model defaults before retrying.")?;
+        }
         return usage_error(error, Some("setup"), &message.to_string());
     }
     // Interactive diagnostics and optional provider calls do not hold the lock.

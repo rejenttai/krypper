@@ -995,12 +995,74 @@ fn save_credentials_with_legacy_replacement(
     )
 }
 
+// Called only by setup under the provider settings lock. Keep the isolated
+// lock through preflight and migration. Other operations take one credential
+// lock at a time, including reset, which releases shared before isolated.
+pub(super) fn save_nvidia_with_approved_migration(
+    paths: &UserSettingsPaths,
+    shared: &mut CredentialStore,
+    isolated: &mut CredentialStore,
+) -> Result<(), String> {
+    save_nvidia_migration_using(paths, shared, isolated, &PrivateCredentialFileWriter)
+}
+
+fn save_nvidia_migration_using(
+    paths: &UserSettingsPaths,
+    shared: &mut CredentialStore,
+    isolated: &mut CredentialStore,
+    isolated_writer: &dyn CredentialFileWriter,
+) -> Result<(), String> {
+    let path = paths.nvidia_nim_credentials();
+    if isolated.get(NVIDIA_NIM_API_KEY).is_none() {
+        return Err(CredentialStoreError::InvalidValue(path).to_string());
+    }
+    validate_credential_values(&path, &isolated.values).map_err(|error| error.to_string())?;
+    let mut migrated = false;
+    save_credentials_with_precommit(
+        &path,
+        isolated,
+        &*credential_vault::default_master_key_store(),
+        isolated_writer,
+        false,
+        || {
+            save_credentials_after_approved_migration(&paths.credentials, shared)?;
+            migrated = true;
+            Ok(())
+        },
+    )
+    .map_err(|error| {
+        if migrated {
+            format!("Shared credential migration completed, but NVIDIA setup did not finish; check settings and retry: {error}")
+        } else {
+            error.to_string()
+        }
+    })
+}
+
 fn save_credentials_using(
     path: &Path,
     credentials: &mut CredentialStore,
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
     allow_legacy_replacement: bool,
+) -> Result<(), CredentialStoreError> {
+    save_credentials_with_precommit(
+        path,
+        credentials,
+        key_store,
+        writer,
+        allow_legacy_replacement,
+        || Ok(()),
+    )
+}
+
+fn save_credentials_with_precommit(
+    path: &Path,
+    credentials: &mut CredentialStore,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+    allow_legacy_replacement: bool,
+    before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<(), CredentialStoreError> {
     // A brief recovery at preflight cannot make a deferred snapshot
     // writable. Require a fresh authenticated load with successful cleanup.
@@ -1063,6 +1125,7 @@ fn save_credentials_using(
         old_key_reference: old_key_reference.clone(),
         new_key_reference: Some(new_key_reference.clone()),
     };
+    before_rotation()?;
     write_credential_journal(path, &journal, writer)?;
 
     if key_store

@@ -1206,6 +1206,52 @@ fn encrypted_provider_name_collision_preserves_the_previous_envelope_and_key() {
 }
 
 #[test]
+fn combined_nvidia_migration_rejects_empty_input_and_reports_partial_commit() {
+    let directory = TempDir::new();
+    let root = directory.path().join("rejentt");
+    let paths = UserSettingsPaths {
+        model: root.join("config.toml"),
+        credentials: root.join(CREDENTIALS_FILE),
+        permission_mode: root.join(PERMISSION_MODE_FILE),
+        provider_profiles: root.join(PROVIDER_PROFILES_FILE),
+        model_evidence: root.join(MODEL_EVIDENCE_FILE),
+        model_evidence_key: root.join(MODEL_EVIDENCE_KEY_FILE),
+        offline_process: root.join(OFFLINE_PROCESS_FILE),
+    };
+    let plaintext = br#"{"OPENAI_API_KEY":"synthetic-shared"}"#;
+    write_private_file(&paths.credentials, plaintext, "credential store").unwrap();
+    let mut shared = load_legacy_credentials(&paths.credentials).unwrap();
+    let mut isolated = CredentialStore::empty();
+    let lock = lock_provider_settings(&paths).unwrap();
+    assert!(save_nvidia_with_approved_migration(&paths, &mut shared, &mut isolated).is_err());
+    assert!(fs::read(&paths.credentials).unwrap() == plaintext);
+
+    isolated.insert(NVIDIA_NIM_API_KEY, "synthetic-nvidia".to_owned());
+    let error = save_nvidia_migration_using(
+        &paths,
+        &mut shared,
+        &mut isolated,
+        &FailBeforeCredentialReplace,
+    )
+    .unwrap_err();
+    assert!(error.contains("Shared credential migration completed"));
+    assert!(!error.contains("synthetic"));
+    assert!(!paths.nvidia_nim_credentials().try_exists().unwrap());
+    assert!(!credential_journal_path(&paths.nvidia_nim_credentials())
+        .try_exists()
+        .unwrap());
+    assert_eq!(
+        load_credentials(&paths.credentials)
+            .unwrap()
+            .unwrap()
+            .get("OPENAI_API_KEY"),
+        Some("synthetic-shared")
+    );
+    drop(lock);
+    remove_settings(&paths).unwrap();
+}
+
+#[test]
 fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers() {
     struct NoWrites;
     impl CredentialFileWriter for NoWrites {
