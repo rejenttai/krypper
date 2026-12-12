@@ -45,7 +45,22 @@ impl HostLease {
     pub(super) fn acquire() -> Result<Self, HostLeaseError> {
         let uid = effective_uid();
         let directory = PathBuf::from(format!("/run/user/{uid}"));
-        let metadata = fs::symlink_metadata(&directory).map_err(HostLeaseError::Unavailable)?;
+        Self::acquire_in(&directory, |unit| {
+            bounded_host(host_command("/usr/bin/systemctl").args([
+                "--user",
+                "show",
+                unit,
+                "--property=LoadState,ActiveState",
+            ]))
+        })
+    }
+
+    fn acquire_in(
+        directory: &Path,
+        query_state: impl Fn(&str) -> io::Result<String>,
+    ) -> Result<Self, HostLeaseError> {
+        let uid = effective_uid();
+        let metadata = fs::symlink_metadata(directory).map_err(HostLeaseError::Unavailable)?;
         if !metadata.is_dir() || metadata.uid() != uid || metadata.mode() & 0o022 != 0 {
             return Err(HostLeaseError::Unavailable(io::Error::other(
                 "untrusted runtime directory",
@@ -54,7 +69,7 @@ impl HostLease {
         // Acquire old then new, consistently across all current processes. An
         // outgoing process holds the old name, so it blocks this process before
         // any cleanup receipt can be inspected or a new run can be admitted.
-        let locks = acquire_lease_files(&directory, uid)?;
+        let locks = acquire_lease_files(directory, uid)?;
         let lease = Self {
             _locks: locks,
             receipt: directory.join(CURRENT_RECEIPT_NAME),
@@ -63,12 +78,16 @@ impl HostLease {
             directory.join(LEGACY_RECEIPT_NAME),
             directory.join(CURRENT_RECEIPT_NAME),
         ] {
-            lease.recover_previous_at(&receipt)?;
+            lease.recover_previous_at(&receipt, &query_state)?;
         }
         Ok(lease)
     }
 
-    fn recover_previous_at(&self, receipt_path: &Path) -> Result<(), HostLeaseError> {
+    fn recover_previous_at(
+        &self,
+        receipt_path: &Path,
+        query_state: &impl Fn(&str) -> io::Result<String>,
+    ) -> Result<(), HostLeaseError> {
         let uid = effective_uid();
         let mut previous = String::new();
         let receipt = match OpenOptions::new()
@@ -118,13 +137,7 @@ impl HostLease {
             )));
         }
 
-        let state = bounded_host(host_command("/usr/bin/systemctl").args([
-            "--user",
-            "show",
-            unit,
-            "--property=LoadState,ActiveState",
-        ]))
-        .map_err(HostLeaseError::CleanupUnconfirmed)?;
+        let state = query_state(unit).map_err(HostLeaseError::CleanupUnconfirmed)?;
         parse_previous_unit_state(&state).map_err(HostLeaseError::CleanupUnconfirmed)?;
         if let Some(group) = group {
             let group = Path::new(group);
@@ -334,7 +347,7 @@ mod recovery_state_tests {
     };
     use std::fs;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
     use std::sync::Mutex;
 
@@ -343,7 +356,7 @@ mod recovery_state_tests {
     impl TempDirectory {
         fn new() -> Self {
             let path = std::env::temp_dir().join(format!("rejentt-lease-{}", uuid::Uuid::new_v4()));
-            fs::create_dir(&path).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
             Self(path)
         }
 
@@ -398,14 +411,42 @@ mod recovery_state_tests {
         fs::write(&receipt, "untrusted-unit\n").unwrap();
         let metadata = fs::metadata(&receipt).unwrap();
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
-        let lease = super::HostLease {
-            _locks: Vec::new(),
-            receipt: directory.path().join("rejentt-offline-cargo.receipt"),
-        };
         assert!(matches!(
-            lease.recover_previous_at(&receipt),
+            super::HostLease::acquire_in(directory.path(), |_| panic!(
+                "invalid unit must not be queried"
+            )),
             Err(HostLeaseError::CleanupUnconfirmed(_))
         ));
+    }
+
+    #[test]
+    fn previous_receipt_blocks_acquisition_until_the_unit_stops() {
+        let directory = TempDirectory::new();
+        let receipt = directory.path().join("krypper-offline-cargo.receipt");
+        let unit = format!("krypper-test-{}.service", uuid::Uuid::new_v4());
+        let contents = format!("{unit}\n");
+        fs::write(&receipt, &contents).unwrap();
+
+        for state in ["active", "inactive"] {
+            let queried = std::cell::Cell::new(false);
+            let result = super::HostLease::acquire_in(directory.path(), |name| {
+                assert_eq!(name, unit);
+                queried.set(true);
+                Ok(format!("LoadState=loaded\nActiveState={state}\n"))
+            });
+            assert!(queried.get());
+            if state == "active" {
+                assert!(matches!(result, Err(HostLeaseError::CleanupUnconfirmed(_))));
+                assert_eq!(fs::read_to_string(&receipt).unwrap(), contents);
+            } else {
+                let lease = result.unwrap();
+                assert_eq!(
+                    lease.receipt,
+                    directory.path().join("rejentt-offline-cargo.receipt")
+                );
+                assert!(!receipt.try_exists().unwrap());
+            }
+        }
     }
 
     #[test]
