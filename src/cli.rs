@@ -115,7 +115,14 @@ fn needs_settings_before_dispatch(args: &[OsString]) -> bool {
     let Some(command) = args.first().and_then(|argument| argument.to_str()) else {
         return false;
     };
-    matches!(command, "task" | "setup") && !contains_help_before_terminator(&args[1..])
+    if contains_help_before_terminator(&args[1..]) {
+        return false;
+    }
+    match command {
+        "setup" => true,
+        "task" => !task::is_settings_independent(&args[1..]),
+        _ => false,
+    }
 }
 
 fn run_with(

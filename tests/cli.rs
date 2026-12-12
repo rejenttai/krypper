@@ -374,6 +374,73 @@ fn retired_config_launcher_only_blocks_commands_that_need_migration() {
 }
 
 #[test]
+fn task_no_config_skips_migration_only_for_settings_independent_tasks() {
+    let workspace = TempDir::new();
+    for retired_override in [false, true] {
+        // A missing workspace stops after provider setup, before any model request.
+        let mut cmd = command(
+            Some(workspace.path()),
+            &[
+                "task",
+                "--goal",
+                "sample",
+                "--max-actions",
+                "1",
+                "--no-config",
+                "--provider",
+                "openai",
+                "--model",
+                "sample",
+                "--workspace",
+                "missing",
+            ],
+        );
+        let xdg = cmd._config_root.path().join("xdg-config");
+        fs::create_dir_all(xdg.join("krypper")).unwrap();
+        if retired_override {
+            cmd.env_remove("REJENTT_CONFIG")
+                .env("KRYPPER_CONFIG", xdg.join("old.toml"));
+        } else {
+            fs::create_dir_all(xdg.join("rejentt")).unwrap();
+        }
+        let output = cmd.env("OPENAI_API_KEY", "synthetic").output().unwrap();
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("invalid workspace path"),
+            "{}",
+            stderr(&output)
+        );
+        assert!(xdg.join("krypper").is_dir());
+        assert_eq!(xdg.join("rejentt").is_dir(), !retired_override);
+    }
+
+    for args in [
+        &["task", "--goal", "--no-config", "--max-actions", "1"][..],
+        &[
+            "task",
+            "--no-config",
+            "--resume",
+            "saved",
+            "--max-actions",
+            "1",
+        ],
+        &["task", "--no-config", "--sandbox-profile", "offline"],
+        &["task", "--no-config", "--provider", "local-profile"],
+    ] {
+        let mut cmd = command(Some(workspace.path()), args);
+        let xdg = cmd._config_root.path().join("xdg-config");
+        fs::create_dir_all(xdg.join("krypper")).unwrap();
+        fs::create_dir_all(xdg.join("rejentt")).unwrap();
+        let output = cmd.output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(
+            stderr(&output).contains("cannot migrate user settings"),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
 fn models_consumed_help_values_still_require_settings_migration() {
     let workspace = TempDir::new();
     for args in [["models", "--id", "--help"], ["models", "--provider", "-h"]] {
