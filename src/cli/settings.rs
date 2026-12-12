@@ -601,6 +601,13 @@ fn migrate_directory(previous: &Path, canonical: &Path, explicit: Option<&Path>)
             "both previous and canonical settings directories exist; neither directory was replaced",
         ));
     }
+    // A directory rename moves a link, not its target. Do not risk losing
+    // selected defaults (NotFound means "no defaults" to the loader).
+    let ordinary = previous.join("config.toml");
+    validate_moving_config(&ordinary, previous)?;
+    if let Some(path) = explicit.filter(|path| path.starts_with(previous) && *path != ordinary) {
+        validate_moving_config(path, previous)?;
+    }
     // A non-prefix spelling can still select a file inside the directory.
     // Resolve only to detect that ambiguity, never to change the selected
     // path or its authority. A missing external file has no defaults to move.
@@ -628,6 +635,18 @@ fn migrate_directory(previous: &Path, canonical: &Path, explicit: Option<&Path>)
         }
         Err(cause) => Err(cause),
     }
+}
+
+fn validate_moving_config(path: &Path, previous: &Path) -> io::Result<()> {
+    for entry in path.ancestors().take_while(|entry| *entry != previous) {
+        if path_metadata(entry)?.is_some_and(|metadata| metadata.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "migrate linked settings manually before retrying; no settings were moved",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn path_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {

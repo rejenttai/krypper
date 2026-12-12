@@ -777,6 +777,8 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
     let xdg = directory.path().join("xdg");
     let previous_directory = xdg.join("krypper");
     fs::create_dir_all(&previous_directory).unwrap();
+    let ordinary = b"model = \"example\"\n";
+    fs::write(previous_directory.join("config.toml"), ordinary).unwrap();
     let previous_config = previous_directory.join("project-config.toml");
     let contents = b"provider = \"anthropic\"\nmodel = \"claude\"\n";
     fs::write(&previous_config, contents).unwrap();
@@ -792,6 +794,8 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
     let canonical_config = xdg.join("rejentt/project-config.toml");
     assert_eq!(effective.as_deref(), Some(canonical_config.as_path()));
     assert_eq!(fs::read(canonical_config).unwrap(), contents);
+    let defaults = ordinary_config_path(Some(xdg.into_os_string()), None).unwrap();
+    assert_eq!(fs::read(defaults).unwrap(), ordinary);
     assert!(!previous_directory.exists());
 }
 
