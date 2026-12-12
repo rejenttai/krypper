@@ -799,6 +799,65 @@ fn config_override_inside_moved_settings_directory_is_remapped_without_changing_
     assert!(!previous_directory.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn linked_settings_stop_before_move_and_allow_regular_retry() {
+    use std::os::unix::fs::symlink;
+
+    for explicit in [false, true] {
+        let directory = TempDir::new();
+        let xdg = directory.path().join("xdg");
+        let previous = xdg.join("krypper");
+        let canonical = xdg.join("rejentt");
+        fs::create_dir_all(previous.join("profiles")).unwrap();
+        let contents = b"model = \"example\"\n";
+        fs::write(previous.join("profiles/default.toml"), contents).unwrap();
+
+        // Both relative links would survive a rename. Even these require a
+        // manual decision, whether the link is the file or a parent.
+        let (link, target, selected) = if explicit {
+            ("current", "profiles", "current/default.toml")
+        } else {
+            ("config.toml", "profiles/default.toml", "config.toml")
+        };
+        let binding = previous.join(link);
+        symlink(target, &binding).unwrap();
+        let migrate = || {
+            migrate_previous_user_settings_from(
+                Some(xdg.clone().into_os_string()),
+                None,
+                None,
+                explicit.then(|| previous.join(selected).into_os_string()),
+            )
+        };
+
+        let error = migrate().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error
+            .to_string()
+            .contains("migrate linked settings manually"));
+        assert_eq!(fs::read_link(&binding).unwrap(), Path::new(target));
+        assert_eq!(fs::read(previous.join(selected)).unwrap(), contents);
+        assert!(!canonical.try_exists().unwrap());
+
+        fs::remove_file(&binding).unwrap();
+        if explicit {
+            fs::create_dir(&binding).unwrap();
+        }
+        fs::write(previous.join(selected), contents).unwrap();
+        assert_eq!(
+            migrate().unwrap(),
+            explicit.then(|| canonical.join(selected))
+        );
+        assert_eq!(fs::read(canonical.join(selected)).unwrap(), contents);
+        assert_eq!(
+            fs::read(canonical.join("profiles/default.toml")).unwrap(),
+            contents
+        );
+        assert!(!previous.try_exists().unwrap());
+    }
+}
+
 #[test]
 fn indirect_config_override_stops_before_move_and_accepts_direct_retry() {
     let directory = TempDir::new();
