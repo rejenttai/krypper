@@ -464,6 +464,65 @@ fn providers_filter_by_catalog_id_and_reject_unknown_or_duplicate_options() {
 }
 
 #[test]
+fn provider_search_is_offline_and_does_not_change_exact_selection() {
+    let workspace = TempDir::new();
+    let config_path = workspace.path().join("config.toml");
+    let invalid_config = b"synthetic-private-value = [invalid";
+    fs::write(&config_path, invalid_config).unwrap();
+    let browse = |args: &[&str]| {
+        let mut cmd = command(Some(workspace.path()), args);
+        cmd.env("REJENTT_CONFIG", &config_path);
+        cmd.env("OPENAI_API_KEY", "example-sensitive-value-never-print");
+        cmd.output().expect("browse providers")
+    };
+    let all = browse(&["providers", "--json"]);
+    assert!(all.status.success(), "{}", stderr(&all));
+    let all: Vec<serde_json::Value> = serde_json::from_slice(&all.stdout).unwrap();
+    let filtered = browse(&["providers", "--search", " CLOUDFLARE-WORKERS ", "--json"]);
+    assert!(filtered.status.success(), "{}", stderr(&filtered));
+    assert!(filtered.stderr.is_empty());
+    let rows: Vec<serde_json::Value> = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["cloudflare", "cloudflare-ai-gateway"]
+    );
+    for row in &rows {
+        assert_eq!(
+            row,
+            all.iter().find(|entry| entry["id"] == row["id"]).unwrap()
+        );
+    }
+    let text = browse(&["providers", "--search", "CLOUDFLARE-WORKERS"]);
+    assert!(text.status.success(), "{}", stderr(&text));
+    assert!(stdout(&text)
+        .lines()
+        .any(|line| line.starts_with("cloudflare\t")));
+    assert!(stdout(&text)
+        .lines()
+        .any(|line| line.starts_with("cloudflare-ai-gateway\t")));
+    let empty = browse(&["providers", "--search", "absent_fixture_query", "--json"]);
+    assert!(empty.status.success(), "{}", stderr(&empty));
+    assert_eq!(stdout(&empty).trim(), "[]");
+    for args in [
+        &["providers", "--provider", "CLOUDFLARE-WORKERS"][..],
+        &["providers", "--search", " "][..],
+        &["providers", "--search", "--json"][..],
+        &["providers", "--search", "cloudflare", "--search", "openai"][..],
+        &["providers", "--provider", "openai", "--search", "open"][..],
+        &["providers", "--search", "open", "--provider", "openai"][..],
+    ] {
+        let output = browse(args);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(output.stdout.is_empty());
+        assert!(stderr(&output).contains("usage: rejentt providers"));
+    }
+    assert_eq!(fs::read(config_path).unwrap(), invalid_config);
+    assert_eq!(fs::read_dir(workspace.path()).unwrap().count(), 1);
+}
+
+#[test]
 fn setup_help_describes_local_configuration_and_masked_credentials() {
     let output = run(None, &["setup", "--help"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));

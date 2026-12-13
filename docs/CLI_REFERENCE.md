@@ -1029,6 +1029,10 @@ Run `rejentt providers` to browse the bundled provider directory without
 configuring a provider, reading credentials, or using the network. Use
 `rejentt providers --provider nvidia --json` to inspect a catalog entry;
 use `rejentt providers --provider openai` to inspect an existing built-in.
+For a partial, ASCII case-insensitive lookup, run
+`rejentt providers --search cloudflare --json`. Search matches provider IDs,
+labels, aliases, and catalog IDs. No matches returns an empty list; search and
+`--provider` cannot be combined. Search never selects or enables a connection.
 
 A listed provider is not necessarily connectable through built-in setup.
 The directory reports connection methods only from trusted built-in definitions,

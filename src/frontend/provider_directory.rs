@@ -56,6 +56,25 @@ impl ProviderDirectoryEntry {
     pub fn matches(&self, id: &str) -> bool {
         self.id == id || self.aliases.contains(&id) || self.catalog_ids.iter().any(|key| key == id)
     }
+
+    /// Filters discovery results without resolving a connection selector.
+    /// ASCII letters are matched case-insensitively; other bytes compare exactly.
+    pub fn matches_search(&self, query: &str) -> bool {
+        let query = query.trim().as_bytes();
+        if query.is_empty() {
+            return false;
+        }
+        let matches = |field: &str| {
+            field
+                .as_bytes()
+                .windows(query.len())
+                .any(|part| part.eq_ignore_ascii_case(query))
+        };
+        matches(&self.id)
+            || matches(&self.label)
+            || self.aliases.iter().any(|alias| matches(alias))
+            || self.catalog_ids.iter().any(|id| matches(id))
+    }
 }
 
 /// Joins the shipped model snapshot to trusted built-ins. Does not load user
@@ -215,5 +234,18 @@ mod tests {
             .iter()
             .all(|entry| entry.configured.is_none() && entry.live_verified.is_none()));
         assert!(!is_catalog_id("bad\x1b[2J"));
+        assert!(advisory.matches_search(" OPENAI-CHATGPT "));
+        assert!(!advisory.matches_search(" "));
+        assert!(!advisory.matches("OPENAI-CHATGPT"));
+        assert!(nvidia.matches_search("VIDIA_N"));
+        assert!(entry("gemini").matches_search("GOOGLE"));
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| entry.matches_search("WORKERS-AI"))
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["cloudflare", "cloudflare-ai-gateway"]
+        );
     }
 }
