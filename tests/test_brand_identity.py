@@ -37,6 +37,27 @@ class BrandIdentityTests(unittest.TestCase):
         scanner.scan(entry + b"\n" + entry, GUARD.SELF, exempt_definition=True)
         self.assertEqual(scanner.findings, [{"path": GUARD.SELF, "line": 2}])
 
+    def test_reports_distinct_text_lines_in_order(self):
+        scanner = GUARD.Scanner()
+        marker = GUARD.RETIRED
+        data = b"header\n" + marker + b" " + marker + b"\n\n"
+        data += GUARD.DETECTOR_DEFINITION + b"\n" + marker
+        scanner.scan(data, GUARD.SELF, exempt_definition=True)
+        self.assertEqual(
+            scanner.findings,
+            [{"path": GUARD.SELF, "line": 2}, {"path": GUARD.SELF, "line": 5}],
+        )
+
+    def test_definition_embedded_in_longer_line_is_not_exempt(self):
+        scanner = GUARD.Scanner()
+        entry = GUARD.DETECTOR_DEFINITION
+        scanner.scan(b"x" + entry + b"\n" + entry + b" # comment\n" + entry,
+                     GUARD.SELF, exempt_definition=True)
+        self.assertEqual(
+            scanner.findings,
+            [{"path": GUARD.SELF, "line": 1}, {"path": GUARD.SELF, "line": 2}],
+        )
+
     def test_zip_with_nested_gzip(self):
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as archive:

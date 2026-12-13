@@ -55,25 +55,32 @@ class Scanner:
             self.finding(label or path, {"location": "path"})
 
     def match_content(self, data, label, exempt_definition=False):
-        found = set()
+        definition_exempted = False
         binary = b"\0" in data
+        line = 1
+        previous_offset = 0
+        reported_line = 0
+        prefix_length = len(b'RETIRED = b"')
         for hit in PATTERNS.finditer(data):
             offset = hit.start()
-            if exempt_definition:
-                start = data.rfind(b"\n", 0, offset) + 1
+            if exempt_definition and not definition_exempted and offset >= prefix_length:
+                start = offset - prefix_length
+                end = start + len(DETECTOR_DEFINITION)
                 if (
-                    offset == start + len(b'RETIRED = b"')
-                    and data[start:].split(b"\n", 1)[0] == DETECTOR_DEFINITION
-                    and "definition" not in found
+                    (start == 0 or data[start - 1] == 10)
+                    and data.startswith(DETECTOR_DEFINITION, start)
+                    and (end == len(data) or data[end] == 10)
                 ):
-                    found.add("definition")
+                    definition_exempted = True
                     continue
             if binary:
                 self.finding(label, {"offset": offset})
                 return
-            line = data.count(b"\n", 0, offset) + 1
-            if line not in found:
-                found.add(line)
+            # Count each interval once, rather than rescanning the prefix for every hit.
+            line += data.count(b"\n", previous_offset, offset)
+            previous_offset = offset
+            if line != reported_line:
+                reported_line = line
                 self.finding(label, {"line": line})
 
     def scan(self, data, label, depth=0, exempt_definition=False):
