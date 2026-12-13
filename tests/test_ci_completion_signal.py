@@ -52,12 +52,14 @@ def check_runs():
 
 
 class SignalTests(unittest.TestCase):
-    def send(self, payload, checks=None, comments=()):
+    def send(self, payload, checks=None, comments=(), *, pr=PR, associated=()):
         writes = []
 
         def call(path, data=None):
             if path == "/pulls/9":
-                return PR
+                return pr
+            if path == f"/commits/{HEAD}/pulls?per_page=100":
+                return associated
             if path == "/issues/9/comments?per_page=100&page=1":
                 return comments
             if path == "/issues/9/comments":
@@ -106,6 +108,51 @@ class SignalTests(unittest.TestCase):
         body, = self.send(payload)
         existing = {"user": {"login": "github-actions[bot]"}, "body": body}
         self.assertEqual(self.send(payload, comments=[existing]), [])
+
+
+    def test_exact_main_merge_push_signals_on_the_closed_pr(self):
+        pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD,
+              "head": {"repo": {"id": REPO}, "sha": "b" * 40}}
+        payload = event(event="push", head_branch="main", pull_requests=[{"number": 99}])
+        for conclusion, expected in (("success", "passed"), ("failure", "failed"),
+                                     ("cancelled", "not-passed")):
+            with self.subTest(conclusion=conclusion):
+                checks = [c for c in check_runs() if c["name"] != "CodeQL"]
+                checks[0]["conclusion"] = conclusion
+                body, = self.send(payload, checks, pr=pr, associated=[{"number": 9}])
+                self.assertEqual(
+                    body.splitlines()[0],
+                    f"<!-- rejentt-post-merge-ci-signal:v1 {HEAD} {expected} -->",
+                )
+                self.assertEqual(self.send(
+                    payload, checks, pr=pr, associated=[{"number": 9}],
+                    comments=[{"user": {"login": "github-actions[bot]"}, "body": body}],
+                ), [])
+
+    def test_post_merge_does_not_signal_until_exact_checks_are_terminal(self):
+        pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}
+        checks = check_runs()
+        checks[0].update(status="in_progress", conclusion=None)
+        self.assertEqual(self.send(event(event="push", head_branch="main"), checks, pr=pr,
+                                   associated=[{"number": 9}]), [])
+
+    def test_noncanonical_push_does_not_post_a_signal(self):
+        pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}
+        for fields in ({"head_branch": "topic"}, {"path": ".github/workflows/unrelated.yml"},
+                       {"head_repository": {"id": 2}}, {"status": "in_progress"}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.send(event(**{
+                    "event": "push", "head_branch": "main", **fields,
+                }), check_runs(), pr=pr, associated=[{"number": 9}]), [])
+        for association, candidate in (
+            ([], pr), ([{"number": 9}], PR),
+            ([{"number": 9}], {**pr, "merged": False}),
+            ([{"number": 9}], {**pr, "merge_commit_sha": "b" * 40}),
+            ([{"number": 9}], {**pr, "head": {"repo": {"id": 2}, "sha": HEAD}}),
+        ):
+            with self.subTest(association=association, candidate=candidate):
+                self.assertEqual(self.send(event(event="push", head_branch="main"), check_runs(),
+                                           pr=candidate, associated=association), [])
 
 
 if __name__ == "__main__":

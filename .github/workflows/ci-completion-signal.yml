@@ -13,7 +13,11 @@ concurrency:
 
 jobs:
   signal:
-    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.id == github.event.repository.id
+    if: >-
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      (github.event.workflow_run.event == 'pull_request' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.name != 'Audit'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -43,6 +47,13 @@ jobs:
               "CodeQL": "github-advanced-security",
           }
 
+          POST_MERGE_WORKFLOWS = {
+              "Verify": ".github/workflows/verify.yml",
+              "MSRV": ".github/workflows/msrv.yml",
+              "Coverage": ".github/workflows/coverage.yml",
+              "CodeQL": ".github/workflows/codeql.yml",
+          }
+
           FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
 
           def terminal_outcome(conclusion):
@@ -50,46 +61,58 @@ jobs:
                   return "passed"
               return "failed" if conclusion in FAILURES else "not-passed"
 
-          def verdict(checks, head):
+          def verdict(checks, head, post_merge=False):
+              # Main pushes expose the native Analyze job, not the separate
+              # PR-only CodeQL status. Consumers still verify push workflow runs.
+              required = set(CHECKS) - {"CodeQL"} if post_merge else set(CHECKS)
               exact = {}
               for check in checks:
                   name = check["name"]
-                  if (check["head_sha"] == head and name in CHECKS
+                  if (check["head_sha"] == head and name in required
                           and check["app"]["slug"] == CHECKS[name]
                           and (name not in exact or check["id"] > exact[name]["id"])):
                       exact[name] = check
               if any(c["status"] == "completed" and c["conclusion"] in FAILURES
                      for c in exact.values()):
                   return "failed"
-              if (set(exact) == set(CHECKS) and all(c["status"] == "completed"
+              if (set(exact) == required and all(c["status"] == "completed"
                       for c in exact.values())):
                   return "passed" if all(c["conclusion"] == "success"
                                          for c in exact.values()) else "not-passed"
               return None
 
-          def matches(pr, repo_id, head):
-              return (pr["state"] == "open"
-                      and pr["base"]["ref"] == "main"
-                      and (pr["base"]["repo"] or {}).get("id") == repo_id
-                      and (pr["head"]["repo"] or {}).get("id") == repo_id
-                      and pr["head"]["sha"] == head)
+          def matches(pr, repo_id, head, post_merge):
+              same_repo = (pr["base"]["ref"] == "main"
+                           and (pr["base"]["repo"] or {}).get("id") == repo_id
+                           and (pr["head"]["repo"] or {}).get("id") == repo_id)
+              if post_merge:
+                  return (same_repo and pr["state"] == "closed" and pr.get("merged") is True
+                          and pr.get("merge_commit_sha") == head)
+              return same_repo and pr["state"] == "open" and pr["head"]["sha"] == head
 
           def send_signal(call, event, repository_id, wait=time.sleep):
               run = event["workflow_run"]
               if (event["action"] != "completed"
-                      or run["event"] != "pull_request"
                       or (run["head_repository"] or {}).get("id") != repository_id):
+                  return
+              post_merge = run["event"] == "push"
+              if post_merge:
+                  expected_path = POST_MERGE_WORKFLOWS.get(run["name"])
+                  if (run.get("head_branch") != "main" or expected_path is None
+                          or run.get("path") != expected_path or run.get("status") != "completed"):
+                      return
+              elif run["event"] != "pull_request":
                   return
               head = run["head_sha"]
               if not re.fullmatch(r"[0-9a-f]{40}", head):
                   return
-              candidates = [p["number"] for p in run.get("pull_requests", [])]
+              candidates = [] if post_merge else [p["number"] for p in run.get("pull_requests", [])]
               if not candidates:
                   candidates = [p["number"] for p in
                                 call(f"/commits/{head}/pulls?per_page=100")]
               numbers = {n for n in candidates if type(n) is int and n > 0}
               matching = [n for n in sorted(numbers)
-                          if matches(call(f"/pulls/{n}"), repository_id, head)]
+                          if matches(call(f"/pulls/{n}"), repository_id, head, post_merge)]
               if len(matching) != 1:
                   return
               number = matching[0]
@@ -103,13 +126,16 @@ jobs:
                   marker, label = "rejentt-audit-signal:v1", "Audit"
                   outcome = terminal_outcome(run["conclusion"])
               else:
-                  marker, label = "rejentt-ci-signal:v1", "CI"
+                  marker, label = (
+                      ("rejentt-post-merge-ci-signal:v1", "Post-merge CI")
+                      if post_merge else ("rejentt-ci-signal:v1", "CI")
+                  )
                   # The CodeQL check can appear shortly after its workflow completes.
                   for attempt in range(5):
                       checks = call(f"/commits/{head}/check-runs?filter=latest&per_page=100")
                       if checks["total_count"] > 100:
                           return  # Do not use a partial or ambiguous result.
-                      outcome = verdict(checks["check_runs"], head)
+                      outcome = verdict(checks["check_runs"], head, post_merge)
                       if outcome:
                           break
                       if attempt < 4:
@@ -130,7 +156,7 @@ jobs:
                       break
               else:
                   return
-              if matches(call(f"/pulls/{number}"), repository_id, head):
+              if matches(call(f"/pulls/{number}"), repository_id, head, post_merge):
                   call(path, {"body": body})
 
           def main():
