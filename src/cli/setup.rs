@@ -157,10 +157,6 @@ fn configure_with_credentials(
         }
         Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
     };
-    // NVIDIA setup can commit defaults without calling the shared writer.
-    if let Err(message) = credentials.ensure_writable() {
-        return usage_error(error, Some("setup"), &message.to_string());
-    }
     if existing_defaults.is_some() || !credentials.is_empty() {
         writeln!(
             output,
@@ -212,9 +208,6 @@ fn configure_with_credentials(
         CredentialStore::empty()
     };
     let selected = if nvidia_nim {
-        if let Err(message) = isolated.ensure_writable() {
-            return usage_error(error, Some("setup"), &message.to_string());
-        }
         &mut isolated
     } else {
         &mut credentials
