@@ -231,10 +231,10 @@ def exercise_compact_palette(c):
     c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
     c.write(b"z")
     c.output.expect(b"matching", allow_cursor_visibility=True)
-    # Close with the same control key, unambiguous even when X follows it.
-    # If search leaked into the draft, or the caret jumped to the end, the
-    # edited suffix would not be Xft.
-    c.write(b"\x10X")
+    # Enter on an empty result must leave the palette open. Ctrl+P then
+    # closes it; if Enter closed it instead, Ctrl+P would reopen it and X
+    # would go to search. The suffix also checks the original draft/caret.
+    c.write(b"\r\x10X")
     c.output.expect(b"Xft", allow_cursor_visibility=True)
     c.write(b"\x1b[H" + b"\x1b[3~" * 6 + b"/help\r")
     c.output.expect(b"Ctrl+End", allow_cursor_visibility=True)
