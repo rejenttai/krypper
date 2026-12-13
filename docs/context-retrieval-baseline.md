@@ -6,7 +6,8 @@ It does not measure model quality, task completion, latency or token savings.
 
 The earlier retrieval snapshot at `ef75809` is historical. The following reflects the current
 Product source at the pinned revision; update the revision and this map together when those
-contracts change.
+contracts change. Run the command examples below from a current checkout; the pinned revision
+records the source observations, not the invocation syntax.
 
 ## Ownership and active paths
 
