@@ -109,11 +109,23 @@ class Scanner:
         if local != member.extra:
             self.match_metadata(local, label, "zip local extra")
 
-    def scan_pax(self, headers, label, scope):
-        for key, value in sorted(headers.items()):
-            # Do not place custom field names or values in diagnostics.
-            self.match_metadata(key.encode("utf-8", "surrogateescape"), label, scope + " key")
-            self.match_metadata(value.encode("utf-8", "surrogateescape"), label, scope + " value")
+    def tar_member_parser(self, data, label):
+        match_metadata = self.match_metadata
+        raw = memoryview(data)
+
+        class PhysicalPaxTarInfo(tarfile.TarInfo):
+            def _proc_pax(self, archive):
+                # Observe physical records before tarfile merges or replaces fields.
+                # r: over BytesIO keeps the parser offset in the original TAR bytes.
+                start = archive.fileobj.tell()
+                end = start + self.size
+                if self.size < 0 or end > len(raw):
+                    raise ValueError(f"invalid tar PAX size: {label}")
+                scope = "global" if self.type == tarfile.XGLTYPE else "member"
+                match_metadata(raw[start:end], label, f"tar {scope} PAX records")
+                return super()._proc_pax(archive)
+
+        return PhysicalPaxTarInfo
 
     def scan_gzip_header(self, data, offset, label):
         if len(data) - offset < 10:
@@ -191,20 +203,13 @@ class Scanner:
         if name.endswith((".tar", ".tar.gz::<gzip>", ".tgz::<gzip>")) or (
             data[257:262] == b"ustar"
         ):
-            with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
-                last_global = None
+            with tarfile.open(
+                fileobj=io.BytesIO(data), mode="r:",
+                tarinfo=self.tar_member_parser(data, label),
+            ) as archive:
                 for member in archive:
-                    if archive.pax_headers != last_global:
-                        self.scan_pax(archive.pax_headers, label, "tar global PAX")
-                        last_global = archive.pax_headers.copy()
                     member_label = f"{label}::{member.name}"
                     self.match_path(member.name, member_label)
-                    self.scan_pax(
-                        {k: v for k, v in member.pax_headers.items()
-                         if archive.pax_headers.get(k) != v},
-                        member_label,
-                        "tar member PAX",
-                    )
                     if member.issym() or member.islnk():
                         self.match_path(member.linkname, member_label + " (link target)")
                     elif member.isfile():
@@ -222,8 +227,6 @@ class Scanner:
                                     and payload == self.detector_blob
                                 ),
                             )
-                if archive.pax_headers != last_global:
-                    self.scan_pax(archive.pax_headers, label, "tar global PAX")
                 # tarfile can stop at an invalid subsequent header without raising.
                 # Its logical end must land on two zero blocks and only zero padding.
                 end = archive.offset

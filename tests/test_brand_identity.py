@@ -191,8 +191,22 @@ class BrandIdentityTests(unittest.TestCase):
             archive.addfile(item, io.BytesIO(b"x"))
         code, stdout, stderr = self.run_artifact(output.getvalue(), "pax.tar")
         self.assertEqual(code, 1)
-        for label in ("tar global PAX value", "tar member PAX key", "tar member PAX value"):
+        for label in ("tar global PAX records", "tar member PAX records"):
             self.assertIn(label, stdout)
+        self.assertNotIn(marker, stdout + stderr)
+
+    def test_tar_scans_physical_global_records_before_last_value_wins(self):
+        output = io.BytesIO()
+        marker = GUARD.RETIRED.decode()
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": "current"}) as archive:
+            archive.addfile(tarfile.TarInfo("clean.txt"))
+        archive = output.getvalue()
+        self.assertEqual(self.run_artifact(archive, "pax.tar")[0], 0)
+        earlier = tarfile.TarInfo.create_pax_global_header({"comment": marker})
+        code, stdout, stderr = self.run_artifact(earlier + archive, "pax.tar")
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.count("tar global PAX records"), 1)
         self.assertNotIn(marker, stdout + stderr)
 
     def test_corrupt_gzip_payload_is_scan_error_not_finding(self):
