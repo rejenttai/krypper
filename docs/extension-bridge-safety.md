@@ -178,27 +178,6 @@ mode does not authorize extensions or bypass their exact approval.
   commands, grants or policy; loading never activates a skill, injects context,
   downloads content or changes authority. Bounded selection and injection are a
   separate later subtask.
-- Existing repository-local manifests can be converted with
-  `python3 scripts/migrate-workspace-skills.py --workspace PATH --apply`. The
-  script defaults to a dry run and atomically renames the entire skill directory,
-  preserving its files, permissions, links and other directory metadata. It
-  updates only a parsed top-level `schema` value in JSON manifests, including
-  manifests under nested host-supplied paths. Pause editors before applying.
-  The script moves each original to a sibling with suffix `.rejentt-original`
-  before publishing without replacement. The manifest can briefly be absent.
-  Compare retained originals for late edits before removing backups. If a
-  crash leaves only the backup, restore it to the missing original name,
-  then rerun. If both exist, preserve both and reconcile edits before moving
-  the backup aside and retrying. Never overwrite an editor's new file.
-- If a manifest needing a schema update has multiple hard links, both dry
-  run and apply refuse it. Retrying unchanged will not help. Pause writers
-  and confirm that the manifest may be separated from its other names.
-  Preserve the original outside the skill tree under an unused name on
-  the same filesystem. Put an independent regular copy at the reported
-  path without overwriting any new file. Verify identical contents, owner,
-  permissions and a link count of one before rerunning the dry run, then
-  `--apply`. Never edit the shared file in place. If sharing is required
-  or permissions cannot be preserved, leave the original intact and stop.
 - Backward compatibility: additive crate-private module with no new dependency,
   grant, registry entry, provider schema or CLI change.
 

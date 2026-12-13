@@ -4,14 +4,13 @@ use super::model_catalog::{
     cache_path_for_user_settings, catalog_from_snapshot, load_catalog, refresh_user_catalog,
     CatalogOrigin,
 };
-use super::settings::{migrate_previous_user_settings, user_settings_paths};
+use super::settings::user_settings_paths;
 use std::ffi::OsString;
 use std::io::{self, Write};
 
 pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
     run_with_cache_path(args, out, err, || {
-        migrate_previous_user_settings()?;
-        Ok(user_settings_paths().map(|paths| cache_path_for_user_settings(&paths.model)))
+        user_settings_paths().map(|paths| cache_path_for_user_settings(&paths.model))
     })
 }
 
@@ -19,7 +18,7 @@ fn run_with_cache_path(
     args: &[OsString],
     out: &mut dyn Write,
     err: &mut dyn Write,
-    resolve_cache_path: impl FnOnce() -> io::Result<Option<std::path::PathBuf>>,
+    resolve_cache_path: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> io::Result<i32> {
     let mut provider: Option<&str> = None;
     let mut id: Option<&str> = None;
@@ -78,13 +77,7 @@ fn run_with_cache_path(
     }
 
     // Only the parser can tell help from a value consumed by --id or --provider.
-    let cache_path = match resolve_cache_path() {
-        Ok(path) => path,
-        Err(error) => {
-            writeln!(err, "rejentt: cannot migrate user settings: {error}")?;
-            return Ok(1);
-        }
-    };
+    let cache_path = resolve_cache_path();
     let loaded = if refresh {
         let Some(cache_path) = cache_path.as_deref() else {
             return usage(
@@ -436,7 +429,7 @@ mod tests {
     use super::*;
 
     fn run_bundled(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
-        run_with_cache_path(args, out, err, || Ok(None))
+        run_with_cache_path(args, out, err, || None)
     }
 
     #[test]

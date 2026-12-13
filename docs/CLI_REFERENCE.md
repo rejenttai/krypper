@@ -1022,10 +1022,8 @@ flags ignore the saved model/provider pair but can still use saved credentials.
 `REJENTT_CONFIG` overrides the model defaults read by `task`; `rejentt setup`
 always writes to the ordinary per-user configuration directory.
 
-If your launcher still sets `KRYPPER_CONFIG`, rename it to `REJENTT_CONFIG`
-and keep the absolute path. A nonempty current setting takes precedence.
-With only the retired setting populated, commands that require settings
-migration stop before moving files rather than silently choosing defaults.
+Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
+from a different file. Rejentt does not move existing settings directories.
 
 ### Browse provider connections
 
@@ -1050,9 +1048,7 @@ Browse the bundled NVIDIA records with `rejentt providers --provider nvidia`.
 The underscore in the built-in selector keeps any existing custom profile
 called `nvidia` distinct; its credentials and destination are unchanged.
 Setup saves the built-in NVIDIA NIM key in an encrypted file separate from
-the shared provider credentials. If migration moves the per-user settings
-directory, an older build that looks in the previous location will not find
-the moved credentials. Rolling back the binary alone does not restore them.
+the shared provider credentials in the ordinary Rejentt settings directory.
 
 Use the current build's `rejentt setup --reset` to remove both stores.
 Reset attempts key

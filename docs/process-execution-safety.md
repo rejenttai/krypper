@@ -103,7 +103,7 @@ unless documented separately.
 
 ## Request, evidence, and acceptance
 
-This note responds to Issue [#176](https://github.com/KrypperX/krypper/issues/176), “Define process-execution safety boundary before implementation.” Its structured request is:
+This note responds to Issue [#176](https://github.com/rejenttai/rejentt/issues/176), “Define process-execution safety boundary before implementation.” Its structured request is:
 
 - **Objective:** define safe boundaries for a possible future process-execution capability before implementing an executor.
 - **Scope:** inspect product code and tests at the task base revision; separate observed behavior, proposals, and unresolved assumptions; define boundaries and contracts for command input and authorization, workspace and cwd, environment and secrets, sandbox readiness, approval, resources and output, identity and lifecycle, streaming, cancellation, signals and exit status, and errors/unknown outcomes; analyze path, symlink, injection, hostile-output and interruption risks; give concrete allowed/denied cases and focused tests; compare approaches, dependencies, platform assumptions, open questions, and a revisit trigger.
