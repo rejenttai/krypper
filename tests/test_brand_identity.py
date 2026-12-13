@@ -4,6 +4,7 @@ import contextlib
 import gzip
 import importlib.util
 import io
+import json
 import tarfile
 import tempfile
 import unittest
@@ -209,9 +210,40 @@ class BrandIdentityTests(unittest.TestCase):
                 code = GUARD.main(["--artifacts-only", "--artifact", str(files[0]),
                                    "--artifact", str(files[1])])
         self.assertEqual((code, stderr.getvalue()), (1, ""))
-        self.assertIn("artifact #1: bundle.txt", stdout.getvalue())
-        self.assertIn("artifact #2: bundle.txt", stdout.getvalue())
+        findings = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual([item.get("artifact_index") for item in findings], [1, 2])
+        self.assertTrue(all(item.get("source") == "artifact" and item["path"] == "bundle.txt"
+                            for item in findings))
         self.assertNotIn(directory, stdout.getvalue())
+
+    def test_combined_findings_identify_git_and_artifact_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory) / "bundle.txt"
+            artifact.write_bytes(GUARD.RETIRED)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(GUARD, "git", side_effect=[
+                b"a" * 40 + b"\n", b"100644 blob oid\tbundle.txt\x00",
+                str(len(GUARD.RETIRED)).encode(), GUARD.RETIRED,
+            ]), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = GUARD.main(["--artifact", str(artifact)])
+        self.assertEqual((code, stderr.getvalue()), (1, ""))
+        findings = [json.loads(line) for line in stdout.getvalue().splitlines()]
+        self.assertEqual(findings, [
+            {"path": "bundle.txt", "line": 1, "source": "git"},
+            {"path": "bundle.txt", "line": 1, "source": "artifact", "artifact_index": 1},
+        ])
+
+    def test_empty_zip_directories_are_opened_for_local_validation(self):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("empty/", b"")
+        self.assertEqual(self.run_artifact(output.getvalue(), "bundle.zip")[0], 0)
+        with patch.object(zipfile.ZipFile, "open",
+                          side_effect=zipfile.BadZipFile("local entry check failed")) as open_member:
+            code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.zip")
+        open_member.assert_called_once()
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("local entry check failed", stderr)
 
     def test_scan_error_diagnostics_are_single_line_and_escaped(self):
         with patch.object(GUARD.Scanner, "scan_artifact",

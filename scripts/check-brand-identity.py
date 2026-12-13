@@ -2,6 +2,7 @@
 """Report retired first-party brand names without printing file contents."""
 
 import argparse
+from contextlib import contextmanager
 import io
 import json
 from pathlib import Path
@@ -53,17 +54,26 @@ class Scanner:
     def __init__(self):
         self.findings = []
         self.diagnostic_bytes = 0
+        self.source = {}
         self.expanded = 0
         self.detector_archive_member = None
         self.detector_revision = None
         self.detector_blob = None
+
+    @contextmanager
+    def finding_source(self, **source):
+        previous, self.source = self.source, source
+        try:
+            yield
+        finally:
+            self.source = previous
 
     def finding(self, path, position):
         # Structured output keeps arbitrary path characters unambiguous.
         remaining = MAX_DIAGNOSTIC_BYTES - self.diagnostic_bytes
         if len(self.findings) >= MAX_FINDINGS or len(path) >= remaining:
             raise ValueError("diagnostic budget exceeded; split the scan inputs")
-        finding = {"path": path, **position}
+        finding = {"path": path, **self.source, **position}
         # JSON is ASCII-escaped; count its bytes and the output newline.
         size = len(render_finding(finding)) + 1
         if size > remaining:
@@ -234,9 +244,11 @@ class Scanner:
                     self.match_metadata(member.comment, member_label, "zip member comment")
                     self.scan_zip_extra(data, member, member_label)
                     self.match_path(member.orig_filename, member_label)
-                    if not member.is_dir() or member.file_size:
-                        with archive.open(member) as file:
-                            self.scan(read_bounded(file), member_label, depth + 1)
+                    # Opening every entry validates the local name, even for an empty directory.
+                    with archive.open(member) as file:
+                        payload = read_bounded(file)
+                    if payload or not member.is_dir():
+                        self.scan(payload, member_label, depth + 1)
             return
         if name.endswith((".tar", ".tar.gz::<gzip>", ".tgz::<gzip>")) or (
             data[257:262] == b"ustar"
@@ -276,6 +288,10 @@ class Scanner:
         self.match_content(data, label, exempt_definition)
 
     def scan_tree(self, revision):
+        with self.finding_source(source="git"):
+            self.scan_git_revision(revision)
+
+    def scan_git_revision(self, revision):
         commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
         revision_sha = commit.decode().strip()
         self.detector_archive_member = self.detector_blob = self.detector_revision = None
@@ -298,11 +314,12 @@ class Scanner:
                 self.detector_revision = revision_sha
             self.scan(payload, path, exempt_definition=detector)
 
-    def scan_artifact(self, artifact, input_index=None):
-        label = artifact.name if input_index is None else f"artifact #{input_index}: {artifact.name}"
-        self.match_path(artifact.name, label)
-        with artifact.open("rb") as file:
-            self.scan(read_bounded(file), label, source_archive=self.detector_blob is not None)
+    def scan_artifact(self, artifact, input_index=1):
+        label = artifact.name
+        with self.finding_source(source="artifact", artifact_index=input_index):
+            self.match_path(label)
+            with artifact.open("rb") as file:
+                self.scan(read_bounded(file), label, source_archive=self.detector_blob is not None)
 
 
 def main(argv=None):
@@ -318,7 +335,7 @@ def main(argv=None):
         if not args.artifacts_only:
             scanner.scan_tree(args.revision)
         for index, artifact in enumerate(args.artifact, 1):
-            scanner.scan_artifact(artifact, index if len(args.artifact) > 1 else None)
+            scanner.scan_artifact(artifact, index)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.CalledProcessError,
             tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         # Exception messages can contain paths from archives or CLI input.
