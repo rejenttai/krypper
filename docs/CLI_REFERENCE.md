@@ -383,8 +383,10 @@ when two revisions exist, without evicting an unrelated route. If no eligible
 slot exists, Setup stops before contacting the provider. Evidence becoming
 stale does not free a slot. If capacity fills during the request, or a reset invalidates
 the evidence before it is saved, Setup reports the unsaved result without
-retrying. Local fixtures verify the contract; the authenticated
-NVIDIA non-streaming smoke is not live verification of this opt-in.
+retrying. A bounded, authenticated Ubuntu pseudo-terminal run confirmed one
+successful decision and final provider-reported usage on this exact opt-in
+route. This does not establish incremental assistant-text delivery, an
+interactive composer session, or support on other models or operating systems.
 
 ### Read and replay saved task history (read-only)
 

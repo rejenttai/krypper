@@ -181,8 +181,13 @@ private reasoning or retries a partial response. It requests final usage,
 without enabling continuous usage, and publishes only the reported counts.
 
 **Verification.** Local synthetic fixtures exercise the HTTP request,
-fragmented tool arguments, terminal usage, and truncation. Hosted opt-in
-compatibility and incremental TUI text are not established.
+fragmented tool arguments, terminal usage, and truncation through the CLI
+event sink. One authenticated Ubuntu pseudo-terminal test also confirmed a
+successful decision and final provider-reported usage on the exact opt-in
+model in [the reviewed streaming change](https://github.com/rejenttai/rejentt/pull/945).
+This is not evidence of assistant-text deltas, interactive composer support,
+cancellation against the hosted API, or compatibility with other models or
+platforms. The separate non-streaming usage smoke does not verify this opt-in.
 
 **Source:** [NVIDIA hosted model API](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-super-vl-120b-a12b-infer).
 
