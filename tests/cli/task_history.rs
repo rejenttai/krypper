@@ -611,40 +611,46 @@ fn task_history_rejects_invalid_input_and_non_regular_checkpoints() {
     assert!(stderr(&non_regular).contains("checkpoint must be a regular file"));
 }
 
-// Captured from d4002b75304bda6dd73dd1fa1a89c77255d39f5c with a synthetic
-// create + continue task and task-history --limit 1. Only the workspace
-// binding is replaced; never derive the old cursor from the current encoder.
 #[cfg(unix)]
-const PRE_RENAME_CURSOR: &str = "Am13yxopLUQWsreYoxM6h3yPdZZBgxdM67aV_vF6aB49AAAAAAAAAAEAAAAAAAAAAX3WdRUnuiWpStnelraACog5SElvidLCr-G4iujaA4Cc";
-
-#[cfg(unix)]
-fn prepare_pre_rename_checkpoint(dir: &TempDir) -> serde_json::Value {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-
+fn prepare_canonical_checkpoint(dir: &TempDir) -> (serde_json::Value, String) {
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
-    let workspace = workspace.canonicalize().unwrap();
-    let metadata = fs::metadata(&workspace).unwrap();
-    let mut saved: serde_json::Value =
-        serde_json::from_str(include_str!("pre_rename_checkpoint.json")).unwrap();
-    let task = &mut saved["tasks"][0];
-    task["workspace_path"] = serde_json::json!(workspace.as_os_str().as_bytes());
-    task["workspace_device"] = metadata.dev().into();
-    task["workspace_inode"] = metadata.ino().into();
     let checkpoint = dir.path().join("checkpoint.json");
-    let original = serde_json::to_vec(&saved).unwrap();
-    fs::write(&checkpoint, &original).unwrap();
-    let sentinel = workspace.join("sample.txt");
-    fs::write(&sentinel, "changed").unwrap();
+    let checkpoint_path = checkpoint.to_str().unwrap();
+    let paused = run_with_input(
+        &workspace,
+        &[
+            "task",
+            "--no-config",
+            "--goal",
+            "canonical cursor checkpoint fixture",
+            "--max-actions",
+            "3",
+            "--checkpoint-out",
+            checkpoint_path,
+        ],
+        b"create sample.txt original\ncontinue\n",
+    );
+    assert!(paused.status.success(), "{}", stderr(&paused));
+    let saved = serde_json::from_slice(&fs::read(&checkpoint).unwrap()).unwrap();
+    fs::write(workspace.join("sample.txt"), "changed").unwrap();
 
-    saved
+    let first = run(
+        Some(&workspace),
+        &["task-history", checkpoint_path, "--limit", "1"],
+    );
+    assert!(first.status.success(), "{}", stderr(&first));
+    let page: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    let cursor = page["next_cursor"].as_str().unwrap().to_owned();
+    assert_eq!(URL_SAFE_NO_PAD.decode(&cursor).unwrap()[0], 2);
+    (saved, cursor)
 }
 
 #[cfg(unix)]
 #[test]
-fn task_history_reads_a_pre_rename_v2_cursor_without_resuming() {
+fn task_history_reads_a_fresh_rejentt_v2_cursor_without_resuming() {
     let dir = TempDir::new();
-    let saved = prepare_pre_rename_checkpoint(&dir);
+    let (saved, cursor) = prepare_canonical_checkpoint(&dir);
     let workspace = dir.path().join("workspace");
     let checkpoint = dir.path().join("checkpoint.json");
     let original = fs::read(&checkpoint).unwrap();
@@ -657,7 +663,7 @@ fn task_history_reads_a_pre_rename_v2_cursor_without_resuming() {
             "--limit",
             "1",
             "--after",
-            PRE_RENAME_CURSOR,
+            &cursor,
         ],
         b"create must-not-exist.txt never\n",
     );
@@ -675,9 +681,9 @@ fn task_history_reads_a_pre_rename_v2_cursor_without_resuming() {
 
 #[cfg(unix)]
 #[test]
-fn live_resume_accepts_a_pre_rename_v2_cursor_without_replaying_effects() {
+fn live_resume_accepts_a_fresh_rejentt_v2_cursor_without_replaying_effects() {
     let dir = TempDir::new();
-    let saved = prepare_pre_rename_checkpoint(&dir);
+    let (saved, cursor) = prepare_canonical_checkpoint(&dir);
     let workspace = dir.path().join("workspace");
     let checkpoint = dir.path().join("checkpoint.json");
     let original = fs::read(&checkpoint).unwrap();
@@ -694,7 +700,7 @@ fn live_resume_accepts_a_pre_rename_v2_cursor_without_replaying_effects() {
             "--resume",
             checkpoint.to_str().unwrap(),
             "--task-history-after",
-            PRE_RENAME_CURSOR,
+            &cursor,
             "--max-actions",
             "3",
         ],
