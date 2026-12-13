@@ -79,6 +79,8 @@ pub(crate) struct ProviderDescriptor {
     pub(crate) postscript: &'static [&'static str],
 }
 
+pub(super) const NVIDIA_NIM_STREAMING_MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+
 impl ProviderDescriptor {
     pub(crate) fn native_decision_streaming_for_model(self, model: &str) -> Option<bool> {
         if !self.native_decision_streaming {
@@ -92,7 +94,7 @@ impl ProviderDescriptor {
                 (model == "deepseek-flash").then_some(true)
             }
             ModelProvider::OpenAiCompatible(OpenAiCompatibleProvider::NvidiaNim) => {
-                (model == "nvidia/nemotron-3.5-super-vl-120b-a12b").then_some(true)
+                (model == NVIDIA_NIM_STREAMING_MODEL).then_some(true)
             }
             _ => Some(true),
         }
