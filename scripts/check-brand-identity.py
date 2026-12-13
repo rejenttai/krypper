@@ -47,6 +47,9 @@ class Scanner:
     def __init__(self):
         self.findings = []
         self.expanded = 0
+        self.detector_archive_member = None
+        self.detector_revision = None
+        self.detector_blob = None
 
     def finding(self, path, position):
         # Structured output keeps arbitrary path characters unambiguous.
@@ -89,6 +92,28 @@ class Scanner:
         # Report the field type and byte position, never its contents.
         if (match := PATTERNS.search(data)) is not None:
             self.finding(label, {"location": location, "offset": match.start()})
+
+    def scan_zip_extra(self, data, member, label):
+        self.match_metadata(member.extra, label, "zip central extra")
+        # The local header and central directory can carry different extras.
+        offset = member.header_offset
+        if offset < 0 or len(data) - offset < 30 or data[offset:offset + 4] != b"PK\x03\x04":
+            raise ValueError(f"invalid zip local header: {label}")
+        namesize = int.from_bytes(data[offset + 26:offset + 28], "little")
+        extrasize = int.from_bytes(data[offset + 28:offset + 30], "little")
+        start = offset + 30 + namesize
+        end = start + extrasize
+        if end > len(data):
+            raise ValueError(f"truncated zip local header: {label}")
+        local = memoryview(data)[start:end]
+        if local != member.extra:
+            self.match_metadata(local, label, "zip local extra")
+
+    def scan_pax(self, headers, label, scope):
+        for key, value in sorted(headers.items()):
+            # Do not place custom field names or values in diagnostics.
+            self.match_metadata(key.encode("utf-8", "surrogateescape"), label, scope + " key")
+            self.match_metadata(value.encode("utf-8", "surrogateescape"), label, scope + " value")
 
     def scan_gzip_header(self, data, offset, label):
         if len(data) - offset < 10:
@@ -136,7 +161,7 @@ class Scanner:
                 cursor += 1
         return bytes(expanded)
 
-    def scan(self, data, label, depth=0, exempt_definition=False):
+    def scan(self, data, label, depth=0, exempt_definition=False, source_archive=False):
         if depth > MAX_DEPTH:
             raise ValueError(f"archive nesting exceeds scan limit: {label}")
         self.expanded += len(data)
@@ -146,7 +171,10 @@ class Scanner:
         if name.endswith((".gz", ".tgz")) or data.startswith(GZIP_MAGIC):
             if not data.startswith(GZIP_MAGIC):
                 raise ValueError(f"expected gzip archive: {label}")
-            self.scan(self.expand_gzip(data, label), label + "::<gzip>", depth + 1)
+            self.scan(
+                self.expand_gzip(data, label), label + "::<gzip>", depth + 1,
+                source_archive=source_archive and depth == 0 and name.endswith((".tar.gz", ".tgz")),
+            )
             return
         if name.endswith(".zip") or (data.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(data))):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
@@ -154,6 +182,7 @@ class Scanner:
                 for member in archive.infolist():
                     member_label = f"{label}::{member.filename}"
                     self.match_metadata(member.comment, member_label, "zip member comment")
+                    self.scan_zip_extra(data, member, member_label)
                     self.match_path(member.filename, member_label)
                     if not member.is_dir():
                         with archive.open(member) as file:
@@ -163,22 +192,38 @@ class Scanner:
             data[257:262] == b"ustar"
         ):
             with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+                last_global = None
                 for member in archive:
+                    if archive.pax_headers != last_global:
+                        self.scan_pax(archive.pax_headers, label, "tar global PAX")
+                        last_global = archive.pax_headers.copy()
                     member_label = f"{label}::{member.name}"
                     self.match_path(member.name, member_label)
+                    self.scan_pax(
+                        {k: v for k, v in member.pax_headers.items()
+                         if archive.pax_headers.get(k) != v},
+                        member_label,
+                        "tar member PAX",
+                    )
                     if member.issym() or member.islnk():
                         self.match_path(member.linkname, member_label + " (link target)")
                     elif member.isfile():
                         with archive.extractfile(member) as file:
+                            payload = read_bounded(file)
                             self.scan(
-                                read_bounded(file),
+                                payload,
                                 member_label,
                                 depth + 1,
-                                exempt_definition=bool(re.fullmatch(
-                                    r"rejentt-[0-9a-f]{40}/" + re.escape(SELF),
-                                    member.name,
-                                )),
+                                exempt_definition=(
+                                    source_archive
+                                    and archive.pax_headers.get("comment") == self.detector_revision
+                                    and member.name == self.detector_archive_member
+                                    and member.mode == 0o644
+                                    and payload == self.detector_blob
+                                ),
                             )
+                if archive.pax_headers != last_global:
+                    self.scan_pax(archive.pax_headers, label, "tar global PAX")
                 # tarfile can stop at an invalid subsequent header without raising.
                 # Its logical end must land on two zero blocks and only zero padding.
                 end = archive.offset
@@ -191,7 +236,9 @@ class Scanner:
 
     def scan_tree(self, revision):
         commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}")
-        for record in git("ls-tree", "-r", "-z", "--full-tree", commit.decode().strip()).split(b"\0"):
+        revision_sha = commit.decode().strip()
+        self.detector_archive_member = self.detector_blob = self.detector_revision = None
+        for record in git("ls-tree", "-r", "-z", "--full-tree", revision_sha).split(b"\0"):
             if not record:
                 continue
             fields, path = record.split(b"\t", 1)
@@ -202,17 +249,19 @@ class Scanner:
                 raise ValueError(f"cannot audit external tree entry: {path}")
             if int(git("cat-file", "-s", oid.decode())) > MAX_MEMBER:
                 raise ValueError(f"tracked blob exceeds scan limit: {path}")
-            self.scan(
-                git("cat-file", "blob", oid.decode()),
-                path,
-                exempt_definition=path == SELF and mode == b"100644",
-            )
+            payload = git("cat-file", "blob", oid.decode())
+            detector = path == SELF and mode == b"100644"
+            if detector:
+                self.detector_archive_member = f"rejentt-{revision_sha}/{SELF}"
+                self.detector_blob = payload
+                self.detector_revision = revision_sha
+            self.scan(payload, path, exempt_definition=detector)
 
     def scan_artifact(self, artifact):
         label = artifact.name
         self.match_path(label)
         with artifact.open("rb") as file:
-            self.scan(read_bounded(file), label)
+            self.scan(read_bounded(file), label, source_archive=self.detector_blob is not None)
 
 
 def main(argv=None):

@@ -86,19 +86,33 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertEqual(len(scanner.findings), 2)
         self.assertEqual(scanner.findings[1]["location"], "path")
 
-    def test_source_archive_allows_only_own_definition(self):
+    def test_source_archive_requires_exact_detector_bytes(self):
         prefix = "rejentt-" + "a" * 40
         output = io.BytesIO()
-        with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": "a" * 40}) as archive:
             for path in (f"{prefix}/{GUARD.SELF}", f"{prefix}/another.py"):
                 member = tarfile.TarInfo(path)
                 member.size = len(GUARD.DETECTOR_DEFINITION)
                 archive.addfile(member, io.BytesIO(GUARD.DETECTOR_DEFINITION))
         scanner = GUARD.Scanner()
-        scanner.scan(output.getvalue(), "source.tar")
+        scanner.scan(output.getvalue(), "source.tar", source_archive=True)
+        self.assertEqual(len(scanner.findings), 2)
+        scanner = GUARD.Scanner()
+        with patch.object(GUARD, "git", side_effect=[
+            b"a" * 40 + b"\n",
+            b"100644 blob oid\t" + GUARD.SELF.encode() + b"\0",
+            b"100", GUARD.DETECTOR_DEFINITION,
+        ]):
+            scanner.scan_tree("HEAD")
+        scanner.scan(output.getvalue(), "source.tar", source_archive=True)
         self.assertEqual(
             scanner.findings, [{"path": f"source.tar::{prefix}/another.py", "line": 1}]
         )
+        scanner.detector_blob += b"\n"
+        scanner.findings.clear()
+        scanner.scan(output.getvalue(), "source.tar", source_archive=True)
+        self.assertEqual(len(scanner.findings), 2)
 
     def run_artifact(self, data, name):
         with tempfile.TemporaryDirectory() as directory:
@@ -146,6 +160,40 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertIn("zip archive comment", stdout)
         self.assertIn("zip member comment", stdout)
         self.assertNotIn(GUARD.RETIRED.decode(), stdout + stderr)
+
+    def test_zip_scans_central_and_distinct_local_extra_fields(self):
+        output = io.BytesIO()
+        marker = GUARD.RETIRED
+        item = zipfile.ZipInfo("clean.txt")
+        item.extra = b"\xfe\xca" + len(marker).to_bytes(2, "little") + marker
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr(item, b"clean")
+        data = output.getvalue()
+        code, stdout, stderr = self.run_artifact(data, "extras.zip")
+        self.assertEqual(code, 1)
+        self.assertIn("zip central extra", stdout)
+        self.assertNotIn(marker.decode(), stdout + stderr)
+        central = data.index(b"PK\x01\x02")
+        data = data[:central] + data[central:].replace(marker, b"x" * len(marker), 1)
+        code, stdout, stderr = self.run_artifact(data, "extras.zip")
+        self.assertEqual(code, 1)
+        self.assertIn("zip local extra", stdout)
+        self.assertNotIn(marker.decode(), stdout + stderr)
+
+    def test_tar_scans_global_and_member_pax_without_values_in_result(self):
+        output = io.BytesIO()
+        marker = GUARD.RETIRED.decode()
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT,
+                          pax_headers={"comment": marker}) as archive:
+            item = tarfile.TarInfo("clean.txt")
+            item.pax_headers = {marker + ".field": "clean", "other": marker}
+            item.size = 1
+            archive.addfile(item, io.BytesIO(b"x"))
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "pax.tar")
+        self.assertEqual(code, 1)
+        for label in ("tar global PAX value", "tar member PAX key", "tar member PAX value"):
+            self.assertIn(label, stdout)
+        self.assertNotIn(marker, stdout + stderr)
 
     def test_corrupt_gzip_payload_is_scan_error_not_finding(self):
         data = bytearray(gzip.compress(b"clean"))
