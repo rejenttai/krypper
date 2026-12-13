@@ -482,11 +482,13 @@ fn verify_compatible_final_token_reports(
     enum SecondReply {
         ReportedZero,
         OmittedUsage,
+        ContradictoryUsage,
         Rejected,
     }
     for second in [
         SecondReply::ReportedZero,
         SecondReply::OmittedUsage,
+        SecondReply::ContradictoryUsage,
         SecondReply::Rejected,
     ] {
         let second_has_usage = matches!(second, SecondReply::ReportedZero);
@@ -513,7 +515,13 @@ fn verify_compatible_final_token_reports(
                 (
                     "complete_task",
                     json!({"result":"fixture-completed"}),
-                    second_has_usage.then(|| json!({"completion_tokens":0})),
+                    match second {
+                        SecondReply::ReportedZero => Some(json!({"completion_tokens":0})),
+                        SecondReply::ContradictoryUsage => Some(json!({
+                            "prompt_tokens":7, "completion_tokens":3, "total_tokens":9
+                        })),
+                        SecondReply::OmittedUsage | SecondReply::Rejected => None,
+                    },
                 ),
             ];
             for (index, (name, arguments, usage)) in calls.into_iter().enumerate() {

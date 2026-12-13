@@ -697,7 +697,9 @@ For built-in OpenAI Responses, counts come from an accepted completed response
 (including the completion event when streaming). An incomplete response does not
 produce a final report; xAI Responses is not included.
 Absent usage produces no record, and unknown fields within known usage
-are omitted. These records are not persisted or replayed as task history.
+are omitted. Built-in Groq and NVIDIA NIM reports with a total that disagrees
+with the known input and output counts are treated as unavailable rather than
+changing the task result. These records are not persisted or replayed as task history.
 The default stream is unchanged. The separate `--model-usage-jsonl` stderr
 diagnostic remains OpenAI-compatible only; enabling both on a supported
 compatible route emits the same reported counts on both surfaces.

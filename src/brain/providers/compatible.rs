@@ -562,7 +562,10 @@ fn parse_compatible_chat_response_for_with_metadata(
     })
 }
 
-fn parse_model_token_usage(response: &[u8]) -> Option<ModelTokenUsage> {
+fn parse_model_token_usage(
+    response: &[u8],
+    provider: Option<OpenAiCompatibleProvider>,
+) -> Option<ModelTokenUsage> {
     let response: Value = serde_json::from_slice(response).ok()?;
     let value = response.get("usage")?;
     let prompt_tokens = value.get("prompt_tokens").and_then(Value::as_u64);
@@ -585,7 +588,34 @@ fn parse_model_token_usage(response: &[u8]) -> Option<ModelTokenUsage> {
             completion_tokens,
         ),
     };
+    if matches!(
+        provider,
+        Some(OpenAiCompatibleProvider::Groq | OpenAiCompatibleProvider::NvidiaNim)
+    ) && !usage_total_is_consistent(usage)
+    {
+        return None;
+    }
     (usage != ModelTokenUsage::default()).then_some(usage)
+}
+
+fn usage_total_is_consistent(usage: ModelTokenUsage) -> bool {
+    let Some(total) = usage.total_tokens else {
+        return true;
+    };
+    if let (Some(input), Some(output)) = (usage.prompt_tokens, usage.completion_tokens) {
+        return input.checked_add(output) == Some(total);
+    }
+    // A valid detail can bound an unreported aggregate, but must not be
+    // added again when the aggregate itself is present.
+    let input = usage
+        .prompt_tokens
+        .or(usage.cached_prompt_tokens)
+        .unwrap_or(0);
+    let output = usage
+        .completion_tokens
+        .or(usage.reasoning_completion_tokens)
+        .unwrap_or(0);
+    input.checked_add(output).is_some_and(|min| min <= total)
 }
 
 /// Bounded OpenAI-compatible chat decision source with extensions.
@@ -830,7 +860,7 @@ impl OpenAiCompatibleDecisionSource {
                 });
             }
             let response = assembled.finish()?;
-            self.last_token_usage = parse_model_token_usage(&response);
+            self.last_token_usage = parse_model_token_usage(&response, Some(stream_provider));
             return parse_compatible_chat_response_with_metadata(
                 &response,
                 provider,
@@ -861,7 +891,7 @@ impl OpenAiCompatibleDecisionSource {
                 &request,
             )?,
         };
-        self.last_token_usage = parse_model_token_usage(&response);
+        self.last_token_usage = parse_model_token_usage(&response, self.provider);
         match self.provider {
             Some(provider) => parse_compatible_chat_response_with_metadata(
                 &response,
@@ -898,6 +928,46 @@ mod usage_tests {
     use super::*;
 
     #[test]
+    fn groq_and_nvidia_usage_omit_impossible_totals_but_preserve_unknown_and_zero() {
+        for provider in [
+            OpenAiCompatibleProvider::Groq,
+            OpenAiCompatibleProvider::NvidiaNim,
+        ] {
+            for body in [
+                br#"{"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":9}}"#.as_slice(),
+                br#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":1,"total_tokens":0}}"#,
+                br#"{"usage":{"completion_tokens_details":{"reasoning_tokens":3},"total_tokens":1}}"#,
+                br#"{"usage":{"prompt_tokens_details":{"cached_tokens":8},"completion_tokens":3,"total_tokens":10}}"#,
+                br#"{"usage":{"prompt_tokens":7,"completion_tokens_details":{"reasoning_tokens":4},"total_tokens":10}}"#,
+            ] {
+                assert_eq!(parse_model_token_usage(body, Some(provider)), None);
+            }
+            assert_eq!(
+                parse_model_token_usage(
+                    br#"{"usage":{"completion_tokens":0,"total_tokens":0}}"#,
+                    Some(provider),
+                ),
+                Some(ModelTokenUsage {
+                    completion_tokens: Some(0),
+                    total_tokens: Some(0),
+                    ..ModelTokenUsage::default()
+                })
+            );
+            assert!(parse_model_token_usage(
+                br#"{"usage":{"prompt_tokens":7,"completion_tokens":3}}"#,
+                Some(provider)
+            )
+            .is_some());
+        }
+        // Custom profiles retain their existing advisory parsing.
+        assert!(parse_model_token_usage(
+            br#"{"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":9}}"#,
+            None,
+        )
+        .is_some());
+    }
+
+    #[test]
     fn compatible_usage_details_do_not_inflate_provider_aggregates() {
         let usage = parse_model_token_usage(
             br#"{"usage":{
@@ -905,6 +975,7 @@ mod usage_tests {
             "prompt_tokens_details":{"cached_tokens":4},
             "completion_tokens_details":{"reasoning_tokens":2}
         }}"#,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -926,6 +997,7 @@ mod usage_tests {
             "prompt_tokens_details":{"cached_tokens":0},
             "completion_tokens_details":{"reasoning_tokens":"2"}
         }}"#,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -941,6 +1013,7 @@ mod usage_tests {
             "prompt_tokens_details":{"cached_tokens":3},
             "completion_tokens_details":{"reasoning_tokens":-1}
         }}"#,
+            None,
         )
         .unwrap();
         assert_eq!(
@@ -951,6 +1024,6 @@ mod usage_tests {
                 ..ModelTokenUsage::default()
             }
         );
-        assert_eq!(parse_model_token_usage(br#"{"usage":{}}"#), None);
+        assert_eq!(parse_model_token_usage(br#"{"usage":{}}"#, None), None);
     }
 }
