@@ -455,6 +455,145 @@ fn nvidia_nim_final_token_reports_use_the_explicit_cli_route_without_streaming()
     );
 }
 
+#[test]
+fn nvidia_sse_cli_reports_usage_only_after_done_without_replaying() {
+    const MODEL: &str = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+    const PROVIDER: &str = "nvidia_nim";
+    const REASONING: &str = "fixture-private-reasoning";
+    const CALL: &str = "fixture-private-call";
+    const KEY: &str = "fixture-private-synthetic-key";
+
+    for complete in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let (finished, task_finished) = mpsc::channel();
+
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request["model"], MODEL);
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["stream_options"]["include_usage"], true);
+            assert!(request.get("parallel_tool_calls").is_none());
+            let mut body = [
+                json!({"choices":[{"index":0,"delta":{"reasoning_content":REASONING},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":CALL,"type":"function","function":{"name":"complete_task","arguments":json!({"result":"fixture-completed"}).to_string()}}]},"finish_reason":null}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}),
+            ].iter().map(|value| format!("data: {value}\n\n")).collect::<String>();
+            if complete {
+                body.push_str("data: [DONE]\n\n");
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            drop(stream);
+            let deadline = Instant::now() + WAIT;
+            loop {
+                match listener.accept() {
+                    Ok(_) => panic!("a completed or partial stream must not be replayed"),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => panic!("observe loopback fixture: {error}"),
+                }
+                if task_finished.try_recv().is_ok() {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "CLI did not finish after stream EOF"
+                );
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let source = OpenAiCompatibleDecisionSource::with_streaming_endpoint_for_test(
+            MODEL,
+            OpenAiCompatibleProvider::NvidiaNim,
+            KEY,
+            1,
+            endpoint,
+        );
+        let mut source =
+            ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, source);
+        source.enable_final_token_usage();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (run, _, task, workspace) = drive_text_source_to_outputs(
+            source,
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                usage_route: Some((PROVIDER, MODEL)),
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        finished.send(()).unwrap();
+        server
+            .join()
+            .expect("bounded NVIDIA fixture completed without replay");
+        let run = run.expect("CLI emits a terminal outcome");
+        assert!(std::fs::read_dir(workspace.path())
+            .unwrap()
+            .next()
+            .is_none());
+        for private in [KEY, CALL, REASONING] {
+            assert!(!String::from_utf8_lossy(&stdout).contains(private));
+            assert!(!String::from_utf8_lossy(&stderr).contains(private));
+        }
+        let mut reader =
+            JsonlEventReader::new(stdout.as_slice(), NonZeroUsize::new(FRAME_LIMIT).unwrap());
+        let mut usage = Vec::new();
+        let mut outcome = None;
+        while let Some(envelope) = reader.next_event().unwrap() {
+            assert!(outcome.is_none(), "outcome is the last event");
+            match envelope.event {
+                StreamEvent::TaskModelUsageFinal {
+                    task_id,
+                    turn_id,
+                    decision,
+                    attempt,
+                    provider,
+                    model,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    ..
+                } => {
+                    assert_eq!(
+                        (task_id, turn_id),
+                        (task.to_string(), run.turn_id.to_string())
+                    );
+                    assert_eq!(
+                        (provider.as_str(), model.as_str(), decision, attempt),
+                        (PROVIDER, MODEL, 1, 1)
+                    );
+                    usage.push((prompt_tokens, completion_tokens, total_tokens));
+                }
+                StreamEvent::TaskOutcome {
+                    outcome: terminal, ..
+                } => outcome = Some(terminal),
+                _ => {}
+            }
+        }
+        if complete {
+            assert_eq!(usage, [(Some(7), Some(3), Some(10))]);
+            assert_eq!(outcome, Some(TaskInvocationOutcome::Succeeded));
+        } else {
+            assert!(usage.is_empty(), "usage before DONE is not a final sample");
+            assert_eq!(outcome, Some(TaskInvocationOutcome::Failed));
+        }
+    }
+}
+
 fn verify_compatible_final_token_reports(
     route: OpenAiCompatibleProvider,
     selector: &'static str,
