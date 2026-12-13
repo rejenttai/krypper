@@ -924,16 +924,27 @@ mod tests {
         let mut supervisor = Supervisor::test_fixture(group.clone(), limits);
 
         let mut payload_command = Command::new("/bin/sh");
+        // Keep the payload running until test cleanup releases its stdin.
+        // A timed payload can exit first when the test runner is descheduled.
         payload_command
-            .args(["-c", "sleep 0.1"])
+            .args(["-c", "IFS= read -r line"])
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut payload_child = ManagedChild::new(payload_command.spawn().unwrap());
         let (out, err) = {
             let child = payload_child.child_mut().unwrap();
+            supervisor.hold_test_payload_stdin(child.stdin.take().unwrap());
             (child.stdout.take().unwrap(), child.stderr.take().unwrap())
         };
         let mut broker_child = ManagedChild::new(Command::new("/bin/true").spawn().unwrap());
+        assert!(super::reap(broker_child.child_mut().unwrap()));
+        assert!(payload_child
+            .child_mut()
+            .unwrap()
+            .try_wait()
+            .unwrap()
+            .is_none());
         let cancelled = AtomicBool::new(false);
         let payload = supervise(
             PayloadInputs {
