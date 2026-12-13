@@ -378,9 +378,9 @@ request. On this NVIDIA model, neither the JSON nor SSE probe evicts the only
 saved record of another revision or an unrelated route. If no eligible space
 is available, Setup stops before contacting the provider, including for a
 JSON probe after credential rotation. Waiting for evidence to become stale
-does not free a slot. Capacity can change
-during the request; if saving then fails, Setup reports it without retrying. Local
-fixtures verify the contract; the authenticated
+does not free a slot. If capacity fills during the request, or a reset invalidates
+the evidence before it is saved, Setup reports the unsaved result without
+retrying. Local fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
 
 ### Read and replay saved task history (read-only)

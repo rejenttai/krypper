@@ -24,6 +24,7 @@ pub(super) enum ModelEvidenceError {
     TooLarge,
     SettingsLock(CredentialStoreError),
     ProtectedProbeCapacity,
+    ProtectedProbeRevisionChanged,
     InvalidDocument,
     InvalidRecord,
     Encode,
@@ -54,6 +55,8 @@ impl fmt::Display for ModelEvidenceError {
             Self::ProtectedProbeCapacity => formatter.write_str(
                 "provider evidence is full; this provider probe would displace another route",
             ),
+            Self::ProtectedProbeRevisionChanged => formatter
+                .write_str("provider evidence was reset or replaced; this probe cannot be saved"),
             Self::InvalidDocument => formatter
                 .write_str("provider evidence is invalid JSON or has an unsupported version"),
             Self::InvalidRecord => formatter.write_str("provider evidence is invalid"),
@@ -111,16 +114,44 @@ pub(super) fn existing_configuration_revision_for_probe(
         .map(|key| configuration_revision(&key, provider, model, config_values)))
 }
 
+pub(super) struct ProtectedProbeRevision<'a> {
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub revision: &'a str,
+    pub config_values: &'a [(&'a str, &'a str)],
+}
+
+fn require_current_probe_revision(
+    paths: &UserSettingsPaths,
+    candidate: ProtectedProbeRevision<'_>,
+) -> Result<(), ModelEvidenceError> {
+    let current = existing_configuration_revision_for_probe(
+        &paths.model_evidence_key,
+        candidate.provider,
+        candidate.model,
+        candidate.config_values,
+    )?;
+    if current.as_deref() != Some(candidate.revision) {
+        return Err(ModelEvidenceError::ProtectedProbeRevisionChanged);
+    }
+    Ok(())
+}
+
 pub(super) fn preflight_probe_storage(
     paths: &UserSettingsPaths,
-    protected_route: Option<(&str, &str, &str)>,
+    protected_route: Option<ProtectedProbeRevision<'_>>,
 ) -> Result<(), ModelEvidenceError> {
     let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
     let store = load(&paths.model_evidence)?;
-    if let Some((provider, model, revision)) = protected_route {
-        if !store.can_record_protected_probe(provider, model, revision) {
+    if let Some(candidate) = protected_route {
+        if !store.can_record_protected_probe(
+            candidate.provider,
+            candidate.model,
+            candidate.revision,
+        ) {
             return Err(ModelEvidenceError::ProtectedProbeCapacity);
         }
+        require_current_probe_revision(paths, candidate)?;
     }
     Ok(())
 }
@@ -128,21 +159,22 @@ pub(super) fn preflight_probe_storage(
 pub(super) fn record_protected_probe(
     paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
+    config_values: &[(&str, &str)],
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
-    persist_probe_record(paths, record, true)
+    persist_probe_record(paths, record, Some(config_values))
 }
 
 pub(super) fn record_probe(
     paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
-    persist_probe_record(paths, record, false)
+    persist_probe_record(paths, record, None)
 }
 
 fn persist_probe_record(
     paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
-    preserve_other_routes: bool,
+    protected_config: Option<&[(&str, &str)]>,
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
     // Serialize the whole read/modify/write against another probe or reset.
     // This is acquired only after the network request has completed.
@@ -152,7 +184,18 @@ fn persist_probe_record(
     let provider = record.provider.clone();
     let model = record.model.clone();
     let revision = record.configuration_revision.clone();
-    if preserve_other_routes {
+    if let Some(config_values) = protected_config {
+        // A reset can replace the revision key while the request is in
+        // flight. Reject that result under the same lock as the write.
+        require_current_probe_revision(
+            paths,
+            ProtectedProbeRevision {
+                provider: &provider,
+                model: &model,
+                revision: &revision,
+                config_values,
+            },
+        )?;
         if !store.can_record_protected_probe(&provider, &model, &revision) {
             return Err(ModelEvidenceError::ProtectedProbeCapacity);
         }
@@ -486,17 +529,28 @@ mod tests {
         let before = serde_json::to_vec_pretty(&store).unwrap();
         persist_private_file(&paths.model_evidence, &before, "provider evidence").unwrap();
 
-        let probe = fixture("nvidia_nim", "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        let config_values = [("native_decision_streaming", "set:true")];
+        let selector = "nvidia_nim";
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let revision =
+            configuration_revision_for_probe(&paths, selector, model, &config_values).unwrap();
+        let mut probe = fixture(selector, model);
+        probe.configuration_revision = revision.clone();
         assert!(matches!(
             preflight_probe_storage(
                 &paths,
-                Some((&probe.provider, &probe.model, &probe.configuration_revision))
+                Some(ProtectedProbeRevision {
+                    provider: selector,
+                    model,
+                    revision: &revision,
+                    config_values: &config_values,
+                })
             ),
             Err(ModelEvidenceError::ProtectedProbeCapacity)
         ));
         assert_eq!(fs::read(&paths.model_evidence).unwrap(), before);
         assert!(matches!(
-            record_protected_probe(&paths, probe),
+            record_protected_probe(&paths, probe, &config_values),
             Err(ModelEvidenceError::ProtectedProbeCapacity)
         ));
         assert_eq!(fs::read(&paths.model_evidence).unwrap(), before);
@@ -597,6 +651,70 @@ mod tests {
             read_revision_key(&paths.model_evidence_key),
             Err(ModelEvidenceError::KeyPermissions(_))
         ));
+    }
+
+    #[test]
+    fn completed_probe_cannot_repopulate_evidence_after_reset() {
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let provider = "nvidia_nim";
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let config_values = [("native_decision_streaming", "set:true")];
+        let revision =
+            configuration_revision_for_probe(&paths, provider, model, &config_values).unwrap();
+        let record = ProviderEvidenceRecord::new(
+            provider,
+            model,
+            &revision,
+            ProviderEvidenceObservation {
+                observed_at_unix_secs: 100,
+                health: EvidenceHealth::Healthy,
+                latency_ms: 1,
+                rate_limit_status: None,
+                retry_after_secs: None,
+                failure_code: None,
+                usage: None,
+            },
+        )
+        .unwrap();
+
+        let preflight = || {
+            preflight_probe_storage(
+                &paths,
+                Some(ProtectedProbeRevision {
+                    provider,
+                    model,
+                    revision: &revision,
+                    config_values: &config_values,
+                }),
+            )
+        };
+        preflight().unwrap();
+        super::super::settings::remove_settings(&paths).unwrap();
+
+        assert!(matches!(
+            preflight(),
+            Err(ModelEvidenceError::ProtectedProbeRevisionChanged)
+        ));
+        assert!(matches!(
+            record_protected_probe(&paths, record.clone(), &config_values),
+            Err(ModelEvidenceError::ProtectedProbeRevisionChanged)
+        ));
+        assert!(!paths.model_evidence.exists());
+        assert!(!paths.model_evidence_key.exists());
+
+        let fresh_revision =
+            configuration_revision_for_probe(&paths, provider, model, &config_values).unwrap();
+        assert_ne!(revision, fresh_revision);
+        let mut fresh_record = record.clone();
+        fresh_record.configuration_revision = fresh_revision;
+        record_protected_probe(&paths, fresh_record, &config_values).unwrap();
+        let before = fs::read(&paths.model_evidence).unwrap();
+        assert!(matches!(
+            record_protected_probe(&paths, record, &config_values),
+            Err(ModelEvidenceError::ProtectedProbeRevisionChanged)
+        ));
+        assert_eq!(fs::read(&paths.model_evidence).unwrap(), before);
     }
 
     #[test]
