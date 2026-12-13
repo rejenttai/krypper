@@ -1,7 +1,10 @@
 //! Explicit live provider probes and their bounded local evidence.
 
 use super::model_catalog::{cache_path_for_user_settings, load_catalog};
-use super::model_evidence::{configuration_revision_for_probe, record_probe};
+use super::model_evidence::{
+    configuration_revision_for_probe, preflight_probe_storage, record_experimental_probe,
+    record_probe,
+};
 use super::settings::{
     effective_credential_value, valid_credential, CredentialStore, EffectiveCredentialValue,
     UserSettingsPaths,
@@ -69,6 +72,15 @@ pub(super) fn test_connection(
 
     let (revision, _) = configuration_revision_for_provider(paths, provider, model, credentials)
         .map_err(io::Error::other)?;
+
+    let experimental = provider.nvidia_nim_streaming_opt_in(model);
+    // Do not send a potentially billed request when evidence storage is
+    // already unavailable. Never hold the settings lock across the request.
+    preflight_probe_storage(
+        paths,
+        experimental.then_some((provider.selector, model, revision.as_str())),
+    )
+    .map_err(io::Error::other)?;
 
     let workspace = TempWorkspace::new()?;
     let mut arguments = vec![
@@ -163,7 +175,11 @@ pub(super) fn test_connection(
         .map_err(io::Error::other)?;
     let decision_verified = assess_required_capability(true, record.decision_request_fact())
         == RequiredCapabilityResult::Supported;
-    let persisted = record_probe(paths, record);
+    let persisted = if experimental {
+        record_experimental_probe(paths, record)
+    } else {
+        record_probe(paths, record)
+    };
     let readiness = persisted.as_ref().ok().map(|freshness| {
         resolve_provider_readiness(
             discoverable,

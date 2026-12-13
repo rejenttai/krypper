@@ -372,7 +372,11 @@ reasoning or incremental text and never retries a partial stream through
 the ordinary route. Setup health for this model is scoped to the transport
 actually tested. If the bounded evidence store no longer retains a fresh
 record for the selected transport, rerun the setup probe before relying on
-automatic routing; evidence from the other transport is not reused. Local
+automatic routing; evidence from the other transport is not reused. Setup
+checks whether it can store evidence before making a potentially billed
+request. An experimental SSE probe does not evict the only saved record of
+another revision or an unrelated route; if no eligible space is available
+it stops before sending the request. Local
 fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
 

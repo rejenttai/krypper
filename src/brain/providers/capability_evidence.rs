@@ -337,6 +337,68 @@ impl ProviderEvidenceStore {
         Ok(())
     }
 
+    fn experimental_probe_slot(
+        &self,
+        provider: &str,
+        model: &str,
+        revision: &str,
+    ) -> Result<Option<usize>, &'static str> {
+        if self.records.len() < MAX_EVIDENCE_RECORDS {
+            return Ok(None);
+        }
+        let same_route =
+            |record: &ProviderEvidenceRecord| record.provider == provider && record.model == model;
+        if let Some(index) = self
+            .records
+            .iter()
+            .position(|record| same_route(record) && record.configuration_revision == revision)
+        {
+            return Ok(Some(index));
+        }
+        self.records
+            .iter()
+            .enumerate()
+            .find(|(index, record)| {
+                same_route(record)
+                    && self.records[index + 1..]
+                        .iter()
+                        .any(|other| same_revision_key(record, other))
+            })
+            .map(|(index, _)| Some(index))
+            .ok_or(
+                "no capacity for experimental provider evidence without displacing another route",
+            )
+    }
+
+    pub(crate) fn can_record_experimental_probe(
+        &self,
+        provider: &str,
+        model: &str,
+        revision: &str,
+    ) -> bool {
+        self.experimental_probe_slot(provider, model, revision)
+            .is_ok()
+    }
+
+    pub(crate) fn record_experimental_probe(
+        &mut self,
+        record: ProviderEvidenceRecord,
+    ) -> Result<(), &'static str> {
+        record.validate()?;
+        if self.version != 1 {
+            return Err("unsupported provider evidence version");
+        }
+        let slot = self.experimental_probe_slot(
+            &record.provider,
+            &record.model,
+            &record.configuration_revision,
+        )?;
+        if let Some(index) = slot {
+            self.records.remove(index);
+        }
+        self.record(record)
+    }
+
     pub(crate) fn latest(
         &self,
         provider: &str,
@@ -638,6 +700,57 @@ mod tests {
         assert_eq!(ProviderEvidenceStore::from_json(&bytes).unwrap(), store);
         assert_eq!(store.records()[0].latency_ms, MAX_LATENCY_MS);
         assert_eq!(store.records()[0].retry_after_secs, None);
+    }
+
+    #[test]
+    fn experimental_probe_uses_sibling_history_without_evicting_other_routes() {
+        let mut store = ProviderEvidenceStore::new();
+        let first = "a".repeat(64);
+        let json = "b".repeat(64);
+        let sse = "c".repeat(64);
+        let mut unrelated = record(&first, 1);
+        unrelated.provider = "openai".to_owned();
+        store.record(unrelated.clone()).unwrap();
+        for at in 0..MAX_EVIDENCE_PER_REVISION {
+            store.record(record(&json, at as u64 + 2)).unwrap();
+        }
+        for index in store.records().len()..MAX_EVIDENCE_RECORDS {
+            let mut other = record(&format!("{index:064x}"), index as u64);
+            other.model = format!("other-model-{index}");
+            store.record(other).unwrap();
+        }
+        let experimental = record(&sse, 300);
+        assert!(store.can_record_experimental_probe(
+            &experimental.provider,
+            &experimental.model,
+            &sse
+        ));
+        store
+            .record_experimental_probe(experimental.clone())
+            .unwrap();
+        assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(store.records()[0], unrelated);
+        assert!(store
+            .latest(&experimental.provider, &experimental.model, &json)
+            .is_some());
+        assert!(store
+            .latest(&experimental.provider, &experimental.model, &sse)
+            .is_some());
+
+        let mut full = ProviderEvidenceStore::new();
+        for index in 0..MAX_EVIDENCE_RECORDS {
+            let mut other = record(&format!("{index:064x}"), index as u64);
+            other.model = format!("other-model-{index}");
+            full.record(other).unwrap();
+        }
+        let before = full.clone();
+        assert!(!full.can_record_experimental_probe(
+            &experimental.provider,
+            &experimental.model,
+            &sse
+        ));
+        assert!(full.record_experimental_probe(experimental).is_err());
+        assert_eq!(full, before);
     }
 
     #[test]

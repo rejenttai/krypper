@@ -23,6 +23,7 @@ pub(super) enum ModelEvidenceError {
     Permissions(PrivatePermissionsError),
     TooLarge,
     SettingsLock(CredentialStoreError),
+    ExperimentalProbeCapacity,
     InvalidDocument,
     InvalidRecord,
     Encode,
@@ -50,6 +51,9 @@ impl fmt::Display for ModelEvidenceError {
             Self::Permissions(source) => fmt::Display::fmt(source, formatter),
             Self::TooLarge => formatter.write_str("provider evidence exceeds its storage limit"),
             Self::SettingsLock(source) => fmt::Display::fmt(source, formatter),
+            Self::ExperimentalProbeCapacity => formatter.write_str(
+                "provider evidence is full; an experimental probe would displace another route",
+            ),
             Self::InvalidDocument => formatter
                 .write_str("provider evidence is invalid JSON or has an unsupported version"),
             Self::InvalidRecord => formatter.write_str("provider evidence is invalid"),
@@ -107,9 +111,38 @@ pub(super) fn existing_configuration_revision_for_probe(
         .map(|key| configuration_revision(&key, provider, model, config_values)))
 }
 
+pub(super) fn preflight_probe_storage(
+    paths: &UserSettingsPaths,
+    experimental: Option<(&str, &str, &str)>,
+) -> Result<(), ModelEvidenceError> {
+    let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
+    let store = load(&paths.model_evidence)?;
+    if let Some((provider, model, revision)) = experimental {
+        if !store.can_record_experimental_probe(provider, model, revision) {
+            return Err(ModelEvidenceError::ExperimentalProbeCapacity);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn record_experimental_probe(
+    paths: &UserSettingsPaths,
+    record: ProviderEvidenceRecord,
+) -> Result<CapabilityFreshness, ModelEvidenceError> {
+    persist_probe_record(paths, record, true)
+}
+
 pub(super) fn record_probe(
     paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
+) -> Result<CapabilityFreshness, ModelEvidenceError> {
+    persist_probe_record(paths, record, false)
+}
+
+fn persist_probe_record(
+    paths: &UserSettingsPaths,
+    record: ProviderEvidenceRecord,
+    preserve_other_routes: bool,
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
     // Serialize the whole read/modify/write against another probe or reset.
     // This is acquired only after the network request has completed.
@@ -119,9 +152,15 @@ pub(super) fn record_probe(
     let provider = record.provider.clone();
     let model = record.model.clone();
     let revision = record.configuration_revision.clone();
-    store
-        .record(record)
-        .map_err(|_| ModelEvidenceError::InvalidRecord)?;
+    if preserve_other_routes {
+        if !store.can_record_experimental_probe(&provider, &model, &revision) {
+            return Err(ModelEvidenceError::ExperimentalProbeCapacity);
+        }
+        store.record_experimental_probe(record)
+    } else {
+        store.record(record)
+    }
+    .map_err(|_| ModelEvidenceError::InvalidRecord)?;
     let bytes = serde_json::to_vec_pretty(&store).map_err(|_| ModelEvidenceError::Encode)?;
     if bytes.len() as u64 > MAX_EVIDENCE_BYTES {
         return Err(ModelEvidenceError::TooLarge);
@@ -337,6 +376,10 @@ mod tests {
         fs::remove_file(&lock_path).unwrap();
         fs::create_dir(&lock_path).unwrap();
 
+        assert!(matches!(
+            preflight_probe_storage(&paths, None),
+            Err(ModelEvidenceError::SettingsLock(_))
+        ));
         assert_eq!(
             configuration_revision_for_probe(&paths, "nvidia_nim", "fixture", &config).unwrap(),
             original
