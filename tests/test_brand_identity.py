@@ -172,6 +172,55 @@ class BrandIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "exceeds scan limit"):
                 GUARD.Scanner().expand_gzip(clean + clean, "sample.gz")
 
+    def test_zip_scans_nonempty_directory_entries(self):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("clean/", b"")
+        self.assertEqual(self.run_artifact(output.getvalue(), "bundle.zip")[0], 0)
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("clean/", GUARD.RETIRED)
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.zip")
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("bundle.zip::clean/", stdout)
+
+    def test_zip_checks_original_filename_before_standard_library_truncation(self):
+        output = io.BytesIO()
+        fixture_name = b"clean.txt_" + GUARD.RETIRED
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr(fixture_name.decode(), b"clean")
+        data = output.getvalue()
+        self.assertEqual(data.count(fixture_name), 2)
+        data = data.replace(fixture_name, b"clean.txt\x00" + GUARD.RETIRED)
+        with zipfile.ZipFile(io.BytesIO(data)) as archive:
+            self.assertEqual(archive.infolist()[0].filename, "clean.txt")
+        code, stdout, stderr = self.run_artifact(data, "bundle.zip")
+        self.assertEqual((code, stderr), (1, ""))
+        self.assertIn("bundle.zip::clean.txt", stdout)
+
+    def test_artifact_diagnostics_distinguish_identical_basenames(self):
+        with tempfile.TemporaryDirectory() as directory:
+            files = [Path(directory) / part / "bundle.txt" for part in ("a", "b")]
+            for file in files:
+                file.parent.mkdir()
+                file.write_bytes(GUARD.RETIRED)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = GUARD.main(["--artifacts-only", "--artifact", str(files[0]),
+                                   "--artifact", str(files[1])])
+        self.assertEqual((code, stderr.getvalue()), (1, ""))
+        self.assertIn("artifact #1: bundle.txt", stdout.getvalue())
+        self.assertIn("artifact #2: bundle.txt", stdout.getvalue())
+        self.assertNotIn(directory, stdout.getvalue())
+
+    def test_scan_error_diagnostics_are_single_line_and_escaped(self):
+        with patch.object(GUARD.Scanner, "scan_artifact",
+                          side_effect=ValueError("archive\nmember\tmetadata")):
+            code, stdout, stderr = self.run_artifact(b"", "bundle.zip")
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertEqual(len(stderr.splitlines()), 1)
+        self.assertIn(r"archive\nmember\tmetadata", stderr)
+
     def test_zip_scans_archive_and_member_comments(self):
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w") as archive:

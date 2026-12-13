@@ -233,8 +233,8 @@ class Scanner:
                     member_label = f"{label}::{member.filename}"
                     self.match_metadata(member.comment, member_label, "zip member comment")
                     self.scan_zip_extra(data, member, member_label)
-                    self.match_path(member.filename, member_label)
-                    if not member.is_dir():
+                    self.match_path(member.orig_filename, member_label)
+                    if not member.is_dir() or member.file_size:
                         with archive.open(member) as file:
                             self.scan(read_bounded(file), member_label, depth + 1)
             return
@@ -298,9 +298,9 @@ class Scanner:
                 self.detector_revision = revision_sha
             self.scan(payload, path, exempt_definition=detector)
 
-    def scan_artifact(self, artifact):
-        label = artifact.name
-        self.match_path(label)
+    def scan_artifact(self, artifact, input_index=None):
+        label = artifact.name if input_index is None else f"artifact #{input_index}: {artifact.name}"
+        self.match_path(artifact.name, label)
         with artifact.open("rb") as file:
             self.scan(read_bounded(file), label, source_archive=self.detector_blob is not None)
 
@@ -317,11 +317,13 @@ def main(argv=None):
     try:
         if not args.artifacts_only:
             scanner.scan_tree(args.revision)
-        for artifact in args.artifact:
-            scanner.scan_artifact(artifact)
+        for index, artifact in enumerate(args.artifact, 1):
+            scanner.scan_artifact(artifact, index if len(args.artifact) > 1 else None)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.CalledProcessError,
             tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
-        print(f"Brand scan could not finish: {error}", file=sys.stderr)
+        # Exception messages can contain paths from archives or CLI input.
+        message = json.dumps(str(error), ensure_ascii=True)
+        print(f"Brand scan could not finish: {message}", file=sys.stderr)
         return 2
     for item in scanner.findings:
         print(render_finding(item))
