@@ -8,12 +8,16 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.name == 'Audit' && 'audit' || 'ci' }}
+  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.event == 'push' && format('push-{0}-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || github.event.workflow_run.name == 'Audit' && 'audit' || 'ci' }}
   cancel-in-progress: false
 
 jobs:
   signal:
-    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.id == github.event.repository.id
+    if: >-
+      github.event.workflow_run.head_repository.id == github.event.repository.id &&
+      (github.event.workflow_run.event == 'pull_request' ||
+      (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'main' &&
+      github.event.workflow_run.name != 'Audit'))
     runs-on: ubuntu-latest
     timeout-minutes: 2
     permissions:
@@ -26,10 +30,13 @@ jobs:
           SIGNAL_TOKEN: ${{ github.token }}
         shell: python
         run: |
+          from datetime import datetime, timedelta
+          from itertools import count
           import json
           import os
           import re
           import time
+          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
           CHECKS = {
@@ -41,6 +48,13 @@ jobs:
               "verify-platforms (windows-latest, false)": "github-actions",
               "Analyze (rust)": "github-actions",
               "CodeQL": "github-advanced-security",
+          }
+
+          POST_MERGE_WORKFLOWS = {
+              "Verify": ".github/workflows/verify.yml",
+              "MSRV": ".github/workflows/msrv.yml",
+              "Coverage": ".github/workflows/coverage.yml",
+              "CodeQL": ".github/workflows/codeql.yml",
           }
 
           FAILURES = {"failure", "timed_out", "action_required", "startup_failure"}
@@ -67,33 +81,57 @@ jobs:
                                          for c in exact.values()) else "not-passed"
               return None
 
-          def matches(pr, repo_id, head):
-              return (pr["state"] == "open"
-                      and pr["base"]["ref"] == "main"
-                      and (pr["base"]["repo"] or {}).get("id") == repo_id
-                      and (pr["head"]["repo"] or {}).get("id") == repo_id
-                      and pr["head"]["sha"] == head)
+          def matches(pr, repo_id, head, post_merge):
+              same_repo = (pr["base"]["ref"] == "main"
+                           and (pr["base"]["repo"] or {}).get("id") == repo_id
+                           and (pr["head"]["repo"] or {}).get("id") == repo_id)
+              if post_merge:
+                  return (same_repo and pr["state"] == "closed" and pr.get("merged") is True
+                          and pr.get("merge_commit_sha") == head)
+              return same_repo and pr["state"] == "open" and pr["head"]["sha"] == head
 
           def send_signal(call, event, repository_id, wait=time.sleep):
               run = event["workflow_run"]
               if (event["action"] != "completed"
-                      or run["event"] != "pull_request"
                       or (run["head_repository"] or {}).get("id") != repository_id):
+                  return
+              post_merge = run["event"] == "push"
+              if post_merge:
+                  expected_path = POST_MERGE_WORKFLOWS.get(run["name"])
+                  run_id, attempt = run.get("id"), run.get("run_attempt")
+                  if (run.get("head_branch") != "main" or expected_path is None
+                          or run.get("path") != expected_path or run.get("status") != "completed"
+                          or not run.get("conclusion") or type(run_id) is not int or run_id < 1
+                          or type(attempt) is not int or attempt < 1):
+                      return
+              elif run["event"] != "pull_request":
                   return
               head = run["head_sha"]
               if not re.fullmatch(r"[0-9a-f]{40}", head):
                   return
-              candidates = [p["number"] for p in run.get("pull_requests", [])]
+              candidates = [] if post_merge else [p["number"] for p in run.get("pull_requests", [])]
               if not candidates:
                   candidates = [p["number"] for p in
                                 call(f"/commits/{head}/pulls?per_page=100")]
               numbers = {n for n in candidates if type(n) is int and n > 0}
-              matching = [n for n in sorted(numbers)
-                          if matches(call(f"/pulls/{n}"), repository_id, head)]
+              matching = {}
+              for number in sorted(numbers):
+                  candidate = call(f"/pulls/{number}")
+                  if matches(candidate, repository_id, head, post_merge):
+                      matching[number] = candidate
               if len(matching) != 1:
                   return
-              number = matching[0]
-              if run.get("name") == "Audit":
+              number, pr = next(iter(matching.items()))
+              if post_merge:
+                  # Wake on each real push workflow attempt. A scheduled run
+                  # with overlapping check names cannot certify a push. Let the
+                  # receiver query the complete native push matrix separately.
+                  marker, label = "rejentt-post-merge-ci-signal:v1", "Post-merge CI"
+                  outcome = terminal_outcome(run["conclusion"])
+                  body = (f"<!-- {marker} {head} {run_id} {attempt} {outcome} -->\n"
+                          f"{label}: **{run['name']} {outcome}** for `{head[:7]}` "
+                          f"(workflow run {run_id}, attempt {attempt}).")
+              elif run.get("name") == "Audit":
                   # Audit is path-filtered. Report its own result without making
                   # an absent Audit a permanent blocker for unrelated PRs.
                   if (run.get("path") != ".github/workflows/audit.yml"
@@ -116,13 +154,29 @@ jobs:
                           wait(8)
                   else:
                       return
-              body = (f"<!-- {marker} {head} {outcome} -->\n"
-                      f"{label}: **{outcome}** for `{head[:7]}`. "
-                      "See the Checks tab for details.")
+              if not post_merge:
+                  body = (f"<!-- {marker} {head} {outcome} -->\n"
+                          f"{label}: **{outcome}** for `{head[:7]}`. "
+                          "See the Checks tab for details.")
               path = f"/issues/{number}/comments"
               # The comment is a signal, not authority. Do not duplicate it.
-              for page in range(1, 6):
-                  comments = call(f"{path}?per_page=100&page={page}")
+              since = {}
+              pages = range(1, 6)
+              if post_merge:
+                  # A genuine post-merge attempt cannot have a signal older
+                  # than the merge. Include the merge second and exhaust only
+                  # this smaller window, subject to the job timeout.
+                  try:
+                      merged_at = datetime.fromisoformat(pr.get("merged_at") or "")
+                      if merged_at.utcoffset() is None:
+                          return
+                      since = {"since": (merged_at - timedelta(seconds=1)).isoformat()}
+                  except (ValueError, OverflowError):
+                      return
+                  pages = count(1)
+              for page in pages:
+                  query = urlencode({"per_page": 100, "page": page, **since})
+                  comments = call(f"{path}?{query}")
                   if any(c["user"]["login"] == "github-actions[bot]"
                          and c["body"] == body for c in comments):
                       return
@@ -130,7 +184,7 @@ jobs:
                       break
               else:
                   return
-              if matches(call(f"/pulls/{number}"), repository_id, head):
+              if matches(call(f"/pulls/{number}"), repository_id, head, post_merge):
                   call(path, {"body": body})
 
           def main():
