@@ -242,6 +242,40 @@ fn repository_context_json_loader_accepts_context_and_rejects_unbounded_input() 
 }
 
 #[test]
+fn repository_context_json_measures_the_only_declared_entries_slot() {
+    use super::RepositoryContextReadError;
+
+    let fixture = TempWorkspace::new();
+    let path = fixture.root.join("context.json");
+    for (selected, other) in [("snippets", "modules"), ("modules", "snippets")] {
+        let mut value = json!({"bytes": 2, "source": "local-export"});
+        value[selected] = json!([]);
+        fs::write(&path, value.to_string()).unwrap();
+        assert_eq!(read_repository_context_json(&path).unwrap(), value);
+
+        for unexpected in [
+            serde_json::Value::Null,
+            json!({}),
+            json!([]),
+            json!("synthetic-marker"),
+        ] {
+            value[other] = unexpected;
+            fs::write(&path, value.to_string()).unwrap();
+            let error = read_repository_context_json(&path).unwrap_err();
+            assert!(matches!(error, RepositoryContextReadError::ExpectedEntries));
+            assert!(!error.to_string().contains("synthetic-marker"));
+        }
+    }
+    for invalid in [json!({"bytes":2}), json!({"bytes":2, "snippets":null})] {
+        fs::write(&path, invalid.to_string()).unwrap();
+        assert!(matches!(
+            read_repository_context_json(&path),
+            Err(RepositoryContextReadError::ExpectedEntries)
+        ));
+    }
+}
+
+#[test]
 fn repository_context_json_errors_preserve_io_and_redact_invalid_input() {
     use super::RepositoryContextReadError;
     use std::error::Error;
