@@ -4,6 +4,7 @@
 //! verifies only that a decision request completed for the selected account,
 //! model, and configuration revision; it does not prove unrelated model features.
 
+use super::provider_catalog::NVIDIA_NIM_STREAMING_MODEL;
 use crate::brain::providers::ModelTokenUsage;
 use crate::contracts::goal_turn::DecisionFailureCode;
 use crate::routing::{
@@ -330,11 +331,106 @@ impl ProviderEvidenceStore {
                 }
             });
         }
-        if self.records.len() > MAX_EVIDENCE_RECORDS {
-            let excess = self.records.len() - MAX_EVIDENCE_RECORDS;
-            self.records.drain(..excess);
+        while self.records.len() > MAX_EVIDENCE_RECORDS {
+            // Ordinary probes must not evict the latest two distinct
+            // NVIDIA revisions that the probe admission policy preserves.
+            let now = now_unix_secs();
+            let restorable = |index| {
+                let row: &ProviderEvidenceRecord = &self.records[index];
+                row.health == EvidenceHealth::Healthy
+                    && now
+                        .checked_sub(row.observed_at_unix_secs)
+                        .is_some_and(|age| age <= EVIDENCE_FRESHNESS_SECS)
+                    && assess_required_capability(true, row.decision_request_fact())
+                        == RequiredCapabilityResult::Supported
+            };
+            let (latest, previous) = self.recent_nvidia_revision_indices();
+            let latest = latest.filter(|index| restorable(*index));
+            let previous = previous.filter(|index| restorable(*index));
+            let index = (0..self.records.len())
+                .find(|index| Some(*index) != latest && Some(*index) != previous)
+                .expect("the global evidence cap exceeds two protected records");
+            self.records.remove(index);
         }
         Ok(())
+    }
+
+    fn recent_nvidia_revision_indices(&self) -> (Option<usize>, Option<usize>) {
+        let mut nvidia = self.records.iter().enumerate().rev().filter(|(_, row)| {
+            row.provider == "nvidia_nim" && row.model == NVIDIA_NIM_STREAMING_MODEL
+        });
+        let Some((index, latest)) = nvidia.next() else {
+            return (None, None);
+        };
+        let previous = nvidia
+            .find(|(_, row)| !same_revision_key(latest, row))
+            .map(|(index, _)| index);
+        (Some(index), previous)
+    }
+
+    fn protected_probe_slot(
+        &self,
+        provider: &str,
+        model: &str,
+        revision: &str,
+    ) -> Result<Option<usize>, &'static str> {
+        if self.records.len() < MAX_EVIDENCE_RECORDS {
+            return Ok(None);
+        }
+        let same_route =
+            |record: &ProviderEvidenceRecord| record.provider == provider && record.model == model;
+        if let Some(index) = self
+            .records
+            .iter()
+            .position(|record| same_route(record) && record.configuration_revision == revision)
+        {
+            return Ok(Some(index));
+        }
+        if let Some((index, _)) = self.records.iter().enumerate().find(|(index, record)| {
+            same_route(record)
+                && self.records[index + 1..]
+                    .iter()
+                    .any(|other| same_revision_key(record, other))
+        }) {
+            return Ok(Some(index));
+        }
+        if provider == "nvidia_nim" && model == NVIDIA_NIM_STREAMING_MODEL {
+            // A new configuration can rotate the older model slot. Never
+            // discard the lone sibling just to admit a different revision.
+            let (_, older) = self.recent_nvidia_revision_indices();
+            if let Some(index) = older {
+                return Ok(Some(index));
+            }
+        }
+        Err("no capacity for protected provider evidence without displacing another route")
+    }
+
+    pub(crate) fn can_record_protected_probe(
+        &self,
+        provider: &str,
+        model: &str,
+        revision: &str,
+    ) -> bool {
+        self.protected_probe_slot(provider, model, revision).is_ok()
+    }
+
+    pub(crate) fn record_protected_probe(
+        &mut self,
+        record: ProviderEvidenceRecord,
+    ) -> Result<(), &'static str> {
+        record.validate()?;
+        if self.version != 1 {
+            return Err("unsupported provider evidence version");
+        }
+        let slot = self.protected_probe_slot(
+            &record.provider,
+            &record.model,
+            &record.configuration_revision,
+        )?;
+        if let Some(index) = slot {
+            self.records.remove(index);
+        }
+        self.record(record)
     }
 
     pub(crate) fn latest(
@@ -638,6 +734,188 @@ mod tests {
         assert_eq!(ProviderEvidenceStore::from_json(&bytes).unwrap(), store);
         assert_eq!(store.records()[0].latency_ms, MAX_LATENCY_MS);
         assert_eq!(store.records()[0].retry_after_secs, None);
+    }
+
+    #[test]
+    fn experimental_probe_uses_sibling_history_without_evicting_other_routes() {
+        let mut store = ProviderEvidenceStore::new();
+        let first = "a".repeat(64);
+        let json = "b".repeat(64);
+        let sse = "c".repeat(64);
+        let mut unrelated = record(&first, 1);
+        unrelated.provider = "openai".to_owned();
+        store.record(unrelated.clone()).unwrap();
+        for at in 0..MAX_EVIDENCE_PER_REVISION {
+            store.record(record(&json, at as u64 + 2)).unwrap();
+        }
+        for index in store.records().len()..MAX_EVIDENCE_RECORDS {
+            let mut other = record(&format!("{index:064x}"), index as u64);
+            other.model = format!("other-model-{index}");
+            store.record(other).unwrap();
+        }
+        let latest_json = store
+            .latest("cloudflare", &unrelated.model, &json)
+            .cloned()
+            .unwrap();
+        let experimental = record(&sse, 300);
+        assert!(store.can_record_protected_probe(
+            &experimental.provider,
+            &experimental.model,
+            &sse
+        ));
+        store.record_protected_probe(experimental.clone()).unwrap();
+        assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(store.records()[0], unrelated);
+        assert_eq!(
+            store.latest(&experimental.provider, &experimental.model, &json),
+            Some(&latest_json)
+        );
+        assert!(store
+            .latest(&experimental.provider, &experimental.model, &sse)
+            .is_some());
+
+        let mut full = ProviderEvidenceStore::new();
+        for index in 0..MAX_EVIDENCE_RECORDS {
+            let mut other = record(&format!("{index:064x}"), index as u64);
+            other.model = format!("other-model-{index}");
+            full.record(other).unwrap();
+        }
+        let before = full.clone();
+        assert!(!full.can_record_protected_probe(
+            &experimental.provider,
+            &experimental.model,
+            &sse
+        ));
+        assert!(full.record_protected_probe(experimental.clone()).is_err());
+        assert_eq!(full, before);
+        // With exactly one current record and no replaceable sibling,
+        // refresh that record rather than dropping any of the 255 other routes.
+        full.records.pop();
+        let expected_unrelated = full.records.clone();
+        full.record(record(&sse, 20)).unwrap();
+        let refresh = record(&sse, 301);
+        assert!(full.can_record_protected_probe(&refresh.provider, &refresh.model, &sse));
+        full.record_protected_probe(refresh.clone()).unwrap();
+        assert_eq!(full.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(
+            &full.records()[..MAX_EVIDENCE_RECORDS - 1],
+            expected_unrelated
+        );
+        assert_eq!(
+            full.latest(&refresh.provider, &refresh.model, &sse),
+            Some(&refresh)
+        );
+
+        // Returning to JSON uses the same bounded replacement policy and
+        // preserves the latest SSE result and all unrelated evidence.
+        let json_refresh = record(&json, 302);
+        store.record_protected_probe(json_refresh.clone()).unwrap();
+        assert_eq!(store.records()[0], unrelated);
+        assert_eq!(
+            store.latest(&json_refresh.provider, &json_refresh.model, &json),
+            Some(&json_refresh)
+        );
+        assert_eq!(
+            store.latest(&experimental.provider, &experimental.model, &sse),
+            Some(&experimental)
+        );
+    }
+
+    #[test]
+    fn ordinary_eviction_keeps_two_nvidia_revisions_and_rotation_reuses_their_slots() {
+        let mut store = ProviderEvidenceStore::new();
+        let model = NVIDIA_NIM_STREAMING_MODEL;
+        let provider = "nvidia_nim";
+        let now = now_unix_secs();
+        let nvidia = |digit: &str, at| {
+            let mut result = record(&digit.repeat(64), at);
+            result
+                .add_capability_fact(
+                    CapabilityName::DecisionRequest,
+                    Some(true),
+                    CapabilityProvenance::Verified,
+                )
+                .unwrap();
+            result.provider = provider.to_owned();
+            result.model = model.to_owned();
+            result
+        };
+        let json = nvidia("a", now.saturating_sub(1));
+        let sse = nvidia("b", now);
+        store.record(json.clone()).unwrap();
+        store.record(sse.clone()).unwrap();
+        for index in 2..=MAX_EVIDENCE_RECORDS {
+            let mut other = record(&format!("{index:064x}"), index as u64);
+            other.model = format!("unrelated-{index}");
+            store.record(other).unwrap();
+        }
+        assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(
+            store.latest(provider, model, &json.configuration_revision),
+            Some(&json)
+        );
+        assert_eq!(
+            store.latest(provider, model, &sse.configuration_revision),
+            Some(&sse)
+        );
+
+        let unrelated = |store: &ProviderEvidenceStore| {
+            store
+                .records()
+                .iter()
+                .filter(|row| row.provider != provider)
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let before = unrelated(&store);
+        let rotated = nvidia("c", now);
+        store.record_protected_probe(rotated.clone()).unwrap();
+        assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(unrelated(&store), before);
+        assert!(store
+            .latest(provider, model, &json.configuration_revision)
+            .is_none());
+        assert_eq!(
+            store.latest(provider, model, &sse.configuration_revision),
+            Some(&sse)
+        );
+        assert_eq!(
+            store.latest(provider, model, &rotated.configuration_revision),
+            Some(&rotated)
+        );
+    }
+
+    #[test]
+    fn stale_or_unhealthy_nvidia_evidence_does_not_displace_other_routes() {
+        let now = now_unix_secs();
+        for (age, healthy) in [(EVIDENCE_FRESHNESS_SECS + 1, true), (0, false)] {
+            let mut store = ProviderEvidenceStore::new();
+            let mut unusable = record(&"a".repeat(64), now.saturating_sub(age));
+            unusable.provider = "nvidia_nim".to_owned();
+            unusable.model = NVIDIA_NIM_STREAMING_MODEL.to_owned();
+            if healthy {
+                unusable
+                    .add_capability_fact(
+                        CapabilityName::DecisionRequest,
+                        Some(true),
+                        CapabilityProvenance::Verified,
+                    )
+                    .unwrap();
+            } else {
+                unusable.health = EvidenceHealth::Unhealthy;
+            }
+            store.record(unusable.clone()).unwrap();
+            let unaffected = record(&"b".repeat(64), now);
+            store.record(unaffected.clone()).unwrap();
+            for index in 2..=MAX_EVIDENCE_RECORDS {
+                let mut other = record(&format!("{index:064x}"), now);
+                other.model = format!("unrelated-{index}");
+                store.record(other).unwrap();
+            }
+            assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
+            assert!(store.records().contains(&unaffected));
+            assert!(!store.records().contains(&unusable));
+        }
     }
 
     #[test]

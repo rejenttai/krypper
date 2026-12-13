@@ -1084,6 +1084,115 @@ fn responses_stream_rejects_text_event_with_a_tool_delta_payload() {
 }
 
 #[test]
+fn nvidia_nim_streaming_readiness_requires_terminal_frame_and_reports_final_usage() {
+    use crate::agent_loop::{BoundedDecisionSource, WorkspaceAction};
+    use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+    let _lock = lock_environment();
+    let _stream = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "true");
+    for complete in [true, false] {
+        let chunks = [
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"private scratch\"},\"finish_reason\":null}],\"usage\":null}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_nvidia_1\",\"type\":\"function\",\"function\":{\"name\":\"complete_task\",\"arguments\":\"{\\\"result\\\":\\\"rea\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"dy\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let (endpoint, server) = serve_local_sse_chunks(
+            if complete {
+                &chunks
+            } else {
+                &chunks[..chunks.len() - 1]
+            },
+            true,
+        );
+        let mut source = super::OpenAiCompatibleDecisionSource::new(
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            OpenAiCompatibleCredentials::NvidiaNim {
+                api_key: "synthetic-local-test-key".to_owned(),
+            },
+            1,
+        )
+        .expect("build built-in NVIDIA NIM source");
+        source.core.endpoint = endpoint;
+        let result = source.choose_action_with_metadata("complete this task", &[], None, None);
+        let request = server.join().expect("NVIDIA SSE request");
+        let header_end = request
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&request[header_end + 4..]).unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["stream_options"]["include_usage"], true);
+        assert!(body.get("parallel_tool_calls").is_none());
+        if complete {
+            let selection = result;
+            assert_eq!(
+                selection.action,
+                WorkspaceAction::Complete {
+                    result: "ready".into()
+                }
+            );
+            let usage = source
+                .take_token_usage()
+                .expect("provider reported final usage");
+            assert_eq!(
+                (
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                    usage.total_tokens
+                ),
+                (Some(7), Some(3), Some(10))
+            );
+        } else {
+            assert!(
+                result.action.decision_failure_code().is_some(),
+                "a truncated stream must not return a decision"
+            );
+            assert!(source.take_token_usage().is_none());
+        }
+    }
+}
+
+#[test]
+fn nvidia_nim_streaming_is_opt_in_and_scoped_to_the_exact_model() {
+    use crate::agent_loop::BoundedDecisionSource;
+    use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+    let _lock = lock_environment();
+    for (enabled, model) in [
+        (false, "nvidia/nemotron-3.5-super-vl-120b-a12b"),
+        (true, "nvidia/another-model"),
+    ] {
+        let _stream = if enabled {
+            RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "1")
+        } else {
+            RestoreEnvironmentVariable::remove("REJENTT_NVIDIA_STREAM")
+        };
+        let (endpoint, server) = serve_local_sse_chunks(&["data: [DONE]\n\n"], false);
+        let mut source = super::OpenAiCompatibleDecisionSource::new(
+            model,
+            OpenAiCompatibleCredentials::NvidiaNim {
+                api_key: "synthetic-local-test-key".to_owned(),
+            },
+            1,
+        )
+        .unwrap();
+        source.core.endpoint = endpoint;
+        let _ = source.choose_action_with_metadata("test request shape", &[], None, None);
+        let request = server.join().expect("non-streaming NVIDIA request");
+        let header_end = request
+            .windows(4)
+            .position(|part| part == b"\r\n\r\n")
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&request[header_end + 4..]).unwrap();
+        assert_eq!(body["stream"], false);
+        assert!(body.get("stream_options").is_none());
+    }
+}
+
+#[test]
 fn groq_opt_in_streaming_builds_one_validated_tool_action_and_propagates_usage() {
     use crate::agent_loop::{BoundedDecisionSource, WorkspaceAction};
     use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
@@ -2951,7 +3060,7 @@ fn provider_capability_registry_covers_every_cli_provider() {
                     | DecisionProtocol::GeminiGenerateContent
                     | DecisionProtocol::Responses
                     | DecisionProtocol::AnthropicMessages
-            ) || matches!(descriptor.selector, "groq" | "deepseek"),
+            ) || matches!(descriptor.selector, "groq" | "deepseek" | "nvidia_nim"),
             "{} protocol feature",
             descriptor.selector
         );
@@ -2980,7 +3089,7 @@ fn mistral_credentials_bind_to_the_fixed_endpoint() {
 }
 
 #[test]
-fn nvidia_nim_binds_authorization_to_the_fixed_host_and_disables_native_streaming() {
+fn nvidia_nim_binds_authorization_to_the_fixed_host_without_text_previews() {
     let key = "synthetic-nvidia-key".to_owned();
     let parts = OpenAiCompatibleCredentials::NvidiaNim {
         api_key: key.clone(),

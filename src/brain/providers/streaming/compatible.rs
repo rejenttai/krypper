@@ -11,6 +11,7 @@ enum Framing {
     #[default]
     Groq,
     DeepSeek,
+    NvidiaNim,
 }
 
 impl Framing {
@@ -18,6 +19,7 @@ impl Framing {
         ModelProvider::OpenAiCompatible(match self {
             Self::Groq => OpenAiCompatibleProvider::Groq,
             Self::DeepSeek => OpenAiCompatibleProvider::DeepSeek,
+            Self::NvidiaNim => OpenAiCompatibleProvider::NvidiaNim,
         })
     }
 
@@ -30,7 +32,7 @@ impl Framing {
     }
 
     fn terminal_choice_usage(self) -> bool {
-        !matches!(self, Self::Groq)
+        matches!(self, Self::DeepSeek)
     }
 }
 
@@ -74,6 +76,13 @@ impl CompatibleStream {
         }
     }
 
+    pub(in crate::brain::providers) fn nvidia_nim() -> Self {
+        Self {
+            framing: Framing::NvidiaNim,
+            ..Self::default()
+        }
+    }
+
     pub(in crate::brain::providers) fn push(&mut self, frame: SseFrame) -> Result<(), ModelError> {
         let framing = self.framing;
         if frame.event.is_some() {
@@ -100,7 +109,7 @@ impl CompatibleStream {
             return Err(framing.invalid_json());
         }
         let chunk_has_groq_usage =
-            !framing.terminal_choice_usage() && self.consume_groq_metadata(object)?;
+            matches!(framing, Framing::Groq) && self.consume_groq_metadata(object)?;
         if self.done {
             return Err(framing.invalid_call("data arrived after the terminal marker"));
         }

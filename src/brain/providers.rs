@@ -489,6 +489,25 @@ pub(crate) struct ModelDecisionSource {
 }
 
 impl ModelDecisionSource {
+    pub(crate) fn nvidia_setup_probe(
+        model: &str,
+        api_key: &str,
+        streaming: bool,
+    ) -> Result<Self, &'static str> {
+        let source = OpenAiCompatibleDecisionSource::new_with_nvidia_probe_transport(
+            model,
+            OpenAiCompatibleCredentials::NvidiaNim {
+                api_key: api_key.to_owned(),
+            },
+            1,
+            Some(streaming),
+        )?;
+        Ok(Self::from_adapter(
+            AdapterId::OPENAI_COMPATIBLE,
+            Box::new(source),
+        ))
+    }
+
     fn from_adapter(adapter_id: AdapterId, source: Box<dyn ProviderDecisionSource>) -> Self {
         Self {
             adapter_id,

@@ -116,6 +116,7 @@ where
             use_config,
             workspace_reads_only: false,
             pinned_session: None,
+            pinned_setup_source: None,
             bind_cancellation: None,
         },
         load_configured_selection,
@@ -128,7 +129,32 @@ struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     pinned_session: Option<TaskSession>,
+    pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
+}
+
+pub(super) fn run_pinned_setup_probe(
+    arguments: &[OsString],
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
+    source: ModelDecisionSource,
+) -> io::Result<i32> {
+    run_task_impl(
+        arguments,
+        input,
+        output,
+        error,
+        OLLAMA_ADDRESS,
+        TaskHost {
+            use_config: false,
+            workspace_reads_only: true,
+            pinned_session: None,
+            pinned_setup_source: Some(source),
+            bind_cancellation: None,
+        },
+        |_| Ok(None),
+    )
 }
 
 #[cfg(feature = "tui")]
@@ -150,6 +176,7 @@ pub(super) fn run_pinned_local_task(
             use_config: false,
             workspace_reads_only,
             pinned_session: Some(session),
+            pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
         },
         |_| Ok(None),
@@ -246,9 +273,12 @@ where
 
     let stream_text_jsonl = resolved.arguments.stream_text_jsonl;
     let verified = resolved.arguments.verified;
-    let mut model_source = match prepare_model_source(&resolved, model_endpoint) {
-        Ok(source) => source,
-        Err(cause) => return report_task_option_error(cause, error),
+    let mut model_source = match host.pinned_setup_source {
+        Some(source) => Some(source),
+        None => match prepare_model_source(&resolved, model_endpoint) {
+            Ok(source) => source,
+            Err(cause) => return report_task_option_error(cause, error),
+        },
     };
     let bounded_fallback_enabled = !verified
         && model_source.is_some()

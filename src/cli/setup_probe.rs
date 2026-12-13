@@ -1,7 +1,10 @@
 //! Explicit live provider probes and their bounded local evidence.
 
 use super::model_catalog::{cache_path_for_user_settings, load_catalog};
-use super::model_evidence::{configuration_revision_for_probe, record_probe};
+use super::model_evidence::{
+    configuration_revision_for_probe, preflight_probe_storage, record_probe,
+    record_protected_probe, ModelEvidenceError, ProtectedProbeRevision,
+};
 use super::settings::{
     effective_credential_value, valid_credential, CredentialStore, EffectiveCredentialValue,
     UserSettingsPaths,
@@ -13,12 +16,12 @@ use crate::brain::capability_evidence::{
 };
 use crate::brain::{
     provider_descriptor_by_selector, AnthropicWorkspaceId, AuthFieldRole, CloudflareAccountId,
-    CloudflareGatewayId, DecisionProtocol, ModelTokenUsage, ProviderDecisionSourceRegistry,
-    ProviderDescriptor,
+    CloudflareGatewayId, DecisionProtocol, ModelDecisionSource, ModelTokenUsage,
+    ProviderDecisionSourceRegistry, ProviderDescriptor,
 };
 use crate::routing::{CapabilityName, CapabilityProvenance, CapabilityVerification};
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -28,6 +31,50 @@ pub(super) fn test_connection(
     paths: &UserSettingsPaths,
     credentials: &CredentialStore,
     output: &mut dyn Write,
+) -> io::Result<()> {
+    test_connection_with_runner(
+        provider,
+        model,
+        paths,
+        credentials,
+        output,
+        |probe, arguments, input, output, error| {
+            if let Some(probe) = probe {
+                let source = ModelDecisionSource::nvidia_setup_probe(
+                    probe.model,
+                    probe.api_key,
+                    probe.streaming,
+                )
+                .map_err(io::Error::other)?;
+                super::task::run_pinned_setup_probe(arguments, input, output, error, source)
+            } else {
+                super::task::run_task(arguments, input, output, error)
+            }
+        },
+    )
+}
+
+// Only borrowed from the same settings snapshot hashed into the revision.
+// Never format, reload, or add the credential to process arguments.
+struct NvidiaSetupProbe<'a> {
+    model: &'a str,
+    api_key: &'a str,
+    streaming: bool,
+}
+
+fn test_connection_with_runner(
+    provider: ProviderDescriptor,
+    model: &str,
+    paths: &UserSettingsPaths,
+    credentials: &CredentialStore,
+    output: &mut dyn Write,
+    run: impl FnOnce(
+        Option<NvidiaSetupProbe<'_>>,
+        &[OsString],
+        &mut dyn Read,
+        &mut dyn Write,
+        &mut dyn Write,
+    ) -> io::Result<i32>,
 ) -> io::Result<()> {
     let config_values = provider_config_values(provider, model, credentials);
     let configured = provider_is_configured(provider, &config_values);
@@ -67,8 +114,28 @@ pub(super) fn test_connection(
                 .map(|entry| entry.model)
         });
 
-    let (revision, _) = configuration_revision_for_provider(paths, provider, model, credentials)
+    let encoded = revision_references(&config_values);
+    let references = encoded
+        .iter()
+        .map(|(name, value)| (*name, value.as_str()))
+        .collect::<Vec<_>>();
+    let revision = configuration_revision_for_probe(paths, provider.selector, model, &references)
         .map_err(io::Error::other)?;
+
+    let protect_probe_history = provider.selector == "nvidia_nim"
+        && provider.native_decision_streaming_for_model(model) == Some(true);
+    // Do not send a potentially billed request when evidence storage is
+    // already unavailable. Never hold the settings lock across the request.
+    preflight_probe_storage(
+        paths,
+        protect_probe_history.then_some(ProtectedProbeRevision {
+            provider: provider.selector,
+            model,
+            revision: &revision,
+            config_values: &references,
+        }),
+    )
+    .map_err(io::Error::other)?;
 
     let workspace = TempWorkspace::new()?;
     let mut arguments = vec![
@@ -90,7 +157,31 @@ pub(super) fn test_connection(
     let mut test_output = Vec::new();
     let mut test_error = Vec::new();
     let started = Instant::now();
-    let result = super::task::run_task(&arguments, &mut input, &mut test_output, &mut test_error);
+    let nvidia_probe = if protect_probe_history {
+        let value = |field| {
+            config_values
+                .iter()
+                .find(|(name, _)| *name == field)
+                .and_then(|(_, value)| value.as_deref())
+        };
+        let api_key = value(super::settings::NVIDIA_NIM_API_KEY)
+            .ok_or_else(|| io::Error::other("NVIDIA probe credential snapshot is missing"))?;
+        let streaming = value("native_decision_streaming") == Some("true");
+        Some(NvidiaSetupProbe {
+            model,
+            api_key,
+            streaming,
+        })
+    } else {
+        None
+    };
+    let result = run(
+        nvidia_probe,
+        &arguments,
+        &mut input,
+        &mut test_output,
+        &mut test_error,
+    );
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let succeeded = result.as_ref().is_ok_and(|code| *code == 0);
     let (measured_latency, usage) = usage_from_probe_output(&test_error);
@@ -163,7 +254,31 @@ pub(super) fn test_connection(
         .map_err(io::Error::other)?;
     let decision_verified = assess_required_capability(true, record.decision_request_fact())
         == RequiredCapabilityResult::Supported;
-    let persisted = record_probe(&paths.model_evidence, record);
+    let persisted = if protect_probe_history {
+        record_protected_probe(paths, record, &references)
+    } else {
+        record_probe(paths, record)
+    };
+    let refused_reason = match &persisted {
+        Err(ModelEvidenceError::ProtectedProbeCapacity) => {
+            Some("storage filled during the request")
+        }
+        Err(ModelEvidenceError::ProtectedProbeRevisionChanged) => {
+            Some("local evidence was reset or replaced during the request")
+        }
+        _ => None,
+    };
+    if let Some(reason) = refused_reason {
+        let outcome = if succeeded {
+            "completed"
+        } else {
+            "did not complete"
+        };
+        return writeln!(
+            output,
+            "The provider test {outcome}; evidence could not be saved because {reason}. Existing routes were preserved. No retry was sent."
+        );
+    }
     let readiness = persisted.as_ref().ok().map(|freshness| {
         resolve_provider_readiness(
             discoverable,
@@ -273,9 +388,15 @@ fn provider_config_values(
         ("endpoint_policy", Some(format!("{:?}", provider.endpoint))),
         (
             "native_decision_streaming",
-            provider
-                .native_decision_streaming_for_model(model)
-                .map(|supports_streaming| supports_streaming.to_string()),
+            if provider.selector == "nvidia_nim" {
+                // Preserve the legacy false value for every unchanged JSON
+                // route and distinguish only the effective opt-in SSE route.
+                Some(provider.nvidia_nim_streaming_opt_in(model).to_string())
+            } else {
+                provider
+                    .native_decision_streaming_for_model(model)
+                    .map(|supports_streaming| supports_streaming.to_string())
+            },
         ),
     ];
     values.extend(provider.auth_fields.iter().map(|field| {
@@ -420,6 +541,165 @@ mod tests {
                 .find(|(name, _)| *name == "native_decision_streaming")
                 .map(|(_, value)| value.as_str());
             assert_eq!(streaming, Some(expected), "{selector}: {model}");
+        }
+    }
+
+    #[test]
+    fn nvidia_probe_revision_does_not_share_health_between_transports() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _lock = lock_environment();
+        let credentials = CredentialStore::empty();
+        let provider = *provider_descriptor_by_selector("nvidia_nim").unwrap();
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let alternate = "nvidia/another-model";
+        let values =
+            |model| revision_references(&provider_config_values(provider, model, &credentials));
+        let before = {
+            let _flag = RestoreEnvironmentVariable::remove("REJENTT_NVIDIA_STREAM");
+            let json = values(model);
+            assert_eq!(json, values(alternate));
+            assert!(json
+                .iter()
+                .any(|(name, value)| *name == "native_decision_streaming" && value == "set:false"));
+            assert_eq!(
+                json.len(),
+                3 + provider.auth_fields.len(),
+                "do not add fields to the legacy JSON revision"
+            );
+            (json, values(alternate))
+        };
+        {
+            let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "true");
+            assert_ne!(
+                values(model),
+                before.0,
+                "each tested transport needs its own evidence"
+            );
+            assert_eq!(
+                values(alternate),
+                before.1,
+                "ineligible models do not switch transport"
+            );
+        }
+        let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "0");
+        assert_eq!(values(model), before.0);
+    }
+
+    #[test]
+    fn nvidia_setup_preserves_evidence_at_capacity_and_across_reset() {
+        use super::super::settings::{persist_private_file, remove_settings};
+        use crate::brain::capability_evidence::{ProviderEvidenceStore, MAX_EVIDENCE_RECORDS};
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
+        use std::fs;
+
+        let _environment = lock_environment();
+        let _credential = RestoreEnvironmentVariable::set("NVIDIA_API_KEY", "fixture-not-sent");
+        let provider = *provider_descriptor_by_selector("nvidia_nim").unwrap();
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let credentials = CredentialStore::empty();
+        let mut store = ProviderEvidenceStore::new();
+        for index in 0..MAX_EVIDENCE_RECORDS {
+            let record = ProviderEvidenceRecord::new(
+                "fixture",
+                &format!("unrelated-{index}"),
+                &"a".repeat(64),
+                ProviderEvidenceObservation {
+                    observed_at_unix_secs: 100,
+                    health: EvidenceHealth::Healthy,
+                    latency_ms: 1,
+                    rate_limit_status: None,
+                    retry_after_secs: None,
+                    failure_code: None,
+                    usage: None,
+                },
+            )
+            .unwrap();
+            store.record(record).unwrap();
+        }
+        let full = serde_json::to_vec_pretty(&store).unwrap();
+
+        for (flag, streaming) in [("0", false), ("1", true)] {
+            let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", flag);
+            assert_eq!(provider.nvidia_nim_streaming_opt_in(model), streaming);
+            let directory = TempDir::new();
+            let root = directory.path();
+            let paths = UserSettingsPaths {
+                model: root.join("config.toml"),
+                credentials: root.join("credentials.json"),
+                permission_mode: root.join("permission-mode"),
+                provider_profiles: root.join("provider-profiles.json"),
+                model_evidence: root.join("model-evidence.json"),
+                model_evidence_key: root.join("model-evidence.key"),
+                offline_process: root.join("offline-process.json"),
+            };
+            let write_full = || {
+                persist_private_file(&paths.model_evidence, &full, "provider evidence").unwrap();
+            };
+
+            write_full();
+            let mut output = Vec::new();
+            let error = test_connection_with_runner(
+                provider,
+                model,
+                &paths,
+                &credentials,
+                &mut output,
+                |_, _, _, _, _| panic!("a full store must stop before building a provider request"),
+            )
+            .unwrap_err();
+            assert!(matches!(
+                error
+                    .get_ref()
+                    .and_then(|error| error.downcast_ref::<ModelEvidenceError>()),
+                Some(ModelEvidenceError::ProtectedProbeCapacity)
+            ));
+            assert_eq!(fs::read(&paths.model_evidence).unwrap(), full);
+
+            fs::remove_file(&paths.model_evidence).unwrap();
+            let mut output = Vec::new();
+            test_connection_with_runner(
+                provider,
+                model,
+                &paths,
+                &credentials,
+                &mut output,
+                |probe, _, _, _, _| {
+                    let probe = probe.expect("NVIDIA request uses a captured snapshot");
+                    let _replace_credential =
+                        RestoreEnvironmentVariable::set("NVIDIA_API_KEY", "synthetic-rotated-key");
+                    assert_eq!(probe.streaming, streaming);
+                    assert_eq!(probe.model, model);
+                    assert!(probe.api_key == "fixture-not-sent");
+                    write_full();
+                    Ok(0)
+                },
+            )
+            .unwrap();
+            let message = String::from_utf8(output).unwrap();
+            assert!(message.contains("storage filled during the request"));
+            assert!(message.contains("No retry was sent."));
+            assert_eq!(fs::read(&paths.model_evidence).unwrap(), full);
+
+            fs::remove_file(&paths.model_evidence).unwrap();
+            let mut output = Vec::new();
+            test_connection_with_runner(
+                provider,
+                model,
+                &paths,
+                &credentials,
+                &mut output,
+                |_, _, _, _, _| {
+                    remove_settings(&paths).unwrap();
+                    Ok(0)
+                },
+            )
+            .unwrap();
+            let message = String::from_utf8(output).unwrap();
+            assert!(message.contains("local evidence was reset or replaced during the request"));
+            assert!(message.contains("No retry was sent."));
+            assert!(!paths.model_evidence.exists());
+            assert!(!paths.model_evidence_key.exists());
         }
     }
 

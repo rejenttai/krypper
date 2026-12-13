@@ -1660,7 +1660,7 @@ fn run_automatic_fallback_stream_fixture() {
             CapabilityProvenance::Verified,
         )
         .expect("record a verified decision request");
-    super::super::model_evidence::record_probe(&paths.model_evidence, evidence)
+    super::super::model_evidence::record_probe(&paths, evidence)
         .expect("persist temporary successful probe evidence");
 
     let workspace = TempWorkspace::new();
@@ -2212,6 +2212,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
             &mut error,
             endpoint,
             super::TaskHost {
+                pinned_setup_source: None,
                 use_config: false,
                 workspace_reads_only: true,
                 pinned_session: Some(TaskSession::with_workspace_root(Arc::clone(&root))),

@@ -362,6 +362,30 @@ from the terminal choice and returns one validated action only after
 text preview and does not retry a partial stream through the ordinary route.
 Only local fixtures were run; live compatibility has not been verified.
 
+The experimental NVIDIA NIM opt-in, `REJENTT_NVIDIA_STREAM=1` (or `true`),
+applies only to the built-in Chat Completions route for
+`nvidia/nemotron-3.5-super-vl-120b-a12b`. The default, other models, and
+configured profiles are non-streaming. The adapter requests final usage
+and returns an action only after one complete tool call,
+`finish_reason: "tool_calls"`, `[DONE]`, and clean EOF. It does not expose
+reasoning or incremental text and never retries a partial stream through
+the ordinary route. Setup health for this model is scoped to the transport
+actually tested. If the bounded evidence store no longer retains a fresh
+record for the selected transport, rerun the setup probe before relying on
+automatic routing; evidence from the other transport is not reused. Setup
+checks whether it can store evidence before making a potentially billed
+request. It uses the same captured credential and transport for the request
+and its evidence. At the record cap, ordinary writes protect the latest
+results for up to two distinct revisions of this NVIDIA model only while
+those results are healthy, verified and fresh. Its JSON and SSE probes can
+reuse older evidence for the same model, including rotating its older slot
+when two revisions exist, without evicting an unrelated route. If no eligible
+slot exists, Setup stops before contacting the provider. Evidence becoming
+stale does not free a slot. If capacity fills during the request, or a reset invalidates
+the evidence before it is saved, Setup reports the unsaved result without
+retrying. Local fixtures verify the contract; the authenticated
+NVIDIA non-streaming smoke is not live verification of this opt-in.
+
 ### Read and replay saved task history (read-only)
 
 Run `rejentt task-history CHECKPOINT [--format snapshot|events] [--limit N]
@@ -1058,7 +1082,9 @@ removal in both stores before deleting unrelated settings. If Rejentt cannot
 establish its private setup/reset lock, reset stops without deleting settings
 or credentials. Resolve the reported lock error before retrying; do not remove
 or replace a lock while another Rejentt setup or reset is running.
-This route uses non-streaming compatible chat decisions. Directory entries
+This route uses non-streaming compatible chat decisions by default. For the
+single model that can opt in to streaming with `REJENTT_NVIDIA_STREAM`, see
+[Task activity and event JSONL](#task-activity-and-event-jsonl). Directory entries
 are not evidence of account entitlement, tool support, or live streaming.
 See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/llm-apis).
 
