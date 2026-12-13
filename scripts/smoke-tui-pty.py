@@ -2177,8 +2177,12 @@ def smoke_command_palette(binary):
         screen.wait_for(master, b" /help | Enter: menu | Esc: exit", row=23)
         os.write(master, b"\r")
         screen.feed(wait_for(master, b"Ctrl+End"))
-        # A partial alias selects the existing viewport action without submitting a draft.
-        os.write(master, b"new\r")
+        # Bracketed paste goes only to the open search, not the composer.
+        os.write(master, b"\x1b[200~ne\x1b[201~")
+        screen.feed(wait_for(master, b"ne"))
+        # Paste containing control characters is rejected as a unit. The
+        # next key completes the alias; Enter selects it in the same menu.
+        os.write(master, b"\x1b[200~z\r\n\x1b[201~w\r")
         screen.wait_for(master, b" >", row=22, cursor=(22, 4))
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
         process.send_signal(signal.SIGWINCH)
