@@ -86,11 +86,10 @@ pub(super) fn read_repository_context_json(
     if !context.is_object() {
         return Err(RepositoryContextReadError::ExpectedObject);
     }
-    let context_entries = match (
-        context.get("snippets").filter(|value| value.is_array()),
-        context.get("modules").filter(|value| value.is_array()),
-    ) {
-        (Some(entries), None) | (None, Some(entries)) => entries,
+    // Test presence before shape: a second declared slot would otherwise
+    // survive in the forwarded object without being included in the count.
+    let context_entries = match (context.get("snippets"), context.get("modules")) {
+        (Some(entries), None) | (None, Some(entries)) if entries.is_array() => entries,
         _ => return Err(RepositoryContextReadError::ExpectedEntries),
     };
     let Some(context_bytes) = context.get("bytes").and_then(Value::as_u64) else {
