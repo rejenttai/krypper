@@ -376,7 +376,9 @@ automatic routing; evidence from the other transport is not reused. Setup
 checks whether it can store evidence before making a potentially billed
 request. On this NVIDIA model, neither the JSON nor SSE probe evicts the only
 saved record of another revision or an unrelated route. If no eligible space
-is available, Setup stops before contacting the provider. Capacity can change
+is available, Setup stops before contacting the provider, including for a
+JSON probe after credential rotation. Waiting for evidence to become stale
+does not free a slot. Capacity can change
 during the request; if saving then fails, Setup reports it without retrying. Local
 fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
@@ -1077,7 +1079,9 @@ removal in both stores before deleting unrelated settings. If Rejentt cannot
 establish its private setup/reset lock, reset stops without deleting settings
 or credentials. Resolve the reported lock error before retrying; do not remove
 or replace a lock while another Rejentt setup or reset is running.
-This route uses non-streaming compatible chat decisions. Directory entries
+This route uses non-streaming compatible chat decisions by default. For the
+single model that can opt in to streaming with `REJENTT_NVIDIA_STREAM`, see
+[Task activity and event JSONL](#task-activity-and-event-jsonl). Directory entries
 are not evidence of account entitlement, tool support, or live streaming.
 See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/llm-apis).
 

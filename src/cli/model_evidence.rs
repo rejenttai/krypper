@@ -454,6 +454,55 @@ mod tests {
     }
 
     #[test]
+    fn full_evidence_file_refuses_both_protected_probe_steps_without_writing() {
+        use crate::brain::capability_evidence::MAX_EVIDENCE_RECORDS;
+
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let revision = "a".repeat(64);
+        let fixture = |provider: &str, model: &str| {
+            ProviderEvidenceRecord::new(
+                provider,
+                model,
+                &revision,
+                ProviderEvidenceObservation {
+                    observed_at_unix_secs: 100,
+                    health: EvidenceHealth::Healthy,
+                    latency_ms: 1,
+                    rate_limit_status: None,
+                    retry_after_secs: None,
+                    failure_code: None,
+                    usage: None,
+                },
+            )
+            .unwrap()
+        };
+        let mut store = ProviderEvidenceStore::new();
+        for index in 0..MAX_EVIDENCE_RECORDS {
+            store
+                .record(fixture("fixture", &format!("unrelated-{index}")))
+                .unwrap();
+        }
+        let before = serde_json::to_vec_pretty(&store).unwrap();
+        persist_private_file(&paths.model_evidence, &before, "provider evidence").unwrap();
+
+        let probe = fixture("nvidia_nim", "nvidia/nemotron-3.5-super-vl-120b-a12b");
+        assert!(matches!(
+            preflight_probe_storage(
+                &paths,
+                Some((&probe.provider, &probe.model, &probe.configuration_revision))
+            ),
+            Err(ModelEvidenceError::ProtectedProbeCapacity)
+        ));
+        assert_eq!(fs::read(&paths.model_evidence).unwrap(), before);
+        assert!(matches!(
+            record_protected_probe(&paths, probe),
+            Err(ModelEvidenceError::ProtectedProbeCapacity)
+        ));
+        assert_eq!(fs::read(&paths.model_evidence).unwrap(), before);
+    }
+
+    #[test]
     fn evidence_file_round_trips_only_the_allowlisted_record_fields() {
         let directory = TempDir::new();
         let paths = paths(&directory);
