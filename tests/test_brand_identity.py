@@ -123,6 +123,30 @@ class BrandIdentityTests(unittest.TestCase):
                 code = GUARD.main(["--artifacts-only", "--artifact", str(artifact)])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def test_finding_count_boundary_and_incomplete_output(self):
+        marker = GUARD.RETIRED + b"\n"
+        with patch.object(GUARD, "MAX_FINDINGS", 2):
+            code, stdout, stderr = self.run_artifact(marker * 2, "sample.txt")
+            self.assertEqual((code, len(stdout.splitlines()), stderr), (1, 2, ""))
+            code, stdout, stderr = self.run_artifact(marker * 3, "sample.txt")
+            self.assertEqual((code, stdout), (2, ""))
+            self.assertIn("diagnostic budget exceeded", stderr)
+
+    def test_finding_byte_budget_counts_escapes_across_inputs(self):
+        label = "unicode-\u0e01"
+        size = len(GUARD.render_finding({"path": label, "line": 1})) + 1
+        with patch.object(GUARD, "MAX_DIAGNOSTIC_BYTES", size):
+            scanner = GUARD.Scanner()
+            scanner.scan(GUARD.RETIRED, label)
+            self.assertEqual(scanner.diagnostic_bytes, size)
+            with self.assertRaisesRegex(ValueError, "diagnostic budget exceeded"):
+                scanner.scan(GUARD.RETIRED, "another")
+        with patch.object(GUARD, "MAX_DIAGNOSTIC_BYTES", size - 1):
+            scanner = GUARD.Scanner()
+            with self.assertRaisesRegex(ValueError, "diagnostic budget exceeded"):
+                scanner.scan(GUARD.RETIRED, label)
+            self.assertEqual(scanner.findings, [])
+
     def test_gzip_scans_metadata_of_each_member(self):
         output = io.BytesIO()
         output.write(gzip.compress(b"first"))

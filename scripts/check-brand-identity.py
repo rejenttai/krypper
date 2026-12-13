@@ -26,6 +26,8 @@ PATTERNS = re.compile(
 MAX_MEMBER = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
 MAX_DEPTH = 4
+MAX_FINDINGS = 10_000
+MAX_DIAGNOSTIC_BYTES = 4 * 1024 * 1024
 GZIP_MAGIC = b"\x1f\x8b"
 GZIP_CHUNK = 64 * 1024
 
@@ -43,9 +45,14 @@ def read_bounded(file):
     return data
 
 
+def render_finding(item):
+    return json.dumps(item, sort_keys=True, ensure_ascii=True)
+
+
 class Scanner:
     def __init__(self):
         self.findings = []
+        self.diagnostic_bytes = 0
         self.expanded = 0
         self.detector_archive_member = None
         self.detector_revision = None
@@ -53,7 +60,16 @@ class Scanner:
 
     def finding(self, path, position):
         # Structured output keeps arbitrary path characters unambiguous.
-        self.findings.append({"path": path, **position})
+        remaining = MAX_DIAGNOSTIC_BYTES - self.diagnostic_bytes
+        if len(self.findings) >= MAX_FINDINGS or len(path) >= remaining:
+            raise ValueError("diagnostic budget exceeded; split the scan inputs")
+        finding = {"path": path, **position}
+        # JSON is ASCII-escaped; count its bytes and the output newline.
+        size = len(render_finding(finding)) + 1
+        if size > remaining:
+            raise ValueError("diagnostic budget exceeded; split the scan inputs")
+        self.findings.append(finding)
+        self.diagnostic_bytes += size
 
     def match_path(self, path, label=None):
         if PATTERNS.search(path.encode("utf-8", "surrogateescape")):
@@ -286,7 +302,7 @@ def main(argv=None):
         print(f"Brand scan could not finish: {error}", file=sys.stderr)
         return 2
     for item in scanner.findings:
-        print(json.dumps(item, sort_keys=True, ensure_ascii=True))
+        print(render_finding(item))
     return int(bool(scanner.findings))
 
 
