@@ -75,7 +75,7 @@ class ConptySmokeHarness(TestCase):
             call.output.expect(b"Ctrl+Home", allow_cursor_visibility=True),
             call.write(b"z"),
             call.output.expect(b"matching", allow_cursor_visibility=True),
-            call.write(b"\x10X"),
+            call.write(b"\r\x10X"),
             call.output.expect(b"Xft", allow_cursor_visibility=True),
             call.write(b"\x1b[H" + b"\x1b[3~" * 6 + b"/help\r"),
             call.output.expect(b"Ctrl+End", allow_cursor_visibility=True),
