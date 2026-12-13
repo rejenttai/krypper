@@ -2042,7 +2042,7 @@ def smoke_launcher_requires_viewer(binary, *, stderr=subprocess.PIPE):
         print("Unix PTY: task launcher requires a ready viewer before starting the CLI")
 
 
-def smoke_follow_launcher(binary, cli, *, hangup=False, provider_error=False):
+def smoke_follow_launcher(binary, cli, *, detach_key=b"\x1b", hangup=False, provider_error=False):
     script = Path(__file__).with_name("follow-cli-task.py")
     replies = [None if provider_error else ("complete_task", {"result": "fixture completed"})]
     with tempfile.TemporaryDirectory() as directory, OllamaFixture(replies) as model:
@@ -2097,7 +2097,7 @@ def smoke_follow_launcher(binary, cli, *, hangup=False, provider_error=False):
                 if termios.tcgetattr(slave) != original or list(work.iterdir()):
                     raise RuntimeError("hangup did not preserve the terminal and workspace")
             else:
-                os.write(master, b"\x1b")
+                os.write(master, detach_key)
                 wait_for(master, b"\x1b[?1049l")
                 if process.poll() is not None or termios.tcgetattr(slave) != original:
                     raise RuntimeError("launcher did not preserve the detached task or terminal")
@@ -2131,6 +2131,8 @@ def smoke_follow_launcher(binary, cli, *, hangup=False, provider_error=False):
         print("Unix PTY: task launcher closes the separate CLI connection on host hangup")
     elif provider_error:
         print("Unix PTY: task launcher returns the CLI failure after viewer exit without raw diagnostics")
+    elif detach_key == b"\x03":
+        print("Unix PTY: viewer Ctrl+C detaches while the task launcher drains the CLI successfully")
     else:
         print("Unix PTY: task launcher restores the terminal and drains the CLI after viewer exit")
 
@@ -2432,6 +2434,7 @@ def main():
         smoke_live_events(binary, cli)
         smoke_launcher_requires_viewer(binary)
         smoke_follow_launcher(binary, cli)
+        smoke_follow_launcher(binary, cli, detach_key=b"\x03")
         smoke_follow_launcher(binary, cli, hangup=True)
         smoke_follow_launcher(binary, cli, provider_error=True)
     smoke_blocked_shutdown_signals(binary)
