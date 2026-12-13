@@ -5,6 +5,8 @@ import gzip
 import importlib.util
 import io
 import json
+import lzma
+import warnings
 import tarfile
 import tempfile
 import unittest
@@ -69,7 +71,9 @@ class BrandIdentityTests(unittest.TestCase):
         scanner = GUARD.Scanner()
         scanner.scan(output.getvalue(), "install.zip")
         self.assertEqual(
-            scanner.findings, [{"path": "install.zip::text.gz::<gzip>", "line": 1}]
+            scanner.findings, [{"path": "install.zip::text.gz::<gzip>", "line": 1,
+                                "archive_path": ({"format": "zip", "index": 1, "name": "text.gz"},
+                                                 {"format": "gzip"})}]
         )
 
     def test_gzip_tar_scans_file_and_link_target_without_extraction(self):
@@ -108,7 +112,9 @@ class BrandIdentityTests(unittest.TestCase):
             scanner.scan_tree("HEAD")
         scanner.scan(output.getvalue(), "source.tar", source_archive=True)
         self.assertEqual(
-            scanner.findings, [{"path": f"source.tar::{prefix}/another.py", "line": 1}]
+            scanner.findings, [{"path": f"source.tar::{prefix}/another.py", "line": 1,
+                               "archive_path": ({"format": "tar", "index": 2,
+                                                 "name": f"{prefix}/another.py"},)}]
         )
         scanner.detector_blob += b"\n"
         scanner.findings.clear()
@@ -244,6 +250,39 @@ class BrandIdentityTests(unittest.TestCase):
         open_member.assert_called_once()
         self.assertEqual((code, stdout), (2, ""))
         self.assertIn("local entry check failed", stderr)
+
+    def test_zip_reports_distinct_segments_for_duplicate_and_nested_names(self):
+        inner = io.BytesIO()
+        with zipfile.ZipFile(inner, "w") as archive:
+            archive.writestr("child.txt", GUARD.RETIRED)
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.writestr("inner.zip", inner.getvalue())
+            archive.writestr("inner.zip::child.txt", GUARD.RETIRED)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                archive.writestr("inner.zip::child.txt", GUARD.RETIRED)
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.zip")
+        self.assertEqual((code, stderr), (1, ""))
+        findings = [json.loads(line) for line in stdout.splitlines()]
+        self.assertEqual(len({entry["path"] for entry in findings}), 1)
+        self.assertEqual([f.get("archive_path") for f in findings], [
+            [{"format": "zip", "index": 1, "name": "inner.zip"},
+             {"format": "zip", "index": 1, "name": "child.txt"}],
+            [{"format": "zip", "index": 2, "name": "inner.zip::child.txt"}],
+            [{"format": "zip", "index": 3, "name": "inner.zip::child.txt"}],
+        ])
+
+    def test_zip_lzma_read_error_is_an_incomplete_scan(self):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_LZMA) as archive:
+            archive.writestr("empty/", b"")
+        self.assertEqual(self.run_artifact(output.getvalue(), "bundle.zip"), (0, "", ""))
+        with patch.object(zipfile.ZipExtFile, "read",
+                          side_effect=lzma.LZMAError("invalid compression options")):
+            code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.zip")
+        self.assertEqual((code, stdout), (2, ""))
+        self.assertIn("Brand scan could not finish", stderr)
 
     def test_scan_error_diagnostics_are_single_line_and_escaped(self):
         with patch.object(GUARD.Scanner, "scan_artifact",

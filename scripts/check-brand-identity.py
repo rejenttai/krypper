@@ -5,6 +5,7 @@ import argparse
 from contextlib import contextmanager
 import io
 import json
+import lzma
 from pathlib import Path
 import re
 import subprocess
@@ -55,6 +56,7 @@ class Scanner:
         self.findings = []
         self.diagnostic_bytes = 0
         self.source = {}
+        self.archive_path = ()
         self.expanded = 0
         self.detector_archive_member = None
         self.detector_revision = None
@@ -68,12 +70,28 @@ class Scanner:
         finally:
             self.source = previous
 
+    @contextmanager
+    def archive_member(self, archive_format, index, name=None):
+        segment = {"format": archive_format}
+        if index is not None:
+            segment["index"] = index
+        if name is not None:
+            segment["name"] = name
+        previous = self.archive_path
+        self.archive_path = (*previous, segment)
+        try:
+            yield
+        finally:
+            self.archive_path = previous
+
     def finding(self, path, position):
         # Structured output keeps arbitrary path characters unambiguous.
         remaining = MAX_DIAGNOSTIC_BYTES - self.diagnostic_bytes
         if len(self.findings) >= MAX_FINDINGS or len(path) >= remaining:
             raise ValueError("diagnostic budget exceeded; split the scan inputs")
         finding = {"path": path, **self.source, **position}
+        if self.archive_path:
+            finding["archive_path"] = self.archive_path
         # JSON is ASCII-escaped; count its bytes and the output newline.
         size = len(render_finding(finding)) + 1
         if size > remaining:
@@ -206,7 +224,8 @@ class Scanner:
         members = 0
         while cursor < len(data):
             members += 1
-            self.scan_gzip_header(data, cursor, f"{label}::<gzip member {members}>")
+            with self.archive_member("gzip-member", members):
+                self.scan_gzip_header(data, cursor, f"{label}::<gzip member {members}>")
             stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
             while not stream.eof:
                 chunk = data[cursor:cursor + GZIP_CHUNK]
@@ -231,24 +250,28 @@ class Scanner:
         if name.endswith((".gz", ".tgz")) or data.startswith(GZIP_MAGIC):
             if not data.startswith(GZIP_MAGIC):
                 raise ValueError(f"expected gzip archive: {label}")
-            self.scan(
-                self.expand_gzip(data, label), label + "::<gzip>", depth + 1,
-                source_archive=source_archive and depth == 0 and name.endswith((".tar.gz", ".tgz")),
-            )
+            expanded = self.expand_gzip(data, label)
+            with self.archive_member("gzip", None):
+                self.scan(
+                    expanded, label + "::<gzip>", depth + 1,
+                    source_archive=(source_archive and depth == 0
+                                    and name.endswith((".tar.gz", ".tgz"))),
+                )
             return
         if name.endswith(".zip") or (data.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(data))):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
                 self.match_metadata(archive.comment, label, "zip archive comment")
-                for member in archive.infolist():
-                    member_label = f"{label}::{member.filename}"
-                    self.match_metadata(member.comment, member_label, "zip member comment")
-                    self.scan_zip_extra(data, member, member_label)
-                    self.match_path(member.orig_filename, member_label)
-                    # Opening every entry validates the local name, even for an empty directory.
-                    with archive.open(member) as file:
-                        payload = read_bounded(file)
-                    if payload or not member.is_dir():
-                        self.scan(payload, member_label, depth + 1)
+                for index, member in enumerate(archive.infolist(), 1):
+                    with self.archive_member("zip", index, member.orig_filename):
+                        member_label = f"{label}::{member.filename}"
+                        self.match_metadata(member.comment, member_label, "zip member comment")
+                        self.scan_zip_extra(data, member, member_label)
+                        self.match_path(member.orig_filename, member_label)
+                        # Opening every entry validates the local name, even for an empty directory.
+                        with archive.open(member) as file:
+                            payload = read_bounded(file)
+                        if payload or not member.is_dir():
+                            self.scan(payload, member_label, depth + 1)
             return
         if name.endswith((".tar", ".tar.gz::<gzip>", ".tgz::<gzip>")) or (
             data[257:262] == b"ustar"
@@ -257,26 +280,27 @@ class Scanner:
                 fileobj=io.BytesIO(data), mode="r:",
                 tarinfo=self.tar_member_parser(data, label),
             ) as archive:
-                for member in archive:
-                    member_label = f"{label}::{member.name}"
-                    self.match_path(member.name, member_label)
-                    if member.issym() or member.islnk():
-                        self.match_path(member.linkname, member_label + " (link target)")
-                    elif member.isfile():
-                        with archive.extractfile(member) as file:
-                            payload = read_bounded(file)
-                            self.scan(
-                                payload,
-                                member_label,
-                                depth + 1,
-                                exempt_definition=(
-                                    source_archive
-                                    and archive.pax_headers.get("comment") == self.detector_revision
-                                    and member.name == self.detector_archive_member
-                                    and member.mode == 0o644
-                                    and payload == self.detector_blob
-                                ),
-                            )
+                for index, member in enumerate(archive, 1):
+                    with self.archive_member("tar", index, member.name):
+                        member_label = f"{label}::{member.name}"
+                        self.match_path(member.name, member_label)
+                        if member.issym() or member.islnk():
+                            self.match_path(member.linkname, member_label + " (link target)")
+                        elif member.isfile():
+                            with archive.extractfile(member) as file:
+                                payload = read_bounded(file)
+                                self.scan(
+                                    payload,
+                                    member_label,
+                                    depth + 1,
+                                    exempt_definition=(
+                                        source_archive
+                                        and archive.pax_headers.get("comment") == self.detector_revision
+                                        and member.name == self.detector_archive_member
+                                        and member.mode == 0o644
+                                        and payload == self.detector_blob
+                                    ),
+                                )
                 # tarfile can stop at an invalid subsequent header without raising.
                 # Its logical end must land on two zero blocks and only zero padding.
                 end = archive.offset
@@ -337,7 +361,7 @@ def main(argv=None):
         for index, artifact in enumerate(args.artifact, 1):
             scanner.scan_artifact(artifact, index)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.CalledProcessError,
-            tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
+            tarfile.TarError, zipfile.BadZipFile, lzma.LZMAError, zlib.error) as error:
         # Exception messages can contain paths from archives or CLI input.
         message = json.dumps(str(error), ensure_ascii=True)
         print(f"Brand scan could not finish: {message}", file=sys.stderr)
