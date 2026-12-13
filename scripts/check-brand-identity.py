@@ -132,10 +132,13 @@ class Scanner:
                 reported_line = line
                 self.finding(label, {"line": line})
 
-    def match_metadata(self, data, label, location):
+    def match_metadata(self, data, label, location, *, tar_start=None):
         # Report the field type and byte position, never its contents.
         if (match := PATTERNS.search(data)) is not None:
-            self.finding(label, {"location": location, "offset": match.start()})
+            position = {"location": location, "offset": match.start()}
+            if tar_start is not None:
+                position["tar_offset"] = tar_start + match.start()
+            self.finding(label, position)
 
     def scan_zip_extra(self, data, member, label):
         self.match_metadata(member.extra, label, "zip central extra")
@@ -153,9 +156,14 @@ class Scanner:
         if local != member.extra:
             self.match_metadata(local, label, "zip local extra")
 
-    def tar_member_parser(self, data, label):
+    def tar_member_parser(self, data, label, stream):
         match_metadata = self.match_metadata
         raw = memoryview(data)
+
+        def scan_header(buf):
+            # Both stdlib parse paths have just read the physical 512-byte block.
+            match_metadata(buf, label, "tar physical header",
+                           tar_start=stream.tell() - tarfile.BLOCKSIZE)
 
         class PhysicalTarInfo(tarfile.TarInfo):
             @classmethod
@@ -163,14 +171,14 @@ class Scanner:
                 member = super().frombuf(buf, encoding, errors)
                 # Older tarfile versions parse through frombuf directly.
                 if not hasattr(tarfile.TarInfo, "_frombuf"):
-                    match_metadata(buf, label, "tar physical header")
+                    scan_header(buf)
                 return member
 
             @classmethod
             def _frombuf(cls, buf, encoding, errors, **kwargs):
                 member = super()._frombuf(buf, encoding, errors, **kwargs)
                 # Newer tarfile versions parse physical headers here, before overrides.
-                match_metadata(buf, label, "tar physical header")
+                scan_header(buf)
                 return member
 
             def scan_extension(self, archive, location):
@@ -179,7 +187,7 @@ class Scanner:
                 end = start + self.size
                 if self.size < 0 or end > len(raw):
                     raise ValueError(f"invalid tar extension size: {label}")
-                match_metadata(raw[start:end], label, location)
+                match_metadata(raw[start:end], label, location, tar_start=start)
 
             def _proc_pax(self, archive):
                 # Observe each physical record before tarfile merges or replaces fields.
@@ -276,9 +284,10 @@ class Scanner:
         if name.endswith((".tar", ".tar.gz::<gzip>", ".tgz::<gzip>")) or (
             data[257:262] == b"ustar"
         ):
+            stream = io.BytesIO(data)
             with tarfile.open(
-                fileobj=io.BytesIO(data), mode="r:",
-                tarinfo=self.tar_member_parser(data, label),
+                fileobj=stream, mode="r:",
+                tarinfo=self.tar_member_parser(data, label, stream),
             ) as archive:
                 for index, member in enumerate(archive, 1):
                     with self.archive_member("tar", index, member.name):

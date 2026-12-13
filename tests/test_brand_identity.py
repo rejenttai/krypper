@@ -387,6 +387,33 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertIn("tar GNU long name or link", stdout)
         self.assertEqual(stderr, "")
 
+    def test_tar_metadata_byte_offsets_locate_distinct_physical_records(self):
+        marker = GUARD.RETIRED.decode()
+        for format, scope in ((tarfile.USTAR_FORMAT, "tar physical header"),
+                              (tarfile.PAX_FORMAT, "tar member PAX records"),
+                              (tarfile.GNU_FORMAT, "tar GNU long name or link")):
+            with self.subTest(format=format):
+                output = io.BytesIO()
+                with tarfile.open(fileobj=output, mode="w", format=format) as archive:
+                    for name in ("first.txt", "second.txt"):
+                        item = tarfile.TarInfo(name)
+                        if format == tarfile.USTAR_FORMAT:
+                            item.uname = marker
+                        elif format == tarfile.PAX_FORMAT:
+                            item.pax_headers = {"comment": marker}
+                        else:
+                            item.name = "x" * 109 + name + marker
+                        archive.addfile(item)
+                data = output.getvalue()
+                code, stdout, stderr = self.run_artifact(data, "bundle.tar")
+                self.assertEqual((code, stderr), (1, ""))
+                findings = [json.loads(line) for line in stdout.splitlines()]
+                offsets = [item.get("tar_offset") for item in findings
+                           if item.get("location") == scope]
+                first = data.index(GUARD.RETIRED)
+                second = data.index(GUARD.RETIRED, first + len(GUARD.RETIRED))
+                self.assertEqual(offsets, [first, second])
+
     def test_corrupt_gzip_payload_is_scan_error_not_finding(self):
         data = bytearray(gzip.compress(b"clean"))
         data[10] = 0xff
