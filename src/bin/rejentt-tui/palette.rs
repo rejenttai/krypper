@@ -115,8 +115,10 @@ impl Palette {
             return Effect::Stay;
         }
         let changed = match key.code {
-            KeyCode::Esc if key.kind == KeyEventKind::Press => return Effect::Close,
-            KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            KeyCode::Esc if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
+                return Effect::Close
+            }
+            KeyCode::Enter if key.kind == KeyEventKind::Press && key.modifiers.is_empty() => {
                 return self
                     .matches()
                     .get(self.selected)
@@ -260,6 +262,35 @@ mod tests {
         ] {
             assert!(!help_discovery(draft), "{draft:?}");
         }
+    }
+
+    #[test]
+    fn only_plain_press_activates_or_dismisses_the_palette() {
+        let mut palette = Palette::default();
+        for code in [KeyCode::Enter, KeyCode::Esc] {
+            for modifiers in [
+                KeyModifiers::SHIFT,
+                KeyModifiers::CONTROL,
+                KeyModifiers::ALT,
+            ] {
+                assert_eq!(
+                    palette.key(KeyEvent::new(code, modifiers)),
+                    Effect::Stay,
+                    "{code:?} {modifiers:?}"
+                );
+            }
+            for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+                assert_eq!(
+                    palette.key(KeyEvent::new_with_kind(code, KeyModifiers::NONE, kind)),
+                    Effect::Stay
+                );
+            }
+        }
+        assert_eq!(
+            palette.key(key(KeyCode::Enter)),
+            Effect::Select(Command::FirstReply)
+        );
+        assert_eq!(palette.key(key(KeyCode::Esc)), Effect::Close);
     }
 
     #[test]
