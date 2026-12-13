@@ -16,8 +16,8 @@ use crate::brain::capability_evidence::{
 };
 use crate::brain::{
     provider_descriptor_by_selector, AnthropicWorkspaceId, AuthFieldRole, CloudflareAccountId,
-    CloudflareGatewayId, DecisionProtocol, ModelTokenUsage, ProviderDecisionSourceRegistry,
-    ProviderDescriptor,
+    CloudflareGatewayId, DecisionProtocol, ModelDecisionSource, ModelTokenUsage,
+    ProviderDecisionSourceRegistry, ProviderDescriptor,
 };
 use crate::routing::{CapabilityName, CapabilityProvenance, CapabilityVerification};
 use std::ffi::OsString;
@@ -38,8 +38,28 @@ pub(super) fn test_connection(
         paths,
         credentials,
         output,
-        super::task::run_task,
+        |probe, arguments, input, output, error| {
+            if let Some(probe) = probe {
+                let source = ModelDecisionSource::nvidia_setup_probe(
+                    probe.model,
+                    probe.api_key,
+                    probe.streaming,
+                )
+                .map_err(io::Error::other)?;
+                super::task::run_pinned_setup_probe(arguments, input, output, error, source)
+            } else {
+                super::task::run_task(arguments, input, output, error)
+            }
+        },
     )
+}
+
+// Only borrowed from the same settings snapshot hashed into the revision.
+// Never format, reload, or add the credential to process arguments.
+struct NvidiaSetupProbe<'a> {
+    model: &'a str,
+    api_key: &'a str,
+    streaming: bool,
 }
 
 fn test_connection_with_runner(
@@ -48,7 +68,13 @@ fn test_connection_with_runner(
     paths: &UserSettingsPaths,
     credentials: &CredentialStore,
     output: &mut dyn Write,
-    run: impl FnOnce(&[OsString], &mut dyn Read, &mut dyn Write, &mut dyn Write) -> io::Result<i32>,
+    run: impl FnOnce(
+        Option<NvidiaSetupProbe<'_>>,
+        &[OsString],
+        &mut dyn Read,
+        &mut dyn Write,
+        &mut dyn Write,
+    ) -> io::Result<i32>,
 ) -> io::Result<()> {
     let config_values = provider_config_values(provider, model, credentials);
     let configured = provider_is_configured(provider, &config_values);
@@ -131,7 +157,31 @@ fn test_connection_with_runner(
     let mut test_output = Vec::new();
     let mut test_error = Vec::new();
     let started = Instant::now();
-    let result = run(&arguments, &mut input, &mut test_output, &mut test_error);
+    let nvidia_probe = if protect_probe_history {
+        let value = |field| {
+            config_values
+                .iter()
+                .find(|(name, _)| *name == field)
+                .and_then(|(_, value)| value.as_deref())
+        };
+        let api_key = value(super::settings::NVIDIA_NIM_API_KEY)
+            .ok_or_else(|| io::Error::other("NVIDIA probe credential snapshot is missing"))?;
+        let streaming = value("native_decision_streaming") == Some("true");
+        Some(NvidiaSetupProbe {
+            model,
+            api_key,
+            streaming,
+        })
+    } else {
+        None
+    };
+    let result = run(
+        nvidia_probe,
+        &arguments,
+        &mut input,
+        &mut test_output,
+        &mut test_error,
+    );
     let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
     let succeeded = result.as_ref().is_ok_and(|code| *code == 0);
     let (measured_latency, usage) = usage_from_probe_output(&test_error);
@@ -595,7 +645,7 @@ mod tests {
                 &paths,
                 &credentials,
                 &mut output,
-                |_, _, _, _| panic!("a full store must stop before building a provider request"),
+                |_, _, _, _, _| panic!("a full store must stop before building a provider request"),
             )
             .unwrap_err();
             assert!(matches!(
@@ -614,7 +664,13 @@ mod tests {
                 &paths,
                 &credentials,
                 &mut output,
-                |_, _, _, _| {
+                |probe, _, _, _, _| {
+                    let probe = probe.expect("NVIDIA request uses a captured snapshot");
+                    let _replace_credential =
+                        RestoreEnvironmentVariable::set("NVIDIA_API_KEY", "synthetic-rotated-key");
+                    assert_eq!(probe.streaming, streaming);
+                    assert_eq!(probe.model, model);
+                    assert!(probe.api_key == "fixture-not-sent");
                     write_full();
                     Ok(0)
                 },
@@ -633,7 +689,7 @@ mod tests {
                 &paths,
                 &credentials,
                 &mut output,
-                |_, _, _, _| {
+                |_, _, _, _, _| {
                     remove_settings(&paths).unwrap();
                     Ok(0)
                 },

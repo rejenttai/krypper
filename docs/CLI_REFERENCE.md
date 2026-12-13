@@ -374,8 +374,10 @@ actually tested. If the bounded evidence store no longer retains a fresh
 record for the selected transport, rerun the setup probe before relying on
 automatic routing; evidence from the other transport is not reused. Setup
 checks whether it can store evidence before making a potentially billed
-request. At the record cap, ordinary writes keep the latest result for up to
-two distinct revisions of this NVIDIA model. Its JSON and SSE probes can
+request. It uses the same captured credential and transport for the request
+and its evidence. At the record cap, ordinary writes protect the latest
+results for up to two distinct revisions of this NVIDIA model only while
+those results are healthy, verified and fresh. Its JSON and SSE probes can
 reuse older evidence for the same model, including rotating its older slot
 when two revisions exist, without evicting an unrelated route. If no eligible
 slot exists, Setup stops before contacting the provider. Evidence becoming

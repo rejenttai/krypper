@@ -637,6 +637,15 @@ impl OpenAiCompatibleDecisionSource {
         credentials: OpenAiCompatibleCredentials,
         action_budget: usize,
     ) -> Result<Self, &'static str> {
+        Self::new_with_nvidia_probe_transport(model, credentials, action_budget, None)
+    }
+
+    pub(super) fn new_with_nvidia_probe_transport(
+        model: impl Into<String>,
+        credentials: OpenAiCompatibleCredentials,
+        action_budget: usize,
+        pinned_nvidia_transport: Option<bool>,
+    ) -> Result<Self, &'static str> {
         let OpenAiCompatibleParts {
             provider,
             endpoint,
@@ -649,10 +658,23 @@ impl OpenAiCompatibleDecisionSource {
             _ => None,
         };
         let model = model.into();
-        let native_streaming_enabled = stream_flag
-            .is_some_and(|name| super::stream_flag_enabled(std::env::var_os(name).as_deref()))
-            || provider_descriptor(ModelProvider::OpenAiCompatible(provider))
-                .nvidia_nim_streaming_opt_in(&model);
+        let descriptor = provider_descriptor(ModelProvider::OpenAiCompatible(provider));
+        let native_streaming_enabled = match pinned_nvidia_transport {
+            Some(streaming)
+                if provider == OpenAiCompatibleProvider::NvidiaNim
+                    && descriptor.native_decision_streaming_for_model(&model) == Some(true) =>
+            {
+                streaming
+            }
+            Some(_) => {
+                return Err("pinned NVIDIA transport requires the supported NVIDIA probe model")
+            }
+            None => {
+                stream_flag.is_some_and(|name| {
+                    super::stream_flag_enabled(std::env::var_os(name).as_deref())
+                }) || descriptor.nvidia_nim_streaming_opt_in(&model)
+            }
+        };
         let mut source = Self::with_url_and_headers(
             model,
             provider,
@@ -935,6 +957,45 @@ super::impl_hosted_bounded_decision_source!(OpenAiCompatibleDecisionSource);
 #[cfg(test)]
 mod usage_tests {
     use super::*;
+
+    #[test]
+    fn pinned_nvidia_probe_uses_snapshot_instead_of_current_transport_flag() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+        let _environment = lock_environment();
+        for streaming in [false, true] {
+            let _changed = RestoreEnvironmentVariable::set(
+                "REJENTT_NVIDIA_STREAM",
+                if streaming { "0" } else { "1" },
+            );
+            let source = OpenAiCompatibleDecisionSource::new_with_nvidia_probe_transport(
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+                OpenAiCompatibleCredentials::NvidiaNim {
+                    api_key: "synthetic-captured-key".to_owned(),
+                },
+                1,
+                Some(streaming),
+            )
+            .unwrap();
+            assert_eq!(source.native_streaming_enabled, streaming);
+            assert!(source.core.api_key == "synthetic-captured-key");
+            assert_eq!(source.core.remaining_decisions, 1);
+            assert_eq!(
+                source.core.endpoint,
+                "https://integrate.api.nvidia.com/v1/chat/completions"
+            );
+        }
+        assert!(
+            OpenAiCompatibleDecisionSource::new_with_nvidia_probe_transport(
+                "nvidia/a-different-model",
+                OpenAiCompatibleCredentials::NvidiaNim {
+                    api_key: "synthetic-captured-key".to_owned(),
+                },
+                1,
+                Some(true),
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn groq_and_nvidia_usage_omit_impossible_totals_but_preserve_unknown_and_zero() {

@@ -2212,6 +2212,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
             &mut error,
             endpoint,
             super::TaskHost {
+                pinned_setup_source: None,
                 use_config: false,
                 workspace_reads_only: true,
                 pinned_session: Some(TaskSession::with_workspace_root(Arc::clone(&root))),
