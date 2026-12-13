@@ -79,17 +79,26 @@ fn completion() -> String {
 }
 
 fn completion_with_usage(usage: Value) -> String {
+    completion_with_call(
+        "call_fixture",
+        "complete_task",
+        json!({"result":"finish-fixture"}),
+        usage,
+    )
+}
+
+fn completion_with_call(call_id: &str, name: &str, arguments: Value, usage: Value) -> String {
     [
         frame(
             "response.output_item.added",
             json!({"output_index": 1, "item":{
-                "type":"function_call", "call_id":"call_fixture", "name":"complete_task"
+                "type":"function_call", "call_id":call_id, "name":name
             }}),
         ),
         frame(
             "response.function_call_arguments.delta",
             json!({
-                "output_index": 1, "delta": r#"{"result":"finish-fixture"}"#
+                "output_index": 1, "delta": arguments.to_string()
             }),
         ),
         frame(
@@ -99,7 +108,7 @@ fn completion_with_usage(usage: Value) -> String {
         frame(
             "response.output_item.done",
             json!({"output_index": 1, "item":{
-                "type":"function_call", "call_id":"call_fixture", "name":"complete_task"
+                "type":"function_call", "call_id":call_id, "name":name
             }}),
         ),
         frame(
@@ -318,6 +327,113 @@ fn responses_final_usage_reaches_the_cli_only_after_accepted_completion() {
                 TaskInvocationOutcome::Failed
             })
         );
+    }
+}
+
+#[test]
+fn responses_final_usage_is_scoped_to_each_completed_decision() {
+    for second_usage in [Value::Null, json!({"output_tokens":0})] {
+        let second_reports_zero = !second_usage.is_null();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = thread::spawn(move || {
+            let replies = [
+                completion_with_call(
+                    "call_fixture_list",
+                    "list_directory",
+                    json!({"path":"."}),
+                    json!({"input_tokens":7,"output_tokens":3,"total_tokens":10}),
+                ),
+                completion_with_call(
+                    "call_fixture_complete",
+                    "complete_task",
+                    json!({"result":"finish-fixture"}),
+                    second_usage,
+                ),
+            ];
+            for body in replies {
+                let mut stream = accept(&listener);
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.set_write_timeout(Some(WAIT)).unwrap();
+                let request = read_request(&mut stream);
+                assert_eq!(request["stream"], true);
+                assert_eq!(request["model"], "fixture-model");
+                write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+        });
+        let model = ResponsesDecisionSource::with_endpoint(
+            "fixture-model",
+            ResponsesProvider::OpenAi,
+            "fixture-only-key",
+            2,
+            endpoint,
+        );
+        let mut source = ModelDecisionSource::from_source_for_test(AdapterId::RESPONSES, model);
+        source.enable_final_token_usage();
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (run, _, task, _) = drive_text_source_to_outputs(
+            source,
+            true,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                stdout: &mut stdout,
+                stderr: &mut stderr,
+                usage_route: Some(("openai", "fixture-model")),
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        server.join().expect("bounded Responses fixture completed");
+        let run = run.expect("CLI records the terminal outcome");
+        assert_eq!(run.actions_taken, 2);
+        let mut reader =
+            JsonlEventReader::new(stdout.as_slice(), NonZeroUsize::new(FRAME_LIMIT).unwrap());
+        let mut samples = Vec::new();
+        let mut outcome = None;
+        while let Some(envelope) = reader.next_event().unwrap() {
+            match envelope.event {
+                StreamEvent::TaskModelUsageFinal {
+                    task_id,
+                    turn_id,
+                    provider,
+                    model,
+                    decision,
+                    attempt,
+                    prompt_tokens,
+                    completion_tokens,
+                    total_tokens,
+                    ..
+                } => {
+                    assert!(outcome.is_none());
+                    assert_eq!(
+                        (task_id, turn_id),
+                        (task.to_string(), run.turn_id.to_string())
+                    );
+                    assert_eq!(
+                        (provider.as_str(), model.as_str(), attempt),
+                        ("openai", "fixture-model", 1)
+                    );
+                    samples.push((decision, prompt_tokens, completion_tokens, total_tokens));
+                }
+                StreamEvent::TaskOutcome {
+                    outcome: terminal, ..
+                } => {
+                    assert!(outcome.replace(terminal).is_none());
+                }
+                _ => {}
+            }
+        }
+        let mut expected = vec![(1, Some(7), Some(3), Some(10))];
+        if second_reports_zero {
+            expected.push((2, None, Some(0), None));
+        }
+        assert_eq!(samples, expected);
+        assert_eq!(outcome, Some(TaskInvocationOutcome::Succeeded));
     }
 }
 
