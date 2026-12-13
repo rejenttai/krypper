@@ -180,9 +180,10 @@ returning it, requires the terminal marker and clean EOF, and never sends
 private reasoning or retries a partial response. It requests final usage,
 without enabling continuous usage, and publishes only the reported counts.
 
-**Verification.** Local synthetic fixtures exercise the HTTP request,
-fragmented tool arguments, terminal usage, and truncation through the CLI
-event sink. One authenticated Ubuntu pseudo-terminal test also confirmed a
+**Verification.** Local provider fixtures exercise the HTTP request and
+fragmented tool arguments. A separate CLI loopback fixture verifies final
+usage after `[DONE]` and rejects a truncated stream without emitting final
+usage. One authenticated Ubuntu pseudo-terminal test also confirmed a
 successful decision and final provider-reported usage on the exact opt-in
 model in [the reviewed streaming change](https://github.com/rejenttai/rejentt/pull/945).
 This is not evidence of assistant-text deltas, interactive composer support,
