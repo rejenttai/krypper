@@ -129,19 +129,41 @@ class Scanner:
         match_metadata = self.match_metadata
         raw = memoryview(data)
 
-        class PhysicalPaxTarInfo(tarfile.TarInfo):
-            def _proc_pax(self, archive):
-                # Observe physical records before tarfile merges or replaces fields.
+        class PhysicalTarInfo(tarfile.TarInfo):
+            @classmethod
+            def frombuf(cls, buf, encoding, errors):
+                member = super().frombuf(buf, encoding, errors)
+                # Older tarfile versions parse through frombuf directly.
+                if not hasattr(tarfile.TarInfo, "_frombuf"):
+                    match_metadata(buf, label, "tar physical header")
+                return member
+
+            @classmethod
+            def _frombuf(cls, buf, encoding, errors, **kwargs):
+                member = super()._frombuf(buf, encoding, errors, **kwargs)
+                # Newer tarfile versions parse physical headers here, before overrides.
+                match_metadata(buf, label, "tar physical header")
+                return member
+
+            def scan_extension(self, archive, location):
                 # r: over BytesIO keeps the parser offset in the original TAR bytes.
                 start = archive.fileobj.tell()
                 end = start + self.size
                 if self.size < 0 or end > len(raw):
-                    raise ValueError(f"invalid tar PAX size: {label}")
+                    raise ValueError(f"invalid tar extension size: {label}")
+                match_metadata(raw[start:end], label, location)
+
+            def _proc_pax(self, archive):
+                # Observe each physical record before tarfile merges or replaces fields.
                 scope = "global" if self.type == tarfile.XGLTYPE else "member"
-                match_metadata(raw[start:end], label, f"tar {scope} PAX records")
+                self.scan_extension(archive, f"tar {scope} PAX records")
                 return super()._proc_pax(archive)
 
-        return PhysicalPaxTarInfo
+            def _proc_gnulong(self, archive):
+                self.scan_extension(archive, "tar GNU long name or link")
+                return super()._proc_gnulong(archive)
+
+        return PhysicalTarInfo
 
     def scan_gzip_header(self, data, offset, label):
         if len(data) - offset < 10:

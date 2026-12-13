@@ -83,8 +83,8 @@ class BrandIdentityTests(unittest.TestCase):
             archive.addfile(link)
         scanner = GUARD.Scanner()
         scanner.scan(output.getvalue(), "bundle.tar.gz")
-        self.assertEqual(len(scanner.findings), 2)
-        self.assertEqual(scanner.findings[1]["location"], "path")
+        self.assertEqual(len(scanner.findings), 3)
+        self.assertEqual(scanner.findings[-1]["location"], "path")
 
     def test_source_archive_requires_exact_detector_bytes(self):
         prefix = "rejentt-" + "a" * 40
@@ -232,6 +232,40 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(stdout.count("tar global PAX records"), 1)
         self.assertNotIn(marker, stdout + stderr)
+
+    def test_tar_scans_physical_header_before_pax_renames_member_and_link(self):
+        output = io.BytesIO()
+        marker = GUARD.RETIRED.decode()
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.PAX_FORMAT) as archive:
+            item = tarfile.TarInfo(marker + ".txt")
+            item.pax_headers = {"path": "clean.txt"}
+            archive.addfile(item)
+            link = tarfile.TarInfo("alias")
+            link.type = tarfile.SYMTYPE
+            link.linkname = marker + ".txt"
+            link.pax_headers = {"linkpath": "clean.txt"}
+            archive.addfile(link)
+        data = output.getvalue()
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+            item, link = archive.getmembers()
+            self.assertEqual((item.name, link.linkname), ("clean.txt", "clean.txt"))
+        code, stdout, stderr = self.run_artifact(data, "pax.tar")
+        self.assertEqual(code, 1)
+        self.assertEqual(stdout.count("tar physical header"), 2)
+        self.assertNotIn(marker, stdout + stderr)
+
+    def test_tar_scans_physical_ownership_fields_and_gnu_long_name(self):
+        output = io.BytesIO()
+        marker = GUARD.RETIRED.decode()
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.GNU_FORMAT) as archive:
+            item = tarfile.TarInfo("x" * 110 + marker)
+            item.uname = marker
+            archive.addfile(item)
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "gnu.tar")
+        self.assertEqual(code, 1)
+        self.assertIn("tar physical header", stdout)
+        self.assertIn("tar GNU long name or link", stdout)
+        self.assertEqual(stderr, "")
 
     def test_corrupt_gzip_payload_is_scan_error_not_finding(self):
         data = bytearray(gzip.compress(b"clean"))
