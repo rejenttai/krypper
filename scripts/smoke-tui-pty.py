@@ -2142,7 +2142,7 @@ def smoke_command_palette(binary):
     try:
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         process = launch(binary, slave)
-        screen = StatusRow(80, rows=(4, 22, 23), track_prompt_marker=True)
+        screen = StatusRow(80, rows=(4, 11, 22, 23), track_prompt_marker=True)
         screen.wait_for(master, b" Commands: Ctrl+P or /help", row=4)
         hints = b" Enter: run | Esc: exit | /help: menu | Ctrl+O: newline | PgUp/PgDn: reply"
         screen.wait_for(master, hints, row=23)
@@ -2182,7 +2182,9 @@ def smoke_command_palette(binary):
         screen.feed(wait_for(master, b"ne"))
         # Paste containing control characters is rejected as a unit. The
         # next key completes the alias; Enter selects it in the same menu.
-        os.write(master, b"\x1b[200~z\r\n\x1b[201~w\r")
+        os.write(master, b"\x1b[200~z\r\n\x1b[201~w")
+        screen.wait_for(master, b" " * 18 + b">  new", row=11, cursor=(11, 25))
+        os.write(master, b"\r")
         screen.wait_for(master, b" >", row=22, cursor=(22, 4))
         fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
         process.send_signal(signal.SIGWINCH)
