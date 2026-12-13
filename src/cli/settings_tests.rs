@@ -9,8 +9,6 @@ use std::sync::Mutex;
 struct TestKeyStore {
     keys: Mutex<HashMap<String, Vec<u8>>>,
     locked: bool,
-    legacy_unavailable: bool,
-    retry_cleanup: Option<Mutex<usize>>,
 }
 
 impl TestKeyStore {
@@ -44,23 +42,8 @@ impl MasterKeyStore for TestKeyStore {
             .ok_or(VaultError::MissingKey)
     }
 
-    fn complete_identity_migration(&self, key_reference: &str) -> Result<(), VaultError> {
-        if self.legacy_unavailable {
-            return Err(VaultError::Unavailable);
-        }
-        if let Some(attempts) = &self.retry_cleanup {
-            assert!(self.keys.lock().unwrap().contains_key(key_reference));
-            let mut attempts = attempts.lock().unwrap();
-            *attempts += 1;
-            if *attempts == 1 {
-                return Err(VaultError::Unavailable);
-            }
-        }
-        Ok(())
-    }
-
     fn delete(&self, key_reference: &str) -> Result<(), VaultError> {
-        if self.locked || self.legacy_unavailable {
+        if self.locked {
             return Err(VaultError::Unavailable);
         }
         if let Some(mut key) = self
@@ -736,104 +719,10 @@ fn saved_credentials_round_trip_and_error_without_secret_disclosure() {
 }
 
 #[test]
-fn encrypted_credentials_from_the_previous_identity_migrate_without_data_loss() {
-    let directory = TempDir::new();
-    let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
-    let key_store = TestKeyStore {
-        legacy_unavailable: false,
-        retry_cleanup: Some(Mutex::new(0)),
-        keys: Mutex::new(HashMap::new()),
-        locked: false,
-    };
-    let attempts = || *key_store.retry_cleanup.as_ref().unwrap().lock().unwrap();
-    let writer = PrivateCredentialFileWriter;
-    let key_reference = uuid::Uuid::new_v4().to_string();
-    let key = [47_u8; 32];
-    key_store.store(&key_reference, &key).unwrap();
-    let mut old_values = BTreeMap::new();
-    old_values.insert("OPENAI_API_KEY".to_owned(), "existing-secret".to_owned());
-    old_values.insert(
-        "KRYPPER_PROVIDER_MY_WORKER_API_KEY".to_owned(),
-        "profile-secret".to_owned(),
-    );
-    let plaintext = SecretBytes::new(serde_json::to_vec(&old_values).unwrap());
-    let old_envelope = credential_vault::encrypt_with_format(
-        "krypper-credential-vault",
-        &key,
-        &key_reference,
-        credential_vault::create_nonce().unwrap().as_slice(),
-        plaintext,
-    )
-    .unwrap();
-    let old_bytes = credential_vault::serialize_envelope(&old_envelope).unwrap();
-    write_private_file(&path, &old_bytes, "credential store").unwrap();
-
-    let interrupted = match load_credentials_using(
-        &path,
-        &key_store,
-        open_private_file,
-        &FailBeforeCredentialReplace,
-    ) {
-        Err(error) => error,
-        Ok(_) => panic!("a failed migration write must stop credential loading"),
-    };
-    assert!(matches!(
-        interrupted,
-        CredentialStoreError::TransactionInterrupted(_)
-    ));
-    assert_eq!(attempts(), 0);
-    assert_eq!(fs::read(&path).unwrap(), old_bytes);
-    assert_eq!(key_store.retrieve(&key_reference).unwrap().as_slice(), key);
-
-    let loaded = load_credentials_using(&path, &key_store, open_private_file, &writer)
-        .unwrap()
-        .unwrap();
-    assert_eq!(loaded.get("OPENAI_API_KEY"), Some("existing-secret"));
-    assert_eq!(
-        loaded.get("REJENTT_PROVIDER_MY_WORKER_API_KEY"),
-        Some("profile-secret")
-    );
-    assert_eq!(attempts(), 1);
-    let migrated = CredentialsEnvelope::parse(&fs::read(&path).unwrap()).unwrap();
-    assert!(!migrated.needs_identity_migration());
-    let migrated_key = key_store.retrieve(&key_reference).unwrap();
-    let decrypted = credential_vault::decrypt(&migrated, migrated_key.as_slice()).unwrap();
-    let migrated_values: BTreeMap<String, String> =
-        serde_json::from_slice(decrypted.as_slice()).unwrap();
-    assert_eq!(
-        migrated_values,
-        BTreeMap::from([
-            ("OPENAI_API_KEY".to_owned(), "existing-secret".to_owned()),
-            (
-                "REJENTT_PROVIDER_MY_WORKER_API_KEY".to_owned(),
-                "profile-secret".to_owned()
-            ),
-        ])
-    );
-
-    // Reopening an already migrated store must not require another write.
-    let committed = fs::read(&path).unwrap();
-    let reopened = load_credentials_using(
-        &path,
-        &key_store,
-        open_private_file,
-        &FailBeforeCredentialReplace,
-    )
-    .unwrap()
-    .unwrap();
-    let selected = crate::cli::provider_profiles::credential_name("my-worker");
-    assert_eq!(reopened.get(&selected), Some("profile-secret"));
-    assert_eq!(reopened.get("OPENAI_API_KEY"), Some("existing-secret"));
-    assert_eq!(attempts(), 2);
-    assert_eq!(fs::read(&path).unwrap(), committed);
-    assert_eq!(key_store.key_count(), 1);
-}
-
-#[test]
-fn plaintext_provider_credentials_are_renamed_only_in_the_explicit_migration_view() {
+fn plaintext_provider_credentials_keep_their_names_in_the_explicit_migration_view() {
     let directory = TempDir::new();
     let path = directory.path().join("credentials.json");
-    let original = br#"{"KRYPPER_PROVIDER_MY_WORKER_API_KEY":"profile-secret","OPENAI_API_KEY":"existing-secret"}"#;
+    let original = br#"{"REJENTT_PROVIDER_MY_WORKER_API_KEY":"profile-secret","OPENAI_API_KEY":"existing-secret"}"#;
     write_private_file(&path, original, "credential store").unwrap();
 
     let credentials = load_legacy_credentials(&path).unwrap();
@@ -847,10 +736,10 @@ fn plaintext_provider_credentials_are_renamed_only_in_the_explicit_migration_vie
 }
 
 #[test]
-fn colliding_legacy_and_current_provider_names_fail_without_replacing_the_document() {
+fn unknown_and_current_provider_names_fail_without_replacing_the_document() {
     let directory = TempDir::new();
     let path = directory.path().join("credentials.json");
-    let original = br#"{"KRYPPER_PROVIDER_MY_WORKER_API_KEY":"old-secret","REJENTT_PROVIDER_MY_WORKER_API_KEY":"new-secret"}"#;
+    let original = br#"{"UNKNOWN_PROVIDER_MY_WORKER_API_KEY":"old-secret","REJENTT_PROVIDER_MY_WORKER_API_KEY":"new-secret"}"#;
     write_private_file(&path, original, "credential store").unwrap();
 
     let error = credential_error(load_legacy_credentials(&path));
@@ -860,7 +749,7 @@ fn colliding_legacy_and_current_provider_names_fail_without_replacing_the_docume
 }
 
 #[test]
-fn encrypted_provider_name_collision_preserves_the_previous_envelope_and_key() {
+fn unrecognized_encrypted_provider_name_preserves_the_previous_envelope_and_key() {
     let directory = TempDir::new();
     let path = directory.path().join(CREDENTIALS_FILE);
     let key_store = TestKeyStore::default();
@@ -869,7 +758,7 @@ fn encrypted_provider_name_collision_preserves_the_previous_envelope_and_key() {
     key_store.store(&key_reference, &key).unwrap();
     let values = BTreeMap::from([
         (
-            "KRYPPER_PROVIDER_MY_WORKER_API_KEY".to_owned(),
+            "UNKNOWN_PROVIDER_MY_WORKER_API_KEY".to_owned(),
             "old-secret".to_owned(),
         ),
         (
@@ -877,8 +766,7 @@ fn encrypted_provider_name_collision_preserves_the_previous_envelope_and_key() {
             "new-secret".to_owned(),
         ),
     ]);
-    let envelope = credential_vault::encrypt_with_format(
-        "krypper-credential-vault",
+    let envelope = credential_vault::encrypt(
         &key,
         &key_reference,
         credential_vault::create_nonce().unwrap().as_slice(),
@@ -947,7 +835,7 @@ fn combined_nvidia_migration_rejects_empty_input_and_reports_partial_commit() {
 }
 
 #[test]
-fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers() {
+fn rotation_preflight_preserves_shared_credentials_until_vault_recovers() {
     struct NoWrites;
     impl CredentialFileWriter for NoWrites {
         fn write_journal(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
@@ -968,19 +856,14 @@ fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers
     let old = original.key_reference.clone().unwrap();
     let committed = fs::read(&path).unwrap();
 
-    keys.legacy_unavailable = true;
     let read = |keys: &TestKeyStore| {
         load_credentials_using(&path, keys, open_private_file, &NoWrites)
             .unwrap()
             .unwrap()
     };
-    // A clean snapshot still requires a successful preflight at save time.
-    assert!(matches!(
-        save_credentials_using(&path, &mut original, &keys, &NoWrites, false),
-        Err(CredentialStoreError::VaultUnavailable)
-    ));
     let mut pending = read(&keys);
     pending.insert("OPENAI_API_KEY", "updated-key".to_owned());
+    keys.locked = true;
     assert!(matches!(
         save_credentials_using(&path, &mut pending, &keys, &NoWrites, false),
         Err(CredentialStoreError::VaultUnavailable)
@@ -989,24 +872,11 @@ fn rotation_preflight_preserves_shared_credentials_until_legacy_cleanup_recovers
     assert_eq!(keys.key_count(), 1);
     assert_eq!(fs::read(&path).unwrap(), committed);
     assert!(!credential_journal_path(&path).try_exists().unwrap());
+    keys.locked = false;
     let unchanged = read(&keys);
     assert_eq!(unchanged.get("OPENAI_API_KEY"), Some("first-key"));
     assert_eq!(unchanged.get("ANTHROPIC_API_KEY"), Some("other-key"));
 
-    // Even if preflight would now succeed, a deferred snapshot is read-only.
-    keys.legacy_unavailable = false;
-    assert!(matches!(
-        save_credentials_using(&path, &mut pending, &keys, &NoWrites, false),
-        Err(CredentialStoreError::VaultUnavailable)
-    ));
-    assert_eq!(pending.key_reference.as_ref(), Some(&old));
-    assert_eq!(keys.key_count(), 1);
-    assert_eq!(fs::read(&path).unwrap(), committed);
-    assert!(!credential_journal_path(&path).try_exists().unwrap());
-
-    keys.legacy_unavailable = true;
-    assert_eq!(read(&keys).get("ANTHROPIC_API_KEY"), Some("other-key"));
-    keys.legacy_unavailable = false;
     let mut fresh = read(&keys);
     fresh.insert("OPENAI_API_KEY", "updated-key".to_owned());
     save_credentials_using(&path, &mut fresh, &keys, &writer, false).unwrap();
@@ -1062,8 +932,6 @@ fn unavailable_or_missing_vault_key_never_falls_back_to_plaintext() {
     let locked_store = TestKeyStore {
         keys: Mutex::new(HashMap::new()),
         locked: true,
-        legacy_unavailable: false,
-        retry_cleanup: None,
     };
     let locked = credential_error(load_credentials_using(
         &path,
@@ -1176,7 +1044,6 @@ fn interrupted_migration_before_replacement_preserves_plaintext_and_cleans_new_k
     let mut credentials = CredentialStore {
         values: legacy,
         key_reference: None,
-        legacy_cleanup_deferred: false,
     };
     let key_store = TestKeyStore::default();
 

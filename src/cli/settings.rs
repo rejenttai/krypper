@@ -50,7 +50,6 @@ static NEXT_TEMP: AtomicUsize = AtomicUsize::new(0);
 pub(super) struct CredentialStore {
     values: BTreeMap<String, String>,
     key_reference: Option<String>,
-    legacy_cleanup_deferred: bool,
 }
 
 #[derive(Debug)]
@@ -393,15 +392,7 @@ impl CredentialStore {
         Self {
             values: BTreeMap::new(),
             key_reference: None,
-            legacy_cleanup_deferred: false,
         }
-    }
-
-    pub(super) fn ensure_writable(&self) -> Result<(), CredentialStoreError> {
-        if self.legacy_cleanup_deferred {
-            return Err(CredentialStoreError::VaultUnavailable);
-        }
-        Ok(())
     }
 
     pub(super) fn get(&self, name: &str) -> Option<&str> {
@@ -507,14 +498,13 @@ fn load_credentials_using(
     }
     let _lock = CredentialFileLock::acquire(path)?;
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
-    load_credentials_unlocked(path, key_store, open_file, writer)
+    load_credentials_unlocked(path, key_store, open_file)
 }
 
 fn load_credentials_unlocked(
     path: &Path,
     key_store: &dyn MasterKeyStore,
     open_file: impl FnOnce(&Path) -> io::Result<File>,
-    writer: &dyn CredentialFileWriter,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     let Some(bytes) = read_private_bytes(path, MAX_CREDENTIAL_BYTES, open_file)? else {
         return Ok(None);
@@ -535,62 +525,15 @@ fn load_credentials_unlocked(
                 .map_err(|cause| map_vault_error(path, cause))?;
             let mut values: BTreeMap<String, String> = serde_json::from_slice(plaintext.as_slice())
                 .map_err(|_| CredentialStoreError::InvalidValue(path.to_owned()))?;
-            let names_migrated = match migrate_legacy_provider_credential_names(&mut values) {
-                Ok(migrated) => migrated,
-                Err(()) => {
-                    zeroize_values(&mut values);
-                    return Err(CredentialStoreError::InvalidValue(path.to_owned()));
-                }
-            };
             if plaintext.as_slice().len() > MAX_CREDENTIAL_PLAINTEXT_BYTES
                 || validate_credential_values(path, &values).is_err()
             {
                 zeroize_values(&mut values);
                 return Err(CredentialStoreError::InvalidValue(path.to_owned()));
             }
-            if envelope.needs_identity_migration() || names_migrated {
-                let nonce = credential_vault::create_nonce()
-                    .map_err(|cause| map_vault_error(path, cause))?;
-                let migrated_plaintext = if names_migrated {
-                    match serde_json::to_vec(&values) {
-                        Ok(bytes) => bytes,
-                        Err(_) => {
-                            zeroize_values(&mut values);
-                            return Err(CredentialStoreError::InvalidValue(path.to_owned()));
-                        }
-                    }
-                } else {
-                    plaintext.as_slice().to_vec()
-                };
-                let migrated = credential_vault::encrypt(
-                    key.as_slice(),
-                    &key_reference,
-                    nonce.as_slice(),
-                    SecretBytes::new(migrated_plaintext),
-                )
-                .map_err(|cause| map_vault_error(path, cause))?;
-                let bytes = credential_vault::serialize_envelope(&migrated)
-                    .map_err(|cause| map_vault_error(path, cause))?;
-                writer
-                    .write_document(path, &bytes)
-                    .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-            }
-            // The current key and authenticated envelope are committed. Retry
-            // an unavailable legacy namespace on the next successful read,
-            // without rewriting the envelope. Explicit deletion remains strict.
-            let legacy_cleanup_deferred =
-                match key_store.complete_identity_migration(&key_reference) {
-                    Ok(()) => false,
-                    Err(VaultError::Unavailable) => true,
-                    Err(cause) => {
-                        zeroize_values(&mut values);
-                        return Err(map_vault_error(path, cause));
-                    }
-                };
             Ok(Some(CredentialStore {
                 values,
                 key_reference: Some(key_reference),
-                legacy_cleanup_deferred,
             }))
         }
     }
@@ -618,7 +561,6 @@ pub(super) fn load_legacy_credentials(
         ExistingCredentialDocument::Legacy(values) => Ok(CredentialStore {
             values,
             key_reference: None,
-            legacy_cleanup_deferred: false,
         }),
         ExistingCredentialDocument::Encrypted(_) | ExistingCredentialDocument::Missing => {
             Err(CredentialStoreError::InvalidJson(path.to_owned()))
@@ -633,10 +575,8 @@ pub(super) fn ensure_shared_credentials_unchanged(
     expected: &CredentialStore,
     expected_legacy: bool,
 ) -> Result<(), CredentialStoreError> {
-    expected.ensure_writable()?;
     let unchanged = match load_credentials(path) {
         Ok(Some(current)) => {
-            current.ensure_writable()?;
             !expected_legacy
                 && current.key_reference == expected.key_reference
                 && current.values == expected.values
@@ -846,9 +786,6 @@ fn save_credentials_with_precommit(
     allow_legacy_replacement: bool,
     before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<(), CredentialStoreError> {
-    // A brief recovery at preflight cannot make a deferred snapshot
-    // writable. Require a fresh authenticated load with successful cleanup.
-    credentials.ensure_writable()?;
     let _lock = CredentialFileLock::acquire(path)?;
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
     let mut existing = inspect_existing_document(path, open_private_file)?;
@@ -891,13 +828,6 @@ fn save_credentials_with_precommit(
     );
     if plaintext.as_slice().len() > MAX_CREDENTIAL_PLAINTEXT_BYTES {
         return Err(CredentialStoreError::TooLarge(path.to_owned()));
-    }
-    // A read can defer legacy cleanup, but rotation must retire the old
-    // key in both namespaces. Refuse a known outage before journaling.
-    if let Some(reference) = old_key_reference.as_deref() {
-        key_store
-            .complete_identity_migration(reference)
-            .map_err(|cause| map_vault_error(path, cause))?;
     }
     let new_key_reference = uuid::Uuid::new_v4().to_string();
     let new_key = credential_vault::create_key().map_err(|cause| map_vault_error(path, cause))?;
@@ -983,9 +913,7 @@ fn remove_credentials(path: &Path) -> Result<(), CredentialStoreError> {
                 .map_err(|cause| map_vault_error(path, cause))?;
             let mut values: BTreeMap<String, String> = serde_json::from_slice(plaintext.as_slice())
                 .map_err(|_| CredentialStoreError::InvalidValue(path.to_owned()))?;
-            if migrate_legacy_provider_credential_names(&mut values).is_err()
-                || validate_credential_values(path, &values).is_err()
-            {
+            if validate_credential_values(path, &values).is_err() {
                 zeroize_values(&mut values);
                 return Err(CredentialStoreError::InvalidValue(path.to_owned()));
             }
@@ -1191,9 +1119,7 @@ fn parse_existing_document(
         Err(VaultError::InvalidEnvelope) => {
             match serde_json::from_slice::<BTreeMap<String, String>>(bytes) {
                 Ok(mut values) => {
-                    if migrate_legacy_provider_credential_names(&mut values).is_ok()
-                        && validate_credential_values(path, &values).is_ok()
-                    {
+                    if validate_credential_values(path, &values).is_ok() {
                         Ok(ExistingCredentialDocument::Legacy(values))
                     } else {
                         zeroize_values(&mut values);
@@ -1229,36 +1155,6 @@ fn validate_credential_values(
     } else {
         Ok(())
     }
-}
-
-pub(super) fn migrate_legacy_provider_credential_names(
-    values: &mut BTreeMap<String, String>,
-) -> Result<bool, ()> {
-    const LEGACY_PREFIX: &str = "KRYPPER_PROVIDER_";
-    const CURRENT_PREFIX: &str = "REJENTT_PROVIDER_";
-
-    let renames = values
-        .keys()
-        .filter_map(|name| {
-            name.strip_prefix(LEGACY_PREFIX)
-                .map(|suffix| (name.clone(), format!("{CURRENT_PREFIX}{suffix}")))
-        })
-        .collect::<Vec<_>>();
-    if renames.is_empty() {
-        return Ok(false);
-    }
-    if renames
-        .iter()
-        .any(|(_, current)| values.contains_key(current))
-    {
-        return Err(());
-    }
-
-    for (legacy, current) in &renames {
-        let value = values.remove(legacy).ok_or(())?;
-        values.insert(current.clone(), value);
-    }
-    Ok(true)
 }
 
 fn zeroize_values(values: &mut BTreeMap<String, String>) {
