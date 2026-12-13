@@ -2216,7 +2216,9 @@ def smoke_command_palette(binary):
         screen.feed(wait_for(master, b"ne"))
         # Paste containing control characters is rejected as a unit. The
         # next key completes the alias; Enter selects it in the same menu.
-        os.write(master, b"\x1b[200~z\r\n\x1b[201~w")
+        # CSI-u Shift+Enter must not activate the matching command or
+        # send the keystroke to the hidden composer.
+        os.write(master, b"\x1b[13;2u\x1b[200~z\r\n\x1b[201~w")
         screen.wait_for(master, b" " * 18 + b">  new", row=11, cursor=(11, 25))
         os.write(master, b"\r")
         screen.wait_for(master, b" >", row=22, cursor=(22, 4))
