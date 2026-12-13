@@ -2247,13 +2247,13 @@ def smoke_local_model_pilot(binary):
     goal = "fixture alpha\nfixture beta"
     file_name = "SYNTHETIC_ONLY-local.txt"
     for case in ("read", "denied", "cancelled"):
-        replies = (
-            [("create_file", {"path": "SYNTHETIC_ONLY-denied.txt", "contents": "no write"})]
-            if case == "denied" else [
-                ("read_file", {"path": file_name}),
-                ("complete_task", {"result": "fixture completed"}),
-            ]
-        )
+        replies = [
+            ("read_file", {"path": file_name}),
+            ("complete_task", {"result": "fixture completed"}),
+        ]
+        if case == "denied":
+            # A subsequent explicit submission must work, not reuse the denied action.
+            replies.insert(0, ("create_file", {"path": "SYNTHETIC_ONLY-denied.txt", "contents": "no write"}))
         if case == "cancelled":
             # The cancelled turn may receive its one in-flight response. A
             # subsequent submission must get its own read and completion.
@@ -2281,7 +2281,8 @@ def smoke_local_model_pilot(binary):
                 )
                 screen = StatusRow(80, rows=range(2, 22))
                 screen.feed(wait_for(master, b"Ollama."))
-                os.write(master, b"fixture alpha\x0ffixture beta")
+                # Correct a typo on the second line. The fixture checks the literal goal.
+                os.write(master, b"fixture alpha\x0ffixture betX\x7fa")
                 screen.feed(wait_for(master, b"lines)"))
                 if select.select([model.socket], [], [], 0)[0]:
                     raise RuntimeError("editing a draft should not contact the provider")
@@ -2298,24 +2299,29 @@ def smoke_local_model_pilot(binary):
                         raise RuntimeError("a cancelled turn sent a follow-up provider request")
                     if any(b"[File read]" in row for row in screen.rows.values()):
                         raise RuntimeError("a cancelled turn reported that it read the file")
-                    os.write(master, b"fixture alpha\x0ffixture beta")
-                    screen.feed(wait_for(master, b"lines)"))
-                    if select.select([model.socket], [], [], 0)[0]:
-                        raise RuntimeError("editing after cancellation contacted the provider")
-                    os.write(master, b"\r")
-                    screen.wait_for(master, b" running", row=21)
-                    model.step(2)
-                    model.step(3)
-                    screen.feed(wait_for(master, b"[File"))
-                    screen.wait_for(master, b" succeeded", row=21)
                 else:
                     model.step(1)
                     if case == "denied":
                         screen.feed(wait_for(master, b"refused"))
-                    else:
-                        model.step(2)
-                        screen.feed(wait_for(master, b"[File"))
-                        screen.wait_for(master, b" succeeded", row=21)
+                        if list(work.iterdir()) != [document]:
+                            raise RuntimeError("the denied write changed the workspace")
+                        if select.select([model.socket], [], [], 0)[0]:
+                            raise RuntimeError("the denied action triggered another provider request")
+                if case != "read":
+                    # Use a distinct goal so an old turn's follow-up cannot
+                    # accidentally satisfy the fixture for the new submission.
+                    model.literal_goal = "fixture followup\nfixture fresh"
+                    os.write(master, b"fixture followup\x0ffixture fresh")
+                    screen.feed(wait_for(master, b"lines)"))
+                    if select.select([model.socket], [], [], 0)[0]:
+                        raise RuntimeError("editing the new draft contacted the provider")
+                    os.write(master, b"\r")
+                    screen.wait_for(master, b" running", row=21)
+                model.step(2)
+                if case != "read":
+                    model.step(3)
+                screen.feed(wait_for(master, b"[File"))
+                screen.wait_for(master, b" succeeded", row=21)
                 if list(work.iterdir()) != [document] or document.read_text(encoding="utf-8") != "SYNTHETIC_ONLY-local-data":
                     raise RuntimeError("read-only model task changed the workspace")
                 os.write(master, b"\x1b")
@@ -2328,7 +2334,7 @@ def smoke_local_model_pilot(binary):
                     process.wait(timeout=5)
                 os.close(master)
                 os.close(slave)
-    print("Unix PTY: local model composer completes a read, refuses a write and submits a fresh successful turn after cancellation")
+    print("Unix PTY: local model composer edits a multiline draft, completes a read and starts fresh after refusal or cancellation")
 
 
 def smoke_builtin_ollama_final_usage(binary, cli):
