@@ -36,6 +36,7 @@ pub struct RepositoryContext {
     pub bytes: usize,
     pub stale_skipped: usize,
     pub oversized_skipped: usize,
+    /// Directive-like lines replaced within the retained snippets.
     pub neutralized_lines: usize,
     /// Collection omitted an over-limit query or stopped at a snippet or byte
     /// limit. Unexamined candidates may be stale.
