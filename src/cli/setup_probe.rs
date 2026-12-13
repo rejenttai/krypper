@@ -2,8 +2,7 @@
 
 use super::model_catalog::{cache_path_for_user_settings, load_catalog};
 use super::model_evidence::{
-    configuration_revision_for_probe, preflight_probe_storage, record_experimental_probe,
-    record_probe,
+    configuration_revision_for_probe, preflight_probe_storage, record_probe, record_protected_probe,
 };
 use super::settings::{
     effective_credential_value, valid_credential, CredentialStore, EffectiveCredentialValue,
@@ -73,12 +72,13 @@ pub(super) fn test_connection(
     let (revision, _) = configuration_revision_for_provider(paths, provider, model, credentials)
         .map_err(io::Error::other)?;
 
-    let experimental = provider.nvidia_nim_streaming_opt_in(model);
+    let protect_probe_history = provider.selector == "nvidia_nim"
+        && provider.native_decision_streaming_for_model(model) == Some(true);
     // Do not send a potentially billed request when evidence storage is
     // already unavailable. Never hold the settings lock across the request.
     preflight_probe_storage(
         paths,
-        experimental.then_some((provider.selector, model, revision.as_str())),
+        protect_probe_history.then_some((provider.selector, model, revision.as_str())),
     )
     .map_err(io::Error::other)?;
 
@@ -175,11 +175,25 @@ pub(super) fn test_connection(
         .map_err(io::Error::other)?;
     let decision_verified = assess_required_capability(true, record.decision_request_fact())
         == RequiredCapabilityResult::Supported;
-    let persisted = if experimental {
-        record_experimental_probe(paths, record)
+    let persisted = if protect_probe_history {
+        record_protected_probe(paths, record)
     } else {
         record_probe(paths, record)
     };
+    if matches!(
+        persisted,
+        Err(super::model_evidence::ModelEvidenceError::ProtectedProbeCapacity)
+    ) {
+        let outcome = if succeeded {
+            "completed"
+        } else {
+            "did not complete"
+        };
+        return writeln!(
+            output,
+            "The provider test {outcome}; evidence could not be saved because storage filled during the request. Existing routes were preserved. No retry was sent."
+        );
+    }
     let readiness = persisted.as_ref().ok().map(|freshness| {
         resolve_provider_readiness(
             discoverable,

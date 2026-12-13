@@ -374,9 +374,10 @@ actually tested. If the bounded evidence store no longer retains a fresh
 record for the selected transport, rerun the setup probe before relying on
 automatic routing; evidence from the other transport is not reused. Setup
 checks whether it can store evidence before making a potentially billed
-request. An experimental SSE probe does not evict the only saved record of
-another revision or an unrelated route; if no eligible space is available
-it stops before sending the request. Local
+request. On this NVIDIA model, neither the JSON nor SSE probe evicts the only
+saved record of another revision or an unrelated route. If no eligible space
+is available, Setup stops before contacting the provider. Capacity can change
+during the request; if saving then fails, Setup reports it without retrying. Local
 fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
 

@@ -23,7 +23,7 @@ pub(super) enum ModelEvidenceError {
     Permissions(PrivatePermissionsError),
     TooLarge,
     SettingsLock(CredentialStoreError),
-    ExperimentalProbeCapacity,
+    ProtectedProbeCapacity,
     InvalidDocument,
     InvalidRecord,
     Encode,
@@ -51,8 +51,8 @@ impl fmt::Display for ModelEvidenceError {
             Self::Permissions(source) => fmt::Display::fmt(source, formatter),
             Self::TooLarge => formatter.write_str("provider evidence exceeds its storage limit"),
             Self::SettingsLock(source) => fmt::Display::fmt(source, formatter),
-            Self::ExperimentalProbeCapacity => formatter.write_str(
-                "provider evidence is full; an experimental probe would displace another route",
+            Self::ProtectedProbeCapacity => formatter.write_str(
+                "provider evidence is full; this provider probe would displace another route",
             ),
             Self::InvalidDocument => formatter
                 .write_str("provider evidence is invalid JSON or has an unsupported version"),
@@ -113,19 +113,19 @@ pub(super) fn existing_configuration_revision_for_probe(
 
 pub(super) fn preflight_probe_storage(
     paths: &UserSettingsPaths,
-    experimental: Option<(&str, &str, &str)>,
+    protected_route: Option<(&str, &str, &str)>,
 ) -> Result<(), ModelEvidenceError> {
     let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
     let store = load(&paths.model_evidence)?;
-    if let Some((provider, model, revision)) = experimental {
-        if !store.can_record_experimental_probe(provider, model, revision) {
-            return Err(ModelEvidenceError::ExperimentalProbeCapacity);
+    if let Some((provider, model, revision)) = protected_route {
+        if !store.can_record_protected_probe(provider, model, revision) {
+            return Err(ModelEvidenceError::ProtectedProbeCapacity);
         }
     }
     Ok(())
 }
 
-pub(super) fn record_experimental_probe(
+pub(super) fn record_protected_probe(
     paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
@@ -153,10 +153,10 @@ fn persist_probe_record(
     let model = record.model.clone();
     let revision = record.configuration_revision.clone();
     if preserve_other_routes {
-        if !store.can_record_experimental_probe(&provider, &model, &revision) {
-            return Err(ModelEvidenceError::ExperimentalProbeCapacity);
+        if !store.can_record_protected_probe(&provider, &model, &revision) {
+            return Err(ModelEvidenceError::ProtectedProbeCapacity);
         }
-        store.record_experimental_probe(record)
+        store.record_protected_probe(record)
     } else {
         store.record(record)
     }

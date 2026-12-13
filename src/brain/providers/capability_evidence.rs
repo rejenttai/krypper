@@ -337,7 +337,7 @@ impl ProviderEvidenceStore {
         Ok(())
     }
 
-    fn experimental_probe_slot(
+    fn protected_probe_slot(
         &self,
         provider: &str,
         model: &str,
@@ -365,22 +365,19 @@ impl ProviderEvidenceStore {
                         .any(|other| same_revision_key(record, other))
             })
             .map(|(index, _)| Some(index))
-            .ok_or(
-                "no capacity for experimental provider evidence without displacing another route",
-            )
+            .ok_or("no capacity for protected provider evidence without displacing another route")
     }
 
-    pub(crate) fn can_record_experimental_probe(
+    pub(crate) fn can_record_protected_probe(
         &self,
         provider: &str,
         model: &str,
         revision: &str,
     ) -> bool {
-        self.experimental_probe_slot(provider, model, revision)
-            .is_ok()
+        self.protected_probe_slot(provider, model, revision).is_ok()
     }
 
-    pub(crate) fn record_experimental_probe(
+    pub(crate) fn record_protected_probe(
         &mut self,
         record: ProviderEvidenceRecord,
     ) -> Result<(), &'static str> {
@@ -388,7 +385,7 @@ impl ProviderEvidenceStore {
         if self.version != 1 {
             return Err("unsupported provider evidence version");
         }
-        let slot = self.experimental_probe_slot(
+        let slot = self.protected_probe_slot(
             &record.provider,
             &record.model,
             &record.configuration_revision,
@@ -719,20 +716,23 @@ mod tests {
             other.model = format!("other-model-{index}");
             store.record(other).unwrap();
         }
+        let latest_json = store
+            .latest("cloudflare", &unrelated.model, &json)
+            .cloned()
+            .unwrap();
         let experimental = record(&sse, 300);
-        assert!(store.can_record_experimental_probe(
+        assert!(store.can_record_protected_probe(
             &experimental.provider,
             &experimental.model,
             &sse
         ));
-        store
-            .record_experimental_probe(experimental.clone())
-            .unwrap();
+        store.record_protected_probe(experimental.clone()).unwrap();
         assert_eq!(store.records().len(), MAX_EVIDENCE_RECORDS);
         assert_eq!(store.records()[0], unrelated);
-        assert!(store
-            .latest(&experimental.provider, &experimental.model, &json)
-            .is_some());
+        assert_eq!(
+            store.latest(&experimental.provider, &experimental.model, &json),
+            Some(&latest_json)
+        );
         assert!(store
             .latest(&experimental.provider, &experimental.model, &sse)
             .is_some());
@@ -744,13 +744,44 @@ mod tests {
             full.record(other).unwrap();
         }
         let before = full.clone();
-        assert!(!full.can_record_experimental_probe(
+        assert!(!full.can_record_protected_probe(
             &experimental.provider,
             &experimental.model,
             &sse
         ));
-        assert!(full.record_experimental_probe(experimental).is_err());
+        assert!(full.record_protected_probe(experimental.clone()).is_err());
         assert_eq!(full, before);
+        // With exactly one current record and no replaceable sibling,
+        // refresh that record rather than dropping any of the 255 other routes.
+        full.records.pop();
+        let expected_unrelated = full.records.clone();
+        full.record(record(&sse, 20)).unwrap();
+        let refresh = record(&sse, 301);
+        assert!(full.can_record_protected_probe(&refresh.provider, &refresh.model, &sse));
+        full.record_protected_probe(refresh.clone()).unwrap();
+        assert_eq!(full.records().len(), MAX_EVIDENCE_RECORDS);
+        assert_eq!(
+            &full.records()[..MAX_EVIDENCE_RECORDS - 1],
+            expected_unrelated
+        );
+        assert_eq!(
+            full.latest(&refresh.provider, &refresh.model, &sse),
+            Some(&refresh)
+        );
+
+        // Returning to JSON uses the same bounded replacement policy and
+        // preserves the latest SSE result and all unrelated evidence.
+        let json_refresh = record(&json, 302);
+        store.record_protected_probe(json_refresh.clone()).unwrap();
+        assert_eq!(store.records()[0], unrelated);
+        assert_eq!(
+            store.latest(&json_refresh.provider, &json_refresh.model, &json),
+            Some(&json_refresh)
+        );
+        assert_eq!(
+            store.latest(&experimental.provider, &experimental.model, &sse),
+            Some(&experimental)
+        );
     }
 
     #[test]
