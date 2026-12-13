@@ -10,6 +10,7 @@ on:
       - scripts/smoke-linux-binary-bundle.sh
       - scripts/smoke-installed-prefix.py
       - scripts/verify-local-linux-bundle.py
+      - src/cli/task_history.rs
 
 permissions:
   contents: read
@@ -35,7 +36,7 @@ jobs:
           grep -E '^(ID|VERSION_ID)=' /etc/os-release
           uname -m
           getconf GNU_LIBC_VERSION
-      - name: Build canonical and compatibility release-profile binaries
+      - name: Build canonical release-profile binaries
         env:
           REHEARSAL_SOURCE: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |

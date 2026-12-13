@@ -369,23 +369,6 @@ pub(super) fn live_cursor_from_saved_prefix(
     ))
 }
 
-fn history_prefix_digest(
-    session: &TaskSession,
-    task_id: Uuid,
-    positions: (u64, u64),
-) -> Option<[u8; 32]> {
-    history_prefix_digest_with_identity(session, task_id, positions, "rejentt")
-}
-
-fn legacy_history_prefix_digest(
-    session: &TaskSession,
-    task_id: Uuid,
-    positions: (u64, u64),
-) -> Option<[u8; 32]> {
-    // Read v2 cursors emitted before the executable identity migration.
-    history_prefix_digest_with_identity(session, task_id, positions, "krypper")
-}
-
 fn history_prefix_digest_matches(
     session: &TaskSession,
     task_id: Uuid,
@@ -393,14 +376,12 @@ fn history_prefix_digest_matches(
     expected: [u8; 32],
 ) -> bool {
     history_prefix_digest(session, task_id, positions) == Some(expected)
-        || legacy_history_prefix_digest(session, task_id, positions) == Some(expected)
 }
 
-fn history_prefix_digest_with_identity(
+fn history_prefix_digest(
     session: &TaskSession,
     task_id: Uuid,
     positions: (u64, u64),
-    identity: &str,
 ) -> Option<[u8; 32]> {
     // The checkpoint reader caps the restored source at 1 MiB. Hash only the
     // metadata projection, so private outcome and workspace data stay outside
@@ -412,8 +393,7 @@ fn history_prefix_digest_with_identity(
     let activity = task.activity_history().get(..activity_count)?;
 
     let mut lifecycle_context = Context::new(&SHA256);
-    lifecycle_context.update(identity.as_bytes());
-    lifecycle_context.update(b":task-history-cursor:v2:lifecycle\0");
+    lifecycle_context.update(b"rejentt:task-history-cursor:v2:lifecycle\0");
     lifecycle_context.update(&[PAGE_VERSION]);
     lifecycle_context.update(session.id().as_bytes());
     lifecycle_context.update(task_id.as_bytes());
@@ -425,8 +405,7 @@ fn history_prefix_digest_with_identity(
     )?;
 
     let mut activity_context = Context::new(&SHA256);
-    activity_context.update(identity.as_bytes());
-    activity_context.update(b":task-history-cursor:v2:activity\0");
+    activity_context.update(b"rejentt:task-history-cursor:v2:activity\0");
     activity_context.update(&[PAGE_VERSION]);
     activity_context.update(session.id().as_bytes());
     activity_context.update(task_id.as_bytes());
@@ -440,8 +419,7 @@ fn history_prefix_digest_with_identity(
     let lifecycle_digest = lifecycle_context.finish();
     let activity_digest = activity_context.finish();
     let mut combined = Context::new(&SHA256);
-    combined.update(identity.as_bytes());
-    combined.update(b":task-history-cursor:v2\0");
+    combined.update(b"rejentt:task-history-cursor:v2\0");
     combined.update(session.id().as_bytes());
     combined.update(task_id.as_bytes());
     combined.update(&positions.0.to_be_bytes());
@@ -454,15 +432,13 @@ fn history_prefix_digest_with_identity(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        history_prefix_digest, history_prefix_digest_matches, legacy_history_prefix_digest,
-    };
+    use super::{history_prefix_digest, history_prefix_digest_matches};
     use crate::task_lifecycle::TaskSession;
 
     #[test]
-    fn saved_v2_cursor_digests_from_both_identities_validate() {
+    fn saved_v2_cursor_rejects_invalid_digest_and_out_of_range_positions() {
         let mut session = TaskSession::new();
-        let task_id = session.create_task("cursor compatibility fixture").id();
+        let task_id = session.create_task("canonical cursor fixture").id();
         session
             .get_task_mut(task_id)
             .unwrap()
@@ -471,17 +447,20 @@ mod tests {
         let positions = (1, 0);
 
         let current = history_prefix_digest(&session, task_id, positions).unwrap();
-        let previous = legacy_history_prefix_digest(&session, task_id, positions).unwrap();
+        let mut tampered = current;
+        tampered[0] ^= 1;
 
-        assert_ne!(current, previous);
         assert!(history_prefix_digest_matches(
             &session, task_id, positions, current
         ));
-        assert!(history_prefix_digest_matches(
-            &session, task_id, positions, previous
+        assert!(!history_prefix_digest_matches(
+            &session, task_id, positions, tampered
         ));
         assert!(!history_prefix_digest_matches(
-            &session, task_id, positions, [0; 32]
+            &session,
+            task_id,
+            (u64::MAX, 0),
+            current
         ));
     }
 }
