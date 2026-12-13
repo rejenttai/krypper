@@ -69,6 +69,12 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertIn('"location": "path"', out)
         self.assertIn('"path": "link"', out)
 
+    def test_scans_a_lone_gzip_file_in_a_directory(self):
+        self.write("out/data.json.gz", gzip.compress(NAME.encode()))
+        status, out, _ = self.artifact(self.root / "out")
+        self.assertEqual(status, 1)
+        self.assertIn("data.json.gz (decompressed)", out)
+
     def test_refuses_packed_artifacts(self):
         for suffix in GUARD.PACKED:
             with self.subTest(suffix=suffix):

@@ -30,7 +30,7 @@ PATTERN = re.compile(
     ),
     re.IGNORECASE,
 )
-PACKED = (".gz", ".tgz", ".zip", ".tar", ".xz", ".bz2", ".zst")
+PACKED = (".tar.gz", ".tgz", ".zip", ".tar", ".xz", ".bz2", ".zst")
 
 
 def git(*args):
@@ -57,6 +57,13 @@ def match_content(path, data):
             yield {"path": path, "line": number}
 
 
+def scan_file(path, data):
+    # A lone .gz file is source input, so scan what it holds as well.
+    if path.lower().endswith(".gz"):
+        yield from match_content(path + " (decompressed)", gzip.decompress(data))
+    yield from match_content(path, data)
+
+
 def scan_tree(revision):
     records = git("ls-tree", "-r", "-z", "--full-tree", revision).split(b"\0")
     for record in filter(None, records):
@@ -66,11 +73,7 @@ def scan_tree(revision):
         if kind != b"blob":
             raise ValueError(f"cannot scan external tree entry: {path}")
         yield from match_path(path)
-        data = git("cat-file", "blob", oid.decode())
-        # A tracked .gz file is source input, so scan what it holds as well.
-        if path.endswith(".gz"):
-            yield from match_content(path + " (decompressed)", gzip.decompress(data))
-        yield from match_content(path, data)
+        yield from scan_file(path, git("cat-file", "blob", oid.decode()))
 
 
 def fail(error):
@@ -97,7 +100,7 @@ def scan_artifact(root):
         elif path.lower().endswith(PACKED):
             raise ValueError(f"scan the unpacked staging directory, not: {path}")
         elif file.is_file():
-            yield from match_content(path, file.read_bytes())
+            yield from scan_file(path, file.read_bytes())
         else:
             raise ValueError(f"not a regular file: {path}")
 
