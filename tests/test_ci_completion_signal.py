@@ -3,6 +3,7 @@
 from pathlib import Path
 from textwrap import dedent
 import unittest
+from urllib.parse import parse_qs
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -15,6 +16,7 @@ HEAD = "a" * 40
 REPO = 1434466687
 PR = {
     "state": "open",
+    "merged_at": "2026-12-13T14:38:24Z",
     "base": {"ref": "main", "repo": {"id": REPO}},
     "head": {"repo": {"id": REPO}, "sha": HEAD},
 }
@@ -60,8 +62,12 @@ class SignalTests(unittest.TestCase):
                 return pr
             if path == f"/commits/{HEAD}/pulls?per_page=100":
                 return associated
-            if path == "/issues/9/comments?per_page=100&page=1":
-                return comments
+            if path.startswith("/issues/9/comments?"):
+                params = parse_qs(path.split("?", 1)[1])
+                page = int(params["page"][0])
+                if payload["workflow_run"]["event"] == "push":
+                    self.assertEqual(params["since"], ["2026-12-13T14:38:23+00:00"])
+                return comments.get(page, ()) if isinstance(comments, dict) else comments
             if path == "/issues/9/comments":
                 writes.append(data["body"])
                 return {}
@@ -132,6 +138,15 @@ class SignalTests(unittest.TestCase):
                 self.assertEqual(self.send(
                     payload, pr=pr, associated=[{"number": 9}], comments=existing,
                 ), [])
+
+    def test_post_merge_finds_new_or_duplicate_signal_beyond_five_pages(self):
+        pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}
+        payload = event("Verify", event="push", head_branch="main", id=101, run_attempt=1)
+        unrelated = {"user": {"login": "someone"}, "body": "unrelated"}
+        history = {page: [unrelated] * 100 for page in range(1, 6)}
+        body, = self.send(payload, pr=pr, associated=[{"number": 9}], comments=history)
+        history[6] = [{"user": {"login": "github-actions[bot]"}, "body": body}]
+        self.assertEqual(self.send(payload, pr=pr, associated=[{"number": 9}], comments=history), [])
 
     def test_scheduled_codeql_is_not_a_main_push_signal(self):
         pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}

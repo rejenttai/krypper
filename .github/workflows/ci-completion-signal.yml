@@ -30,10 +30,13 @@ jobs:
           SIGNAL_TOKEN: ${{ github.token }}
         shell: python
         run: |
+          from datetime import datetime, timedelta
+          from itertools import count
           import json
           import os
           import re
           import time
+          from urllib.parse import urlencode
           from urllib.request import Request, urlopen
 
           CHECKS = {
@@ -111,11 +114,14 @@ jobs:
                   candidates = [p["number"] for p in
                                 call(f"/commits/{head}/pulls?per_page=100")]
               numbers = {n for n in candidates if type(n) is int and n > 0}
-              matching = [n for n in sorted(numbers)
-                          if matches(call(f"/pulls/{n}"), repository_id, head, post_merge)]
+              matching = {}
+              for number in sorted(numbers):
+                  candidate = call(f"/pulls/{number}")
+                  if matches(candidate, repository_id, head, post_merge):
+                      matching[number] = candidate
               if len(matching) != 1:
                   return
-              number = matching[0]
+              number, pr = next(iter(matching.items()))
               if post_merge:
                   # Wake on each real push workflow attempt. A scheduled run
                   # with overlapping check names cannot certify a push. Let the
@@ -154,8 +160,23 @@ jobs:
                           "See the Checks tab for details.")
               path = f"/issues/{number}/comments"
               # The comment is a signal, not authority. Do not duplicate it.
-              for page in range(1, 6):
-                  comments = call(f"{path}?per_page=100&page={page}")
+              since = {}
+              pages = range(1, 6)
+              if post_merge:
+                  # A genuine post-merge attempt cannot have a signal older
+                  # than the merge. Include the merge second and exhaust only
+                  # this smaller window, subject to the job timeout.
+                  try:
+                      merged_at = datetime.fromisoformat(pr.get("merged_at") or "")
+                      if merged_at.utcoffset() is None:
+                          return
+                      since = {"since": (merged_at - timedelta(seconds=1)).isoformat()}
+                  except (ValueError, OverflowError):
+                      return
+                  pages = count(1)
+              for page in pages:
+                  query = urlencode({"per_page": 100, "page": page, **since})
+                  comments = call(f"{path}?{query}")
                   if any(c["user"]["login"] == "github-actions[bot]"
                          and c["body"] == body for c in comments):
                       return
