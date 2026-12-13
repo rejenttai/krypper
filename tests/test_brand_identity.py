@@ -1,11 +1,14 @@
 """Tests for deterministic, read-only brand inventory and artifact inspection."""
 
+import contextlib
 import gzip
 import importlib.util
 import io
 import tarfile
+import tempfile
 import unittest
 import zipfile
+from unittest.mock import patch
 from pathlib import Path
 
 
@@ -96,6 +99,81 @@ class BrandIdentityTests(unittest.TestCase):
         self.assertEqual(
             scanner.findings, [{"path": f"source.tar::{prefix}/another.py", "line": 1}]
         )
+
+    def run_artifact(self, data, name):
+        with tempfile.TemporaryDirectory() as directory:
+            artifact = Path(directory) / name
+            artifact.write_bytes(data)
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = GUARD.main(["--artifacts-only", "--artifact", str(artifact)])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_gzip_scans_metadata_of_each_member(self):
+        output = io.BytesIO()
+        output.write(gzip.compress(b"first"))
+        output.write(b"\0\0")
+        with gzip.GzipFile(filename=GUARD.RETIRED.decode() + "-sample", mode="wb",
+                           fileobj=output) as archive:
+            archive.write(b"second")
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.gz")
+        self.assertEqual(code, 1)
+        self.assertIn("gzip member 2", stdout)
+        self.assertIn("gzip filename", stdout)
+        self.assertNotIn(GUARD.RETIRED.decode(), stdout + stderr)
+
+    def test_gzip_metadata_comment_and_combined_expansion_limit(self):
+        clean = gzip.compress(b"abc")
+        metadata = clean[:3] + bytes([clean[3] | 16]) + clean[4:10]
+        data = metadata + GUARD.RETIRED + b"\0" + clean[10:]
+        code, stdout, stderr = self.run_artifact(data, "sample.gz")
+        self.assertEqual(code, 1)
+        self.assertIn("gzip comment", stdout)
+        self.assertNotIn(GUARD.RETIRED.decode(), stdout + stderr)
+        with patch.object(GUARD, "MAX_MEMBER", 5):
+            with self.assertRaisesRegex(ValueError, "exceeds scan limit"):
+                GUARD.Scanner().expand_gzip(clean + clean, "sample.gz")
+
+    def test_zip_scans_archive_and_member_comments(self):
+        output = io.BytesIO()
+        with zipfile.ZipFile(output, "w") as archive:
+            archive.comment = GUARD.RETIRED
+            item = zipfile.ZipInfo("clean.txt")
+            item.comment = GUARD.RETIRED
+            archive.writestr(item, b"clean")
+        code, stdout, stderr = self.run_artifact(output.getvalue(), "bundle.zip")
+        self.assertEqual(code, 1)
+        self.assertIn("zip archive comment", stdout)
+        self.assertIn("zip member comment", stdout)
+        self.assertNotIn(GUARD.RETIRED.decode(), stdout + stderr)
+
+    def test_corrupt_gzip_payload_is_scan_error_not_finding(self):
+        data = bytearray(gzip.compress(b"clean"))
+        data[10] = 0xff
+        code, stdout, stderr = self.run_artifact(data, "broken.gz")
+        self.assertEqual(code, 2)
+        self.assertEqual(stdout, "")
+        self.assertIn("Brand scan could not finish", stderr)
+
+    def test_tar_requires_complete_archive_after_first_member(self):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+            for name in ("first.txt", "second.txt"):
+                member = tarfile.TarInfo(name)
+                member.size = 1
+                archive.addfile(member, io.BytesIO(b"x"))
+        data = output.getvalue()
+        self.assertEqual(self.run_artifact(data, "clean.tar")[0], 0)
+        second = 2 * tarfile.BLOCKSIZE
+        corrupt = bytearray(data)
+        corrupt[second + 148:second + 156] = b"1234567\0"
+        for damaged in (corrupt, data[:second + tarfile.BLOCKSIZE],
+                        data[:5 * tarfile.BLOCKSIZE], data + b"trailing junk"):
+            with self.subTest(length=len(damaged)):
+                code, stdout, stderr = self.run_artifact(damaged, "broken.tar")
+                self.assertEqual(code, 2)
+                self.assertEqual(stdout, "")
+                self.assertIn("Brand scan could not finish", stderr)
 
     def test_fails_closed_on_unreadable_archive(self):
         scanner = GUARD.Scanner()

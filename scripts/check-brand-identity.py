@@ -2,7 +2,6 @@
 """Report retired first-party brand names without printing file contents."""
 
 import argparse
-import gzip
 import io
 import json
 from pathlib import Path
@@ -11,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import zipfile
+import zlib
 
 
 RETIRED = b"krypper"
@@ -26,6 +26,8 @@ PATTERNS = re.compile(
 MAX_MEMBER = 128 * 1024 * 1024
 MAX_EXPANDED = 512 * 1024 * 1024
 MAX_DEPTH = 4
+GZIP_MAGIC = b"\x1f\x8b"
+GZIP_CHUNK = 64 * 1024
 
 
 def git(*args):
@@ -83,6 +85,57 @@ class Scanner:
                 reported_line = line
                 self.finding(label, {"line": line})
 
+    def match_metadata(self, data, label, location):
+        # Report the field type and byte position, never its contents.
+        if (match := PATTERNS.search(data)) is not None:
+            self.finding(label, {"location": location, "offset": match.start()})
+
+    def scan_gzip_header(self, data, offset, label):
+        if len(data) - offset < 10:
+            raise EOFError(f"truncated gzip member header: {label}")
+        if not data.startswith(GZIP_MAGIC, offset):
+            raise ValueError(f"invalid gzip member header: {label}")
+        flags = data[offset + 3]
+        cursor = offset + 10
+        if flags & 4:
+            if len(data) - cursor < 2:
+                raise ValueError(f"truncated gzip extra field: {label}")
+            size = int.from_bytes(data[cursor:cursor + 2], "little")
+            cursor += 2
+            if len(data) - cursor < size:
+                raise ValueError(f"truncated gzip extra field: {label}")
+            self.match_metadata(data[cursor:cursor + size], label, "gzip extra")
+            cursor += size
+        for bit, field in ((8, "gzip filename"), (16, "gzip comment")):
+            if flags & bit:
+                end = data.find(b"\0", cursor)
+                if end < 0:
+                    raise ValueError(f"unterminated {field}: {label}")
+                self.match_metadata(memoryview(data)[cursor:end], label, field)
+                cursor = end + 1
+
+    def expand_gzip(self, data, label):
+        # A gzip stream can contain several members; validate and inspect each.
+        expanded = bytearray()
+        cursor = 0
+        members = 0
+        while cursor < len(data):
+            members += 1
+            self.scan_gzip_header(data, cursor, f"{label}::<gzip member {members}>")
+            stream = zlib.decompressobj(16 + zlib.MAX_WBITS)
+            while not stream.eof:
+                chunk = data[cursor:cursor + GZIP_CHUNK]
+                if not chunk:
+                    raise EOFError(f"truncated gzip member: {label}")
+                expanded.extend(stream.decompress(chunk, MAX_MEMBER + 1 - len(expanded)))
+                if len(expanded) > MAX_MEMBER:
+                    raise ValueError("file/member exceeds scan limit")
+                cursor += len(chunk) - len(stream.unused_data)
+            # gzip permits zero padding after a complete member.
+            while cursor < len(data) and data[cursor] == 0:
+                cursor += 1
+        return bytes(expanded)
+
     def scan(self, data, label, depth=0, exempt_definition=False):
         if depth > MAX_DEPTH:
             raise ValueError(f"archive nesting exceeds scan limit: {label}")
@@ -90,16 +143,17 @@ class Scanner:
         if self.expanded > MAX_EXPANDED:
             raise ValueError("expanded scan exceeds budget; split artifact checks")
         name = label.lower()
-        if name.endswith((".gz", ".tgz")) or data.startswith(b"\x1f\x8b"):
-            if not data.startswith(b"\x1f\x8b"):
+        if name.endswith((".gz", ".tgz")) or data.startswith(GZIP_MAGIC):
+            if not data.startswith(GZIP_MAGIC):
                 raise ValueError(f"expected gzip archive: {label}")
-            with gzip.GzipFile(fileobj=io.BytesIO(data)) as archive:
-                self.scan(read_bounded(archive), label + "::<gzip>", depth + 1)
+            self.scan(self.expand_gzip(data, label), label + "::<gzip>", depth + 1)
             return
         if name.endswith(".zip") or (data.startswith(b"PK") and zipfile.is_zipfile(io.BytesIO(data))):
             with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                self.match_metadata(archive.comment, label, "zip archive comment")
                 for member in archive.infolist():
                     member_label = f"{label}::{member.filename}"
+                    self.match_metadata(member.comment, member_label, "zip member comment")
                     self.match_path(member.filename, member_label)
                     if not member.is_dir():
                         with archive.open(member) as file:
@@ -125,6 +179,13 @@ class Scanner:
                                     member.name,
                                 )),
                             )
+                # tarfile can stop at an invalid subsequent header without raising.
+                # Its logical end must land on two zero blocks and only zero padding.
+                end = archive.offset
+                if len(data) - end < 2 * tarfile.BLOCKSIZE or (
+                    data.count(b"\0", end) != len(data) - end
+                ):
+                    raise ValueError(f"invalid tar end records: {label}")
             return
         self.match_content(data, label, exempt_definition)
 
@@ -169,7 +230,7 @@ def main(argv=None):
         for artifact in args.artifact:
             scanner.scan_artifact(artifact)
     except (OSError, EOFError, ValueError, RuntimeError, subprocess.CalledProcessError,
-            tarfile.TarError, zipfile.BadZipFile) as error:
+            tarfile.TarError, zipfile.BadZipFile, zlib.error) as error:
         print(f"Brand scan could not finish: {error}", file=sys.stderr)
         return 2
     for item in scanner.findings:
