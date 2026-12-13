@@ -278,6 +278,18 @@ fn provider_config_values(
                 .map(|supports_streaming| supports_streaming.to_string()),
         ),
     ];
+    if provider.selector == "nvidia_nim"
+        && provider.native_decision_streaming_for_model(model) == Some(true)
+    {
+        // Health evidence must describe the same transport the task would use.
+        // Other NVIDIA models keep their ordinary non-streaming revision.
+        let transport = if provider.nvidia_nim_streaming_opt_in(model) {
+            "sse"
+        } else {
+            "json"
+        };
+        values.push(("decision_transport", Some(transport.to_owned())));
+    }
     values.extend(provider.auth_fields.iter().map(|field| {
         let value = match effective_credential_value(
             std::env::var(field.name),
@@ -421,6 +433,38 @@ mod tests {
                 .map(|(_, value)| value.as_str());
             assert_eq!(streaming, Some(expected), "{selector}: {model}");
         }
+    }
+
+    #[test]
+    fn nvidia_probe_revision_does_not_share_health_between_transports() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _lock = lock_environment();
+        let credentials = CredentialStore::empty();
+        let provider = *provider_descriptor_by_selector("nvidia_nim").unwrap();
+        let model = "nvidia/nemotron-3.5-super-vl-120b-a12b";
+        let alternate = "nvidia/another-model";
+        let values =
+            |model| revision_references(&provider_config_values(provider, model, &credentials));
+        let before = {
+            let _flag = RestoreEnvironmentVariable::remove("REJENTT_NVIDIA_STREAM");
+            (values(model), values(alternate))
+        };
+        {
+            let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "true");
+            assert_ne!(
+                values(model),
+                before.0,
+                "each tested transport needs its own evidence"
+            );
+            assert_eq!(
+                values(alternate),
+                before.1,
+                "ineligible models do not switch transport"
+            );
+        }
+        let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "0");
+        assert_eq!(values(model), before.0);
     }
 
     #[test]

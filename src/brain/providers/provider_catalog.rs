@@ -98,6 +98,12 @@ impl ProviderDescriptor {
         }
     }
 
+    pub(crate) fn nvidia_nim_streaming_opt_in(self, model: &str) -> bool {
+        self.provider == ModelProvider::OpenAiCompatible(OpenAiCompatibleProvider::NvidiaNim)
+            && self.native_decision_streaming_for_model(model) == Some(true)
+            && super::stream_flag_enabled(std::env::var_os("REJENTT_NVIDIA_STREAM").as_deref())
+    }
+
     pub(crate) fn auth_field(self, role: AuthFieldRole) -> Option<&'static ProviderAuthField> {
         self.auth_fields.iter().find(|field| field.role == role)
     }

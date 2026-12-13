@@ -646,11 +646,13 @@ impl OpenAiCompatibleDecisionSource {
         let stream_flag = match provider {
             OpenAiCompatibleProvider::Groq => Some("REJENTT_GROQ_STREAM"),
             OpenAiCompatibleProvider::DeepSeek => Some("REJENTT_DEEPSEEK_STREAM"),
-            OpenAiCompatibleProvider::NvidiaNim => Some("REJENTT_NVIDIA_STREAM"),
             _ => None,
         };
+        let model = model.into();
         let native_streaming_enabled = stream_flag
-            .is_some_and(|name| super::stream_flag_enabled(std::env::var_os(name).as_deref()));
+            .is_some_and(|name| super::stream_flag_enabled(std::env::var_os(name).as_deref()))
+            || provider_descriptor(ModelProvider::OpenAiCompatible(provider))
+                .nvidia_nim_streaming_opt_in(&model);
         let mut source = Self::with_url_and_headers(
             model,
             provider,

@@ -369,7 +369,8 @@ configured profiles are non-streaming. The adapter requests final usage
 and returns an action only after one complete tool call,
 `finish_reason: "tool_calls"`, `[DONE]`, and clean EOF. It does not expose
 reasoning or incremental text and never retries a partial stream through
-the ordinary route. Local fixtures verify the contract; the authenticated
+the ordinary route. Setup health for this model is scoped to the transport
+actually tested. Local fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
 
 ### Read and replay saved task history (read-only)
