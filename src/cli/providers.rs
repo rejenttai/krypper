@@ -4,7 +4,7 @@ use crate::frontend::provider_directory::{self, ProviderConnectionMethod};
 use std::ffi::OsString;
 use std::io::{self, Write};
 
-pub(super) const USAGE: &str = "usage: rejentt providers [--provider ID] [--json]";
+pub(super) const USAGE: &str = "usage: rejentt providers [--provider ID | --search TEXT] [--json]";
 
 pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -> io::Result<i32> {
     if super::help::contains_help_before_terminator(args) {
@@ -22,11 +22,12 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
 
     let mut args = args.iter();
     let mut filter = None;
+    let mut search = None;
     let mut json = false;
     while let Some(arg) = args.next() {
         match arg.to_str() {
             Some("--json") if !json => json = true,
-            Some("--provider") if filter.is_none() => {
+            Some("--provider") if filter.is_none() && search.is_none() => {
                 filter = args
                     .next()
                     .and_then(|value| value.to_str())
@@ -37,6 +38,16 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
                         Some("providers"),
                         "--provider needs an ID",
                     );
+                }
+            }
+            Some("--search") if search.is_none() && filter.is_none() => {
+                search = args
+                    .next()
+                    .and_then(|value| value.to_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty() && !value.starts_with('-'));
+                if search.is_none() {
+                    return super::help::usage_error(err, Some("providers"), "--search needs text");
                 }
             }
             _ => {
@@ -59,6 +70,8 @@ pub(super) fn run(args: &[OsString], out: &mut dyn Write, err: &mut dyn Write) -
                 "provider is not in the shipped directory",
             );
         }
+    } else if let Some(query) = search {
+        entries.retain(|entry| entry.matches_search(query));
     }
     if json {
         serde_json::to_writer(&mut *out, &entries)?;
