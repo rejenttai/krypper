@@ -370,7 +370,10 @@ and returns an action only after one complete tool call,
 `finish_reason: "tool_calls"`, `[DONE]`, and clean EOF. It does not expose
 reasoning or incremental text and never retries a partial stream through
 the ordinary route. Setup health for this model is scoped to the transport
-actually tested. Local fixtures verify the contract; the authenticated
+actually tested. If the bounded evidence store no longer retains a fresh
+record for the selected transport, rerun the setup probe before relying on
+automatic routing; evidence from the other transport is not reused. Local
+fixtures verify the contract; the authenticated
 NVIDIA non-streaming smoke is not live verification of this opt-in.
 
 ### Read and replay saved task history (read-only)

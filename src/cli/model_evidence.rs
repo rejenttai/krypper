@@ -84,8 +84,16 @@ pub(super) fn configuration_revision_for_probe(
     model: &str,
     config_values: &[(&str, &str)],
 ) -> Result<String, ModelEvidenceError> {
-    let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
-    let key = load_or_create_revision_key(&paths.model_evidence_key)?;
+    let key = match read_revision_key(&paths.model_evidence_key)? {
+        Some(key) => key,
+        None => {
+            // Existing evidence can be evaluated on read-only settings.
+            // Serialize only key creation, rechecking once the lock is held.
+            let _settings =
+                lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
+            load_or_create_revision_key(&paths.model_evidence_key)?
+        }
+    };
     Ok(configuration_revision(&key, provider, model, config_values))
 }
 
@@ -316,6 +324,29 @@ mod tests {
         assert!(!fs::read_to_string(paths.model_evidence_key)
             .unwrap()
             .contains("test-secret-value"));
+    }
+
+    #[test]
+    fn existing_revision_key_remains_readable_without_a_usable_settings_lock() {
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let config = [("account", "fixture-account")];
+        let original =
+            configuration_revision_for_probe(&paths, "nvidia_nim", "fixture", &config).unwrap();
+        let lock_path = paths.model.with_file_name("provider-settings.lock");
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+
+        assert_eq!(
+            configuration_revision_for_probe(&paths, "nvidia_nim", "fixture", &config).unwrap(),
+            original
+        );
+        fs::remove_file(&paths.model_evidence_key).unwrap();
+        assert!(matches!(
+            configuration_revision_for_probe(&paths, "nvidia_nim", "fixture", &config),
+            Err(ModelEvidenceError::SettingsLock(_))
+        ));
+        assert!(!paths.model_evidence_key.exists());
     }
 
     #[test]
