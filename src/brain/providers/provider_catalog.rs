@@ -91,6 +91,9 @@ impl ProviderDescriptor {
             ModelProvider::OpenAiCompatible(OpenAiCompatibleProvider::DeepSeek) => {
                 (model == "deepseek-flash").then_some(true)
             }
+            ModelProvider::OpenAiCompatible(OpenAiCompatibleProvider::NvidiaNim) => {
+                (model == "nvidia/nemotron-3.5-super-vl-120b-a12b").then_some(true)
+            }
             _ => Some(true),
         }
     }
@@ -482,13 +485,13 @@ const BUILT_IN_PROVIDERS: &[ProviderDescriptor] = &[
         label: "NVIDIA NIM",
         setup_label: "NVIDIA NIM",
         protocol: DecisionProtocol::CompatibleChat,
-        native_decision_streaming: false,
+        native_decision_streaming: true,
         adapter_id: AdapterId::OPENAI_COMPATIBLE,
         endpoint: ProviderEndpoint::Fixed("https://integrate.api.nvidia.com/v1/chat/completions"),
         auth_fields: NVIDIA_NIM_KEY,
         catalog_provider_ids: &["nvidia"],
         help_note: Some(
-            "NVIDIA NIM uses non-streaming chat decisions; model support depends on the account.",
+            "NVIDIA NIM uses non-streaming decisions by default; experimental streaming is limited to Nemotron 3.5 Super VL.",
         ),
         postscript: &[],
     },

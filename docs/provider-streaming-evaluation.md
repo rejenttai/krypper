@@ -169,6 +169,23 @@ authenticated live compatibility remains unverified.
 **Sources:** [Chat Completions API](https://api-docs.deepseek.com/api/create-chat-completion/),
 [tool calls](https://api-docs.deepseek.com/guides/tool_calls/).
 
+### `nvidia_nim`
+
+**Evidence.** The hosted model's Chat Completions reference documents
+`text/event-stream` responses and `stream_options` for usage. The experimental
+built-in opt-in `REJENTT_NVIDIA_STREAM=1` (or `true`) is limited to
+`nvidia/nemotron-3.5-super-vl-120b-a12b`; the default and other models remain
+non-streaming. The adapter assembles exactly one validated tool call before
+returning it, requires the terminal marker and clean EOF, and never sends
+private reasoning or retries a partial response. It requests final usage,
+without enabling continuous usage, and publishes only the reported counts.
+
+**Verification.** Local synthetic fixtures exercise the HTTP request,
+fragmented tool arguments, terminal usage, and truncation. Hosted opt-in
+compatibility and incremental TUI text are not established.
+
+**Source:** [NVIDIA hosted model API](https://docs.api.nvidia.com/nim/reference/nvidia-nemotron-3_5-super-vl-120b-a12b-infer).
+
 ### `zai` (Z.AI)
 
 **Evidence.** Z.AI documents Chat Completions streaming via `stream: true` and

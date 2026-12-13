@@ -403,6 +403,9 @@ fn build_compatible_chat_request_with_retrieval_context_for_streaming(
         if let Some(fields) = request.as_object_mut() {
             fields.remove("parallel_tool_calls");
             fields.remove("n");
+            if streaming {
+                fields.insert("stream_options".into(), json!({"include_usage": true}));
+            }
         }
     }
     if streaming && provider == Some(OpenAiCompatibleProvider::DeepSeek) {
@@ -643,6 +646,7 @@ impl OpenAiCompatibleDecisionSource {
         let stream_flag = match provider {
             OpenAiCompatibleProvider::Groq => Some("REJENTT_GROQ_STREAM"),
             OpenAiCompatibleProvider::DeepSeek => Some("REJENTT_DEEPSEEK_STREAM"),
+            OpenAiCompatibleProvider::NvidiaNim => Some("REJENTT_NVIDIA_STREAM"),
             _ => None,
         };
         let native_streaming_enabled = stream_flag
@@ -840,6 +844,9 @@ impl OpenAiCompatibleDecisionSource {
             let mut assembled = match stream_provider {
                 OpenAiCompatibleProvider::DeepSeek => {
                     super::streaming::CompatibleStream::deepseek()
+                }
+                OpenAiCompatibleProvider::NvidiaNim => {
+                    super::streaming::CompatibleStream::nvidia_nim()
                 }
                 _ => super::streaming::CompatibleStream::default(),
             };

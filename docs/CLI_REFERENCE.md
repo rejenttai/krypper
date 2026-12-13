@@ -362,6 +362,16 @@ from the terminal choice and returns one validated action only after
 text preview and does not retry a partial stream through the ordinary route.
 Only local fixtures were run; live compatibility has not been verified.
 
+The experimental NVIDIA NIM opt-in, `REJENTT_NVIDIA_STREAM=1` (or `true`),
+applies only to the built-in Chat Completions route for
+`nvidia/nemotron-3.5-super-vl-120b-a12b`. The default, other models, and
+configured profiles are non-streaming. The adapter requests final usage
+and returns an action only after one complete tool call,
+`finish_reason: "tool_calls"`, `[DONE]`, and clean EOF. It does not expose
+reasoning or incremental text and never retries a partial stream through
+the ordinary route. Local fixtures verify the contract; the authenticated
+NVIDIA non-streaming smoke is not live verification of this opt-in.
+
 ### Read and replay saved task history (read-only)
 
 Run `rejentt task-history CHECKPOINT [--format snapshot|events] [--limit N]
