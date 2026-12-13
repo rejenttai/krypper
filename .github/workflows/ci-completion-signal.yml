@@ -8,7 +8,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.name == 'Audit' && 'audit' || 'ci' }}
+  group: ci-completion-signal-${{ github.event.workflow_run.head_sha }}-${{ github.event.workflow_run.event == 'push' && format('push-{0}-{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) || github.event.workflow_run.name == 'Audit' && 'audit' || 'ci' }}
   cancel-in-progress: false
 
 jobs:
@@ -61,21 +61,18 @@ jobs:
                   return "passed"
               return "failed" if conclusion in FAILURES else "not-passed"
 
-          def verdict(checks, head, post_merge=False):
-              # Main pushes expose the native Analyze job, not the separate
-              # PR-only CodeQL status. Consumers still verify push workflow runs.
-              required = set(CHECKS) - {"CodeQL"} if post_merge else set(CHECKS)
+          def verdict(checks, head):
               exact = {}
               for check in checks:
                   name = check["name"]
-                  if (check["head_sha"] == head and name in required
+                  if (check["head_sha"] == head and name in CHECKS
                           and check["app"]["slug"] == CHECKS[name]
                           and (name not in exact or check["id"] > exact[name]["id"])):
                       exact[name] = check
               if any(c["status"] == "completed" and c["conclusion"] in FAILURES
                      for c in exact.values()):
                   return "failed"
-              if (set(exact) == required and all(c["status"] == "completed"
+              if (set(exact) == set(CHECKS) and all(c["status"] == "completed"
                       for c in exact.values())):
                   return "passed" if all(c["conclusion"] == "success"
                                          for c in exact.values()) else "not-passed"
@@ -98,8 +95,11 @@ jobs:
               post_merge = run["event"] == "push"
               if post_merge:
                   expected_path = POST_MERGE_WORKFLOWS.get(run["name"])
+                  run_id, attempt = run.get("id"), run.get("run_attempt")
                   if (run.get("head_branch") != "main" or expected_path is None
-                          or run.get("path") != expected_path or run.get("status") != "completed"):
+                          or run.get("path") != expected_path or run.get("status") != "completed"
+                          or not run.get("conclusion") or type(run_id) is not int or run_id < 1
+                          or type(attempt) is not int or attempt < 1):
                       return
               elif run["event"] != "pull_request":
                   return
@@ -116,7 +116,16 @@ jobs:
               if len(matching) != 1:
                   return
               number = matching[0]
-              if run.get("name") == "Audit":
+              if post_merge:
+                  # Wake on each real push workflow attempt. A scheduled run
+                  # with overlapping check names cannot certify a push. Let the
+                  # receiver query the complete native push matrix separately.
+                  marker, label = "rejentt-post-merge-ci-signal:v1", "Post-merge CI"
+                  outcome = terminal_outcome(run["conclusion"])
+                  body = (f"<!-- {marker} {head} {run_id} {attempt} {outcome} -->\n"
+                          f"{label}: **{run['name']} {outcome}** for `{head[:7]}` "
+                          f"(workflow run {run_id}, attempt {attempt}).")
+              elif run.get("name") == "Audit":
                   # Audit is path-filtered. Report its own result without making
                   # an absent Audit a permanent blocker for unrelated PRs.
                   if (run.get("path") != ".github/workflows/audit.yml"
@@ -126,25 +135,23 @@ jobs:
                   marker, label = "rejentt-audit-signal:v1", "Audit"
                   outcome = terminal_outcome(run["conclusion"])
               else:
-                  marker, label = (
-                      ("rejentt-post-merge-ci-signal:v1", "Post-merge CI")
-                      if post_merge else ("rejentt-ci-signal:v1", "CI")
-                  )
+                  marker, label = "rejentt-ci-signal:v1", "CI"
                   # The CodeQL check can appear shortly after its workflow completes.
                   for attempt in range(5):
                       checks = call(f"/commits/{head}/check-runs?filter=latest&per_page=100")
                       if checks["total_count"] > 100:
                           return  # Do not use a partial or ambiguous result.
-                      outcome = verdict(checks["check_runs"], head, post_merge)
+                      outcome = verdict(checks["check_runs"], head)
                       if outcome:
                           break
                       if attempt < 4:
                           wait(8)
                   else:
                       return
-              body = (f"<!-- {marker} {head} {outcome} -->\n"
-                      f"{label}: **{outcome}** for `{head[:7]}`. "
-                      "See the Checks tab for details.")
+              if not post_merge:
+                  body = (f"<!-- {marker} {head} {outcome} -->\n"
+                          f"{label}: **{outcome}** for `{head[:7]}`. "
+                          "See the Checks tab for details.")
               path = f"/issues/{number}/comments"
               # The comment is a signal, not authority. Do not duplicate it.
               for page in range(1, 6):

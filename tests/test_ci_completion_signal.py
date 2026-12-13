@@ -110,39 +110,43 @@ class SignalTests(unittest.TestCase):
         self.assertEqual(self.send(payload, comments=[existing]), [])
 
 
-    def test_exact_main_merge_push_signals_on_the_closed_pr(self):
+    def test_exact_main_merge_push_signals_only_its_workflow_attempt(self):
         pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD,
               "head": {"repo": {"id": REPO}, "sha": "b" * 40}}
-        payload = event(event="push", head_branch="main", pull_requests=[{"number": 99}])
-        for conclusion, expected in (("success", "passed"), ("failure", "failed"),
-                                     ("cancelled", "not-passed")):
-            with self.subTest(conclusion=conclusion):
-                checks = [c for c in check_runs() if c["name"] != "CodeQL"]
-                checks[0]["conclusion"] = conclusion
-                body, = self.send(payload, checks, pr=pr, associated=[{"number": 9}])
+        existing = []
+        # A new terminal attempt generates a wake even when the verdict
+        # returns to its original value. Replays of the same attempt do not.
+        for attempt, (conclusion, expected) in enumerate((
+            ("success", "passed"), ("failure", "failed"), ("success", "passed"),
+            ("cancelled", "not-passed"),
+        ), 1):
+            with self.subTest(attempt=attempt):
+                payload = event("CodeQL", conclusion, event="push", head_branch="main",
+                                id=101, run_attempt=attempt, pull_requests=[{"number": 99}])
+                body, = self.send(payload, pr=pr, associated=[{"number": 9}], comments=existing)
                 self.assertEqual(
                     body.splitlines()[0],
-                    f"<!-- rejentt-post-merge-ci-signal:v1 {HEAD} {expected} -->",
+                    f"<!-- rejentt-post-merge-ci-signal:v1 {HEAD} 101 {attempt} {expected} -->",
                 )
+                existing.append({"user": {"login": "github-actions[bot]"}, "body": body})
                 self.assertEqual(self.send(
-                    payload, checks, pr=pr, associated=[{"number": 9}],
-                    comments=[{"user": {"login": "github-actions[bot]"}, "body": body}],
+                    payload, pr=pr, associated=[{"number": 9}], comments=existing,
                 ), [])
 
-    def test_post_merge_does_not_signal_until_exact_checks_are_terminal(self):
+    def test_scheduled_codeql_is_not_a_main_push_signal(self):
         pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}
-        checks = check_runs()
-        checks[0].update(status="in_progress", conclusion=None)
-        self.assertEqual(self.send(event(event="push", head_branch="main"), checks, pr=pr,
+        self.assertEqual(self.send(event("CodeQL", event="schedule", head_branch="main",
+                                         id=101, run_attempt=1), pr=pr,
                                    associated=[{"number": 9}]), [])
 
     def test_noncanonical_push_does_not_post_a_signal(self):
         pr = {**PR, "state": "closed", "merged": True, "merge_commit_sha": HEAD}
         for fields in ({"head_branch": "topic"}, {"path": ".github/workflows/unrelated.yml"},
-                       {"head_repository": {"id": 2}}, {"status": "in_progress"}):
+                       {"head_repository": {"id": 2}}, {"status": "in_progress"},
+                       {"id": 0}, {"run_attempt": False}):
             with self.subTest(fields=fields):
                 self.assertEqual(self.send(event(**{
-                    "event": "push", "head_branch": "main", **fields,
+                    "event": "push", "head_branch": "main", "id": 101, "run_attempt": 1, **fields,
                 }), check_runs(), pr=pr, associated=[{"number": 9}]), [])
         for association, candidate in (
             ([], pr), ([{"number": 9}], PR),
@@ -151,7 +155,7 @@ class SignalTests(unittest.TestCase):
             ([{"number": 9}], {**pr, "head": {"repo": {"id": 2}, "sha": HEAD}}),
         ):
             with self.subTest(association=association, candidate=candidate):
-                self.assertEqual(self.send(event(event="push", head_branch="main"), check_runs(),
+                self.assertEqual(self.send(event(event="push", head_branch="main", id=101, run_attempt=1), check_runs(),
                                            pr=candidate, associated=association), [])
 
 
