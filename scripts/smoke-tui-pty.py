@@ -2047,6 +2047,32 @@ def smoke_follow_launcher(binary, cli, *, detach_key=b"\x1b", hangup=False, prov
     replies = [None if provider_error else ("complete_task", {"result": "fixture completed"})]
     with tempfile.TemporaryDirectory() as directory, OllamaFixture(replies) as model:
         root = Path(directory)
+        viewer_exit = root / "viewer-exit"
+        launcher = [sys.executable, "-B", str(script)]
+        if detach_key == b"\x03":
+            # Observe the real viewer from its direct parent without wrapping
+            # the viewer or changing which process owns terminal cleanup.
+            probe = """
+import pathlib, runpy, subprocess, sys, threading
+
+destination = pathlib.Path(sys.argv.pop(1))
+sys.argv.pop(0)
+
+def record_viewer_exit(process):
+    pending = destination.with_suffix(".pending")
+    pending.write_text(str(process.wait()), encoding="ascii")
+    pending.replace(destination)
+
+class ObservedChild(subprocess.Popen):
+    def __init__(self, command, *args, **kwargs):
+        super().__init__(command, *args, **kwargs)
+        if command[1:2] == ["--take-terminal"]:
+            threading.Thread(target=record_viewer_exit, args=(self,), daemon=True).start()
+
+subprocess.Popen = ObservedChild
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+            launcher = [sys.executable, "-B", "-c", probe, str(viewer_exit), str(script)]
         work = root / "work"
         work.mkdir()
         config = root / "rejentt"
@@ -2063,7 +2089,7 @@ def smoke_follow_launcher(binary, cli, *, detach_key=b"\x1b", hangup=False, prov
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 9, 32, 0, 0))
             process = subprocess.Popen(
-                [sys.executable, "-B", str(script), "--cli", str(cli), "--tui", str(binary),
+                [*launcher, "--cli", str(cli), "--tui", str(binary),
                  "--provider", "tui-fixture", "--model", "fixture-model", "--workspace",
                  str(work), "--goal", "Complete the fixture", "--max-actions", "1"],
                 stdin=slave, stdout=slave,
@@ -2099,6 +2125,12 @@ def smoke_follow_launcher(binary, cli, *, detach_key=b"\x1b", hangup=False, prov
             else:
                 os.write(master, detach_key)
                 wait_for(master, b"\x1b[?1049l")
+                if detach_key == b"\x03":
+                    deadline = time.monotonic() + 5
+                    while not viewer_exit.exists() and process.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if not viewer_exit.exists() or viewer_exit.read_text(encoding="ascii") != "130":
+                        raise RuntimeError("viewer did not exit with Ctrl+C before the provider reply")
                 if process.poll() is not None or termios.tcgetattr(slave) != original:
                     raise RuntimeError("launcher did not preserve the detached task or terminal")
                 # Release the fixture only after the viewer has detached and
