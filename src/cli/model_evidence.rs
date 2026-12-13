@@ -1,8 +1,9 @@
 //! Per-user persistence for explicit provider probes and runtime capability evidence.
 
 use super::settings::{
-    ensure_private_permissions_with_source, open_private_file, persist_private_file,
-    PrivateFileWriteError, PrivatePermissionsError, UserSettingsPaths,
+    ensure_private_permissions_with_source, lock_provider_settings, open_private_file,
+    persist_private_file, CredentialStoreError, PrivateFileWriteError, PrivatePermissionsError,
+    UserSettingsPaths,
 };
 use crate::brain::capability_evidence::{
     configuration_revision, new_configuration_revision_key, now_unix_secs, CapabilityFreshness,
@@ -21,6 +22,7 @@ pub(super) enum ModelEvidenceError {
     NotRegularFile(PathBuf),
     Permissions(PrivatePermissionsError),
     TooLarge,
+    SettingsLock(CredentialStoreError),
     InvalidDocument,
     InvalidRecord,
     Encode,
@@ -47,6 +49,7 @@ impl fmt::Display for ModelEvidenceError {
             ),
             Self::Permissions(source) => fmt::Display::fmt(source, formatter),
             Self::TooLarge => formatter.write_str("provider evidence exceeds its storage limit"),
+            Self::SettingsLock(source) => fmt::Display::fmt(source, formatter),
             Self::InvalidDocument => formatter
                 .write_str("provider evidence is invalid JSON or has an unsupported version"),
             Self::InvalidRecord => formatter.write_str("provider evidence is invalid"),
@@ -67,6 +70,7 @@ impl std::error::Error for ModelEvidenceError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::FileIo(_, _, source) | Self::KeyIo(source) => Some(source),
+            Self::SettingsLock(source) => Some(source),
             Self::Permissions(source) | Self::KeyPermissions(source) => Some(source),
             Self::Write(source) | Self::CreateKey(source) => Some(source),
             _ => None,
@@ -80,6 +84,7 @@ pub(super) fn configuration_revision_for_probe(
     model: &str,
     config_values: &[(&str, &str)],
 ) -> Result<String, ModelEvidenceError> {
+    let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
     let key = load_or_create_revision_key(&paths.model_evidence_key)?;
     Ok(configuration_revision(&key, provider, model, config_values))
 }
@@ -95,9 +100,13 @@ pub(super) fn existing_configuration_revision_for_probe(
 }
 
 pub(super) fn record_probe(
-    path: &Path,
+    paths: &UserSettingsPaths,
     record: ProviderEvidenceRecord,
 ) -> Result<CapabilityFreshness, ModelEvidenceError> {
+    // Serialize the whole read/modify/write against another probe or reset.
+    // This is acquired only after the network request has completed.
+    let _settings = lock_provider_settings(paths).map_err(ModelEvidenceError::SettingsLock)?;
+    let path = &paths.model_evidence;
     let mut store = load(path)?;
     let provider = record.provider.clone();
     let model = record.model.clone();
@@ -310,6 +319,67 @@ mod tests {
     }
 
     #[test]
+    fn probe_writes_wait_for_settings_lock_and_keep_both_revisions() {
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        use std::time::Duration;
+
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let settings = lock_provider_settings(&paths).unwrap();
+        let (ready_tx, ready_rx) = channel();
+        let (done_tx, done_rx) = channel();
+        std::thread::scope(|scope| {
+            for mode in ["json", "sse"] {
+                let paths = &paths;
+                let ready = ready_tx.clone();
+                let done = done_tx.clone();
+                scope.spawn(move || {
+                    let record = ProviderEvidenceRecord::new(
+                        "nvidia_nim",
+                        "nvidia/fixture-model",
+                        &if mode == "json" {
+                            "a".repeat(64)
+                        } else {
+                            "b".repeat(64)
+                        },
+                        ProviderEvidenceObservation {
+                            observed_at_unix_secs: 100,
+                            health: EvidenceHealth::Healthy,
+                            latency_ms: 1,
+                            rate_limit_status: None,
+                            retry_after_secs: None,
+                            failure_code: None,
+                            usage: None,
+                        },
+                    )
+                    .unwrap();
+                    ready.send(()).unwrap();
+                    done.send(record_probe(paths, record)).unwrap();
+                });
+            }
+            for _ in 0..2 {
+                ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            let while_locked = done_rx.recv_timeout(Duration::from_millis(50));
+            drop(settings);
+            assert!(matches!(while_locked, Err(RecvTimeoutError::Timeout)));
+            for _ in 0..2 {
+                done_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+            }
+        });
+        let mut revisions = records(&paths.model_evidence)
+            .unwrap()
+            .into_iter()
+            .map(|record| record.configuration_revision)
+            .collect::<Vec<_>>();
+        revisions.sort_unstable();
+        assert_eq!(revisions, ["a".repeat(64), "b".repeat(64)]);
+    }
+
+    #[test]
     fn evidence_file_round_trips_only_the_allowlisted_record_fields() {
         let directory = TempDir::new();
         let paths = paths(&directory);
@@ -341,7 +411,7 @@ mod tests {
             },
         )
         .unwrap();
-        record_probe(&paths.model_evidence, record).unwrap();
+        record_probe(&paths, record).unwrap();
         let bytes = fs::read(&paths.model_evidence).unwrap();
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(!text.contains("test-secret-value"));
@@ -376,7 +446,7 @@ mod tests {
             },
         )
         .unwrap();
-        record_probe(&paths.model_evidence, record).unwrap();
+        record_probe(&paths, record).unwrap();
         assert_eq!(
             fs::metadata(&paths.model_evidence_key)
                 .unwrap()

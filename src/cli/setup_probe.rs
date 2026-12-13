@@ -163,7 +163,7 @@ pub(super) fn test_connection(
         .map_err(io::Error::other)?;
     let decision_verified = assess_required_capability(true, record.decision_request_fact())
         == RequiredCapabilityResult::Supported;
-    let persisted = record_probe(&paths.model_evidence, record);
+    let persisted = record_probe(paths, record);
     let readiness = persisted.as_ref().ok().map(|freshness| {
         resolve_provider_readiness(
             discoverable,
@@ -273,23 +273,17 @@ fn provider_config_values(
         ("endpoint_policy", Some(format!("{:?}", provider.endpoint))),
         (
             "native_decision_streaming",
-            provider
-                .native_decision_streaming_for_model(model)
-                .map(|supports_streaming| supports_streaming.to_string()),
+            if provider.selector == "nvidia_nim" {
+                // Preserve the legacy false value for every unchanged JSON
+                // route and distinguish only the effective opt-in SSE route.
+                Some(provider.nvidia_nim_streaming_opt_in(model).to_string())
+            } else {
+                provider
+                    .native_decision_streaming_for_model(model)
+                    .map(|supports_streaming| supports_streaming.to_string())
+            },
         ),
     ];
-    if provider.selector == "nvidia_nim"
-        && provider.native_decision_streaming_for_model(model) == Some(true)
-    {
-        // Health evidence must describe the same transport the task would use.
-        // Other NVIDIA models keep their ordinary non-streaming revision.
-        let transport = if provider.nvidia_nim_streaming_opt_in(model) {
-            "sse"
-        } else {
-            "json"
-        };
-        values.push(("decision_transport", Some(transport.to_owned())));
-    }
     values.extend(provider.auth_fields.iter().map(|field| {
         let value = match effective_credential_value(
             std::env::var(field.name),
@@ -448,7 +442,17 @@ mod tests {
             |model| revision_references(&provider_config_values(provider, model, &credentials));
         let before = {
             let _flag = RestoreEnvironmentVariable::remove("REJENTT_NVIDIA_STREAM");
-            (values(model), values(alternate))
+            let json = values(model);
+            assert_eq!(json, values(alternate));
+            assert!(json
+                .iter()
+                .any(|(name, value)| *name == "native_decision_streaming" && value == "set:false"));
+            assert_eq!(
+                json.len(),
+                3 + provider.auth_fields.len(),
+                "do not add fields to the legacy JSON revision"
+            );
+            (json, values(alternate))
         };
         {
             let _flag = RestoreEnvironmentVariable::set("REJENTT_NVIDIA_STREAM", "true");

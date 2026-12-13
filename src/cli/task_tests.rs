@@ -1626,7 +1626,7 @@ fn run_automatic_fallback_stream_fixture() {
             CapabilityProvenance::Verified,
         )
         .expect("record a verified decision request");
-    super::super::model_evidence::record_probe(&paths.model_evidence, evidence)
+    super::super::model_evidence::record_probe(&paths, evidence)
         .expect("persist temporary successful probe evidence");
 
     let workspace = TempWorkspace::new();
