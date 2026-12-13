@@ -152,6 +152,10 @@ or PATH, perform upgrades, or run the installed binaries. No public package is
 published. The Ubuntu rehearsal exercises this installation into a disposable
 directory before trying the Quickstart task.
 
+A new binary directory does not create separate Linux sandbox runtime state.
+Before first using Rejentt's contained execution, use an unprivileged account
+with clean runtime state. See the [sandbox readiness and recovery guidance](process-execution-safety.md).
+
 ## Verify a local macOS or Windows test ZIP without installing it
 
 The native CI smoke uses this check on the ZIP it just built. If you already
