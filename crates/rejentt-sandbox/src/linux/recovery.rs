@@ -16,16 +16,12 @@ static ACTIVE: Mutex<()> = Mutex::new(());
 static UNCERTAIN_CLEANUP: AtomicBool = AtomicBool::new(false);
 
 const CURRENT_LEASE_NAME: &str = "rejentt-offline-cargo.lock";
-const LEGACY_LEASE_NAME: &str = "krypper-offline-cargo.lock";
 const CURRENT_RECEIPT_NAME: &str = "rejentt-offline-cargo.receipt";
-const LEGACY_RECEIPT_NAME: &str = "krypper-offline-cargo.receipt";
 
 // One host-wide lease survives caller crashes. A later process must establish that the
 // previous unit and its cgroup are empty before it may run another profile.
 pub(super) struct HostLease {
-    // Keep both leases open: older processes use only LEGACY_LEASE_NAME, while
-    // current processes acquire both names in a fixed order during the cutover.
-    _locks: Vec<File>,
+    _lock: File,
     receipt: PathBuf,
 }
 
@@ -66,27 +62,16 @@ impl HostLease {
                 "untrusted runtime directory",
             )));
         }
-        // Acquire old then new, consistently across all current processes. An
-        // outgoing process holds the old name, so it blocks this process before
-        // any cleanup receipt can be inspected or a new run can be admitted.
-        let locks = acquire_lease_files(directory, uid)?;
         let lease = Self {
-            _locks: locks,
+            _lock: acquire_lease_file(directory, uid)?,
             receipt: directory.join(CURRENT_RECEIPT_NAME),
         };
-        // Retire the compatibility record last, including during recovery.
-        for receipt in [
-            directory.join(CURRENT_RECEIPT_NAME),
-            directory.join(LEGACY_RECEIPT_NAME),
-        ] {
-            lease.recover_previous_at(&receipt, &query_state)?;
-        }
+        lease.recover_previous(&query_state)?;
         Ok(lease)
     }
 
-    fn recover_previous_at(
+    fn recover_previous(
         &self,
-        receipt_path: &Path,
         query_state: &impl Fn(&str) -> io::Result<String>,
     ) -> Result<(), HostLeaseError> {
         let uid = effective_uid();
@@ -94,7 +79,7 @@ impl HostLease {
         let receipt = match OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(receipt_path)
+            .open(&self.receipt)
         {
             Ok(mut receipt) => {
                 let metadata = receipt
@@ -164,25 +149,17 @@ impl HostLease {
             }
         }
         drop(receipt);
-        clear_receipt_at(receipt_path).map_err(HostLeaseError::CleanupUnconfirmed)
+        clear_receipt_at(&self.receipt).map_err(HostLeaseError::CleanupUnconfirmed)
     }
     pub(super) fn record(&mut self, text: &str) -> io::Result<()> {
         if text.is_empty() {
             return Err(io::Error::other("cleanup receipt cannot be empty"));
         }
-        // Publish the compatibility copy first. Previous readers reject the
-        // current unit name and hold until a current reader verifies cleanup.
-        // Independent files preserve the single-link invariant of both readers.
-        record_at(
-            &receipt_parent(&self.receipt)?.join(LEGACY_RECEIPT_NAME),
-            text,
-        )?;
         record_at(&self.receipt, text)
     }
 
     pub(super) fn clear_receipt(&mut self) -> io::Result<()> {
-        clear_receipt_at(&self.receipt)?;
-        clear_receipt_at(&receipt_parent(&self.receipt)?.join(LEGACY_RECEIPT_NAME))
+        clear_receipt_at(&self.receipt)
     }
 }
 
@@ -207,39 +184,34 @@ fn record_at(receipt: &Path, text: &str) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
-fn acquire_lease_files(directory: &Path, uid: u32) -> Result<Vec<File>, HostLeaseError> {
-    [LEGACY_LEASE_NAME, CURRENT_LEASE_NAME]
-        .into_iter()
-        .map(|name| {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .mode(0o600)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-                .open(directory.join(name))
-                .map_err(HostLeaseError::Unavailable)?;
-            let metadata = file.metadata().map_err(HostLeaseError::Unavailable)?;
-            if !metadata.is_file()
-                || metadata.uid() != uid
-                || metadata.nlink() != 1
-                || metadata.len() > 4096
-            {
-                return Err(HostLeaseError::Unavailable(io::Error::other(
-                    "untrusted execution lease",
-                )));
-            }
-            // SAFETY: `file` owns a live descriptor for the duration of the call, and `flock`
-            // takes only that descriptor and an integer operation.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Err(HostLeaseError::Unavailable(io::Error::other(
-                    "another offline profile is active",
-                )));
-            }
-            Ok(file)
-        })
-        .collect()
+fn acquire_lease_file(directory: &Path, uid: u32) -> Result<File, HostLeaseError> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(directory.join(CURRENT_LEASE_NAME))
+        .map_err(HostLeaseError::Unavailable)?;
+    let metadata = file.metadata().map_err(HostLeaseError::Unavailable)?;
+    if !metadata.is_file()
+        || metadata.uid() != uid
+        || metadata.nlink() != 1
+        || metadata.len() > 4096
+    {
+        return Err(HostLeaseError::Unavailable(io::Error::other(
+            "untrusted execution lease",
+        )));
+    }
+    // SAFETY: `file` owns a live descriptor for the duration of the call, and `flock`
+    // takes only that descriptor and an integer operation.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(HostLeaseError::Unavailable(io::Error::other(
+            "another offline profile is active",
+        )));
+    }
+    Ok(file)
 }
 
 fn clear_receipt_at(receipt: &Path) -> io::Result<()> {
@@ -253,11 +225,9 @@ fn clear_receipt_at(receipt: &Path) -> io::Result<()> {
 }
 
 fn is_managed_unit_name(unit: &str) -> bool {
-    ["rejentt-test-", "krypper-test-"]
-        .into_iter()
-        .filter_map(|prefix| unit.strip_prefix(prefix))
-        .filter_map(|name| name.strip_suffix(".service"))
-        .any(|id| Uuid::parse_str(id).is_ok())
+    unit.strip_prefix("rejentt-test-")
+        .and_then(|name| name.strip_suffix(".service"))
+        .is_some_and(|id| Uuid::parse_str(id).is_ok())
 }
 
 fn receipt_parent(receipt: &Path) -> io::Result<&Path> {
@@ -334,7 +304,7 @@ mod path_invariant_tests {
     #[test]
     fn clearing_rejects_a_receipt_without_a_parent_instead_of_panicking() {
         let mut lease = HostLease {
-            _locks: vec![std::fs::File::open("/dev/null").expect("open inert lock fixture")],
+            _lock: std::fs::File::open("/dev/null").expect("open inert lock fixture"),
             receipt: PathBuf::new(),
         };
 
@@ -344,7 +314,7 @@ mod path_invariant_tests {
     #[test]
     fn recording_rejects_empty_receipt_content() {
         let mut lease = HostLease {
-            _locks: vec![std::fs::File::open("/dev/null").expect("open inert lock fixture")],
+            _lock: std::fs::File::open("/dev/null").expect("open inert lock fixture"),
             receipt: PathBuf::new(),
         };
 
@@ -355,8 +325,9 @@ mod path_invariant_tests {
 #[cfg(test)]
 mod recovery_state_tests {
     use super::{
-        acquire_lease_files, is_managed_unit_name, parse_previous_unit_state, try_lock,
-        ActiveLockError, HostLeaseError, PreviousUnitState, LEGACY_LEASE_NAME, LEGACY_RECEIPT_NAME,
+        acquire_lease_file, is_managed_unit_name, parse_previous_unit_state, try_lock,
+        ActiveLockError, HostLeaseError, PreviousUnitState, CURRENT_LEASE_NAME,
+        CURRENT_RECEIPT_NAME,
     };
     use std::fs;
     use std::os::fd::AsRawFd;
@@ -385,7 +356,7 @@ mod recovery_state_tests {
     }
 
     #[test]
-    fn acquiring_current_lease_contends_with_the_previous_identity_lock() {
+    fn acquiring_lease_contends_with_an_existing_lock() {
         let directory = TempDirectory::new();
         let uid = unsafe { libc::geteuid() };
         let previous_lock = fs::OpenOptions::new()
@@ -394,7 +365,7 @@ mod recovery_state_tests {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .open(directory.path().join(LEGACY_LEASE_NAME))
+            .open(directory.path().join(CURRENT_LEASE_NAME))
             .unwrap();
         assert_eq!(previous_lock.metadata().unwrap().uid(), uid);
         // SAFETY: the descriptor remains owned by `previous_lock` while locked.
@@ -404,23 +375,29 @@ mod recovery_state_tests {
         );
 
         assert!(matches!(
-            acquire_lease_files(directory.path(), uid),
+            acquire_lease_file(directory.path(), uid),
             Err(HostLeaseError::Unavailable(_))
         ));
     }
 
     #[test]
-    fn clean_first_current_lease_acquires_both_names() {
+    fn clean_first_lease_creates_only_the_canonical_lock() {
         let directory = TempDirectory::new();
         let uid = unsafe { libc::geteuid() };
-        let locks = acquire_lease_files(directory.path(), uid).unwrap();
-        assert_eq!(locks.len(), 2);
+        let lock = acquire_lease_file(directory.path(), uid).unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 1);
+        assert_eq!(
+            lock.metadata().unwrap().ino(),
+            fs::metadata(directory.path().join("rejentt-offline-cargo.lock"))
+                .unwrap()
+                .ino()
+        );
     }
 
     #[test]
-    fn previous_identity_receipt_names_are_validated_without_being_ignored() {
+    fn invalid_receipt_unit_blocks_recovery() {
         let directory = TempDirectory::new();
-        let receipt = directory.path().join(LEGACY_RECEIPT_NAME);
+        let receipt = directory.path().join(CURRENT_RECEIPT_NAME);
         fs::write(&receipt, "untrusted-unit\n").unwrap();
         let metadata = fs::metadata(&receipt).unwrap();
         assert_eq!(metadata.uid(), unsafe { libc::geteuid() });
@@ -433,10 +410,9 @@ mod recovery_state_tests {
     }
 
     #[test]
-    fn current_lease_keeps_both_recovery_records_until_confirmed_cleanup() {
+    fn lease_keeps_one_recovery_record_until_confirmed_cleanup() {
         let directory = TempDirectory::new();
-        let current = directory.path().join(super::CURRENT_RECEIPT_NAME);
-        let previous = directory.path().join(LEGACY_RECEIPT_NAME);
+        let current = directory.path().join("rejentt-offline-cargo.receipt");
         let unit = format!("rejentt-test-{}.service", uuid::Uuid::new_v4().simple());
         let mut lease = super::HostLease::acquire_in(directory.path(), |_| unreachable!()).unwrap();
         for record in [
@@ -444,14 +420,12 @@ mod recovery_state_tests {
             format!("{unit}\n/sys/fs/cgroup/{unit}\n"),
         ] {
             lease.record(&record).unwrap();
-            for path in [&current, &previous] {
-                assert_eq!(fs::read_to_string(path).unwrap(), record);
-                assert_eq!(fs::metadata(path).unwrap().nlink(), 1);
-            }
+            assert_eq!(fs::read_to_string(&current).unwrap(), record);
+            assert_eq!(fs::metadata(&current).unwrap().nlink(), 1);
+            assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 2);
         }
         lease.clear_receipt().unwrap();
         assert!(!current.try_exists().unwrap());
-        assert!(!previous.try_exists().unwrap());
     }
 
     #[test]
@@ -459,8 +433,8 @@ mod recovery_state_tests {
         use std::time::{Duration, Instant};
 
         let directory = TempDirectory::new();
-        let receipt = directory.path().join(LEGACY_RECEIPT_NAME);
-        let unit = format!("krypper-test-{}.service", uuid::Uuid::new_v4());
+        let receipt = directory.path().join(CURRENT_RECEIPT_NAME);
+        let unit = format!("rejentt-test-{}.service", uuid::Uuid::new_v4());
         let contents = format!("{unit}\n");
         fs::write(&receipt, &contents).unwrap();
 
@@ -510,13 +484,12 @@ mod recovery_state_tests {
     }
 
     #[test]
-    fn old_and_current_managed_unit_names_are_accepted_but_unknown_names_are_not() {
+    fn only_managed_unit_names_are_accepted() {
         let id = uuid::Uuid::new_v4();
-        assert!(is_managed_unit_name(&format!("krypper-test-{id}.service")));
         assert!(is_managed_unit_name(&format!("rejentt-test-{id}.service")));
         assert!(!is_managed_unit_name(&format!("other-test-{id}.service")));
-        assert!(!is_managed_unit_name("krypper-test-not-a-uuid.service"));
-        assert!(!is_managed_unit_name("krypper-test-000.service"));
+        assert!(!is_managed_unit_name("rejentt-test-not-a-uuid.service"));
+        assert!(!is_managed_unit_name("rejentt-test-000.service"));
     }
 
     #[test]
