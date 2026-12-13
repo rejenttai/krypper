@@ -90,14 +90,13 @@ class ModelRoutingEvaluationTests(unittest.TestCase):
             self.assertFalse((destination / "credentials.json").exists())
             self.assertFalse((destination / "provider-profiles.json").exists())
 
-    def test_evaluation_children_ignore_current_and_previous_config_overrides(self):
-        for legacy in ("/host/config.toml", "relative.toml"):
-            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as temporary:
+    def test_evaluation_children_ignore_host_config_override(self):
+        for override in ("/host/config.toml", "relative.toml"):
+            with self.subTest(override=override), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 settings = root / "isolated"
                 base = {
-                    "KRYPPER_CONFIG": legacy,
-                    "REJENTT_CONFIG": "/host/current.toml",
+                    "REJENTT_CONFIG": override,
                     "PATH": "/bin",
                 }
                 original = base.copy()
@@ -107,7 +106,6 @@ class ModelRoutingEvaluationTests(unittest.TestCase):
                     base, root / "empty", settings, "cloudflare", "@cf/model", "automatic"
                 )
                 for child in (offline, provider, arm):
-                    self.assertNotIn("KRYPPER_CONFIG", child)
                     self.assertNotIn("REJENTT_CONFIG", child)
                     self.assertEqual(child["PATH"], "/bin")
                 self.assertEqual(base, original)

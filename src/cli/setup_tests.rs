@@ -529,8 +529,8 @@ fn setup_status_preserves_writer_errors() {
 }
 
 #[test]
-fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
-    use crate::cli::credential_vault::{defer_next_cleanup_for, CredentialsEnvelope};
+fn nvidia_setup_rejects_unavailable_keys_before_collection_and_at_commit() {
+    use crate::cli::credential_vault::{fail_next_retrieval_for, CredentialsEnvelope};
 
     for (shared, at_commit) in [(true, false), (false, false), (true, true), (false, true)] {
         let directory = crate::test_support::TempDir::new();
@@ -549,7 +549,7 @@ fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
         let envelope =
             CredentialsEnvelope::parse(if shared { &before } else { &nim_before }).unwrap();
         if !at_commit {
-            defer_next_cleanup_for(envelope.key_reference());
+            fail_next_retrieval_for(envelope.key_reference());
         }
 
         let mut input =
@@ -564,7 +564,7 @@ fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
             |_, _, _, selected| {
                 collected = true;
                 selected.insert(NVIDIA_NIM_API_KEY, "synthetic-replacement".to_owned());
-                defer_next_cleanup_for(envelope.key_reference());
+                fail_next_retrieval_for(envelope.key_reference());
                 Ok(())
             },
         )
@@ -601,7 +601,7 @@ fn nvidia_setup_refuses_deferred_snapshots_before_collection_and_at_commit() {
 
 #[test]
 fn combined_nvidia_setup_checks_isolated_rotation_before_shared_migration() {
-    use crate::cli::credential_vault::{defer_next_cleanup_for, CredentialsEnvelope};
+    use crate::cli::credential_vault::{fail_next_retrieval_for, CredentialsEnvelope};
     let directory = crate::test_support::TempDir::new();
     let paths = settings_paths(&directory);
     let isolated = paths.nvidia_nim_credentials();
@@ -626,7 +626,7 @@ fn combined_nvidia_setup_checks_isolated_rotation_before_shared_migration() {
             |_, _, _, selected| {
                 selected.insert(NVIDIA_NIM_API_KEY, "synthetic-updated".to_owned());
                 if outage {
-                    defer_next_cleanup_for(envelope.key_reference());
+                    fail_next_retrieval_for(envelope.key_reference());
                 }
                 Ok(())
             },

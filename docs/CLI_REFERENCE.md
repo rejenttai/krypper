@@ -999,15 +999,11 @@ prompt in `rejentt setup`; replacement is atomic, while old backups and
 filesystem snapshots are outside Rejentt's control. Credentials are never
 written to the project workspace, printed, or logged.
 
-After the current vault key and encrypted file are in place, a temporary
-failure to remove the previous key copy does not block access. The old copy
-may remain until a later read completes cleanup. Credentials loaded while
-cleanup is deferred are read-only. NVIDIA NIM setup also requires the shared
-store to be writable, even though its key is saved separately.
-Once the vault recovers, run `rejentt setup`
-again to reload them before saving. An outage during a write can still require
-transaction recovery when the vault is available again. Explicit credential
-removal and reset still require deletion from both vault namespaces.
+Rejentt uses the `com.rejentt.credential-vault` service for vault keys.
+Rotation and reset require access to the relevant keys. If a write is
+interrupted, retry after the vault becomes available so Rejentt can recover
+the transaction. NVIDIA NIM setup rechecks the shared credentials before
+committing its separate provider settings.
 
 When NVIDIA setup also migrates an approved plaintext store, Rejentt checks
 the isolated save before replacing the shared file. The two stores commit
@@ -1103,13 +1099,6 @@ environment, or save a value under that exact name in the separate per-user
 `credentials.json`. Environment values override saved values. The profile
 file stores only the fixed credential reference; it cannot define headers,
 authentication schemes, aliases, endpoint templates, or code.
-
-When upgrading a launcher, rename the selected profile's environment variable
-from `KRYPPER_PROVIDER_MY_WORKER_API_KEY` to `REJENTT_PROVIDER_MY_WORKER_API_KEY`.
-The retired name is never used for authentication. If only that name is set,
-selection stops rather than silently switching to a saved account. Remove the
-retired variable to intentionally use saved credentials, or set the current
-variable to keep an explicit launcher override.
 
 Select a profile explicitly with `--provider my-worker` and a model. A saved
 `provider = "my-worker"` default in the existing model configuration is also

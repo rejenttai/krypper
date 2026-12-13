@@ -165,15 +165,13 @@ fn task_cli_uses_per_user_profiles_env_precedence_and_no_config_selection() {
 }
 
 #[test]
-fn retired_profile_override_cannot_silently_select_a_saved_account() {
+fn profile_uses_only_its_own_override_or_explicitly_enabled_saved_credentials() {
     let _lock = lock_environment();
     let home = TempDir::new();
     let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
     let _config = RestoreEnvironmentVariable::remove("REJENTT_CONFIG");
     let current = "REJENTT_PROVIDER_TEST_WORKER_API_KEY";
-    let retired = "KRYPPER_PROVIDER_TEST_WORKER_API_KEY";
     let _current = RestoreEnvironmentVariable::remove(current);
-    let _retired = RestoreEnvironmentVariable::remove(retired);
     let settings = home.path().join("rejentt");
     add_profile(
         &settings.join("provider-profiles.json"),
@@ -200,16 +198,9 @@ fn retired_profile_override_cannot_silently_select_a_saved_account() {
             use_saved,
         )
     };
-    let _other = RestoreEnvironmentVariable::set("KRYPPER_PROVIDER_OTHER_API_KEY", "fixture");
+    let _other = RestoreEnvironmentVariable::set("REJENTT_PROVIDER_OTHER_API_KEY", "fixture");
     assert!(prepare(true).is_ok());
     assert!(prepare(false).is_err());
-    let _old = RestoreEnvironmentVariable::set(retired, "fixture-launcher");
-    for use_saved in [true, false] {
-        assert!(matches!(
-            prepare(use_saved),
-            Err("rename the selected profile's launcher variable from KRYPPER_PROVIDER_ to REJENTT_PROVIDER_ or unset it to use saved settings")
-        ));
-    }
     let _new = RestoreEnvironmentVariable::set(current, "fixture-current");
     assert!(prepare(false).is_ok());
     assert!(prepare(true).is_ok());
