@@ -331,16 +331,6 @@ pub(super) fn selected_profile(
         .protocol
         .has_api_key()
         .then(|| credential_name(&profile.id));
-    if let Some(current) = &name {
-        // Detect a stale launcher before readiness or dispatch can fall back
-        // to a different saved account. Never use the retired value for auth.
-        if std::env::var_os(current).is_none()
-            && std::env::var_os(current.replacen("REJENTT_PROVIDER_", "KRYPPER_PROVIDER_", 1))
-                .is_some()
-        {
-            return Err("rename the selected profile's launcher variable from KRYPPER_PROVIDER_ to REJENTT_PROVIDER_ or unset it to use saved settings");
-        }
-    }
     Ok((profile.protocol.decision_protocol(), endpoint, name))
 }
 

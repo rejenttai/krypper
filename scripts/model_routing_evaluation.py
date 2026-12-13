@@ -75,10 +75,9 @@ ROUTE_LINE = re.compile(
 
 
 def _isolated_environment(base: dict[str, str] | None) -> dict[str, str]:
-    # Setup and task can migrate an inherited legacy override before loading settings.
+    # Do not read model defaults from a path inherited from the host.
     environment = (os.environ if base is None else base).copy()
     environment.pop("REJENTT_CONFIG", None)
-    environment.pop("KRYPPER_CONFIG", None)
     return environment
 
 
