@@ -509,3 +509,189 @@ impl BoundedDecisionSource for CompleteControl {
         }
     }
 }
+
+#[test]
+fn python_rename_reviews_lexical_hits_without_expanding_the_edit_scope() {
+    use crate::harness::execution::run_goal_turn_with_impact_checked_plan;
+    use crate::harness::impact::ImpactEvidenceConfidence;
+    for (new_name, coverage) in [
+        ("new_api", ImpactCoverage::Complete),
+        ("go", ImpactCoverage::Partial),
+    ] {
+        let workspace = TempDir::new();
+        let files = [
+            ("api.py", "def old_api(): return 1\n"),
+            (
+                "caller.py",
+                "from api import old_api as local_call\nlocal_call()\n",
+            ),
+            (
+                "other.py",
+                "def old_api(): return 2\n# old_api\nlabel = 'old_api'\n",
+            ),
+        ];
+        for (path, body) in files {
+            fs::write(workspace.path().join(path), body).expect("write module");
+        }
+        let goal = format!("Rename api.old_api to {new_name} and update its import only");
+        let (mut session, task_id, turn_id) = running_turn_in_workspace(workspace.path(), &goal);
+        let calls = files[..2]
+            .iter()
+            .map(|(path, body)| {
+                let old = body.lines().next().unwrap();
+                let new = old.replace("old_api", new_name);
+                let patch = format!("--- a/{path}\n+++ b/{path}\n@@ -1 +1 @@\n-{old}\n+{new}\n");
+                json!({"function":{"name":"apply_patch","arguments":{"path":path,"patch":patch}}})
+            })
+            .collect::<Vec<_>>();
+        let reply = json!({"message":{"role":"assistant","tool_calls":calls}}).to_string();
+        let (address, server) = mock_server(vec![ok(reply.clone()), ok(reply)]);
+        let mut source = OllamaDecisionSource::with_endpoint("fixture-model", 4, address);
+        let checked =
+            create_impact_checked_plan(&session, task_id, turn_id, &mut source, &goal, &[], 4)
+                .expect("review Python plan");
+        let requests = server.join().expect("join planner");
+        assert_eq!(requests.len(), 2);
+        let review = request_json(&requests[1]);
+        let prompt = review["messages"][1]["content"].as_str().unwrap();
+        let wire: serde_json::Value = serde_json::from_str(
+            prompt
+                .split_once("Impact report (untrusted JSON):\n")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let report = checked.report();
+        assert_eq!(wire, serde_json::to_value(report).unwrap());
+        assert_eq!(report.files.len(), 2);
+        for file in &report.files {
+            assert_eq!(file.public_api_status, PublicApiStatus::NotApplicable);
+            assert!(file.public_api_symbols.is_empty());
+        }
+        assert_eq!(
+            report
+                .limitations
+                .iter()
+                .filter(|s| s.contains("public API checks use Rust syntax"))
+                .count(),
+            1
+        );
+        assert_eq!(report.coverage, Some(coverage));
+        assert_eq!(report.mutation_targets, ["api.py", "caller.py"]);
+        assert!(report
+            .limitations
+            .iter()
+            .any(|s| s.contains("semantic resolution") && s.contains("not parsed")));
+        if coverage == ImpactCoverage::Partial {
+            assert!(report
+                .unknowns
+                .iter()
+                .any(|s| s.contains("short identifiers")));
+        }
+        let mut hits = report
+            .references
+            .iter()
+            .map(|r| {
+                assert_eq!(r.symbol, "old_api");
+                assert_eq!(r.confidence, ImpactEvidenceConfidence::ExactSourceRange);
+                (r.path.as_str(), r.line, r.may_remain_after_plan)
+            })
+            .collect::<Vec<_>>();
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            [
+                ("api.py", 1, false),
+                ("caller.py", 1, false),
+                ("other.py", 1, true),
+                ("other.py", 2, true),
+                ("other.py", 3, true),
+            ]
+        );
+        for (path, body) in files {
+            assert_eq!(
+                fs::read_to_string(workspace.path().join(path)).unwrap(),
+                body
+            );
+        }
+        let result = run_goal_turn_with_impact_checked_plan(
+            &mut session,
+            task_id,
+            turn_id,
+            &goal,
+            4,
+            Ok(checked),
+            &mut CompleteControl(VecDeque::from(["done"])),
+        )
+        .expect("execute reviewed plan");
+        assert_eq!(result.stop_reason(), GoalTurnStopReason::Completed);
+        for (path, body) in files {
+            let expected = if path == "other.py" {
+                body.to_owned()
+            } else {
+                body.replace("old_api", new_name)
+            };
+            assert_eq!(
+                fs::read_to_string(workspace.path().join(path)).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn public_api_fallback_keeps_rust_review_signals_outside_rust_files() {
+    for (path, before, after, expected) in [
+        (
+            "notes.txt",
+            "old_api",
+            "new_api",
+            PublicApiStatus::NotApplicable,
+        ),
+        (
+            "source.rs",
+            "fn old_api() {}",
+            "fn new_api() {}",
+            PublicApiStatus::NoChangeDetected,
+        ),
+        (
+            "example.md",
+            "pub fn old_api() {}",
+            "pub fn new_api() {}",
+            PublicApiStatus::Changed,
+        ),
+        (
+            "example.md",
+            "pub fn call(value: Old) {}",
+            "pub fn call(value: New) {}",
+            PublicApiStatus::Unknown,
+        ),
+    ] {
+        let workspace = TempDir::new();
+        fs::write(workspace.path().join(path), before).unwrap();
+        let (session, task_id, turn_id) =
+            running_turn_in_workspace(workspace.path(), "update example");
+        let plan = WorkspacePlan::try_from_actions(
+            vec![WorkspaceAction::ReplaceText {
+                path: PathBuf::from(path),
+                match_text: before.to_owned(),
+                replacement_text: after.to_owned(),
+            }],
+            1,
+        )
+        .unwrap();
+        let analysis = analyze_plan(&session, task_id, turn_id, &plan).unwrap();
+        assert_eq!(
+            analysis.report.files[0].public_api_status, expected,
+            "{path}"
+        );
+        assert_eq!(
+            analysis
+                .report
+                .limitations
+                .iter()
+                .any(|s| s.contains("public API checks use Rust syntax")),
+            path != "source.rs"
+        );
+    }
+}
