@@ -245,6 +245,13 @@ impl LocalTask {
         }
     }
 
+    pub(super) fn session_model_mut(&mut self) -> Option<&mut SessionModelSelection> {
+        match self {
+            Self::SessionChat(_, model) => Some(model),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_model(&self) -> bool {
         match self {
             Self::Read(_) | Self::SessionChat(..) => false,

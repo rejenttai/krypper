@@ -452,7 +452,13 @@ fn run_interactive_with_ready(
             let mut terminal = Terminal::new(CrosstermBackend::new(display))?;
             match &mut events {
                 Some(events) => view_events(&mut terminal, &shutdown, events, ready),
-                None => interact(&mut terminal, &shutdown, local.as_ref()),
+                None => {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    let local = local.as_mut();
+                    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+                    let local = local.as_ref();
+                    interact(&mut terminal, &shutdown, local)
+                }
             }
         },
         || guard.finish(),
@@ -752,8 +758,8 @@ fn view_events(
 fn interact(
     terminal: &mut Terminal<CrosstermBackend<terminal_output::TerminalOutput>>,
     shutdown: &Shutdown,
-    #[cfg(any(target_os = "linux", target_os = "macos"))] local_task: Option<
-        &local_read::LocalTask,
+    #[cfg(any(target_os = "linux", target_os = "macos"))] mut local_task: Option<
+        &mut local_read::LocalTask,
     >,
     #[cfg(not(any(target_os = "linux", target_os = "macos")))] _local_task: Option<
         &LocalReadWorkspace,
@@ -761,6 +767,15 @@ fn interact(
 ) -> io::Result<ExitCode> {
     let mut input = Editor::default();
     let mut palette = None::<palette::Palette>;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let mut model_menu = None::<model_picker::ModelMenu>;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let allow_models = local_task
+        .as_deref()
+        .and_then(local_read::LocalTask::session_model)
+        .is_some();
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let allow_models = false;
     let mut reply = view::ReplyViewport::default();
     let mut prompt = String::new();
     let mut history = view::PreviewHistory::default();
@@ -834,13 +849,22 @@ fn interact(
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let local_busy = false;
         let accepts_input = next_step.is_none() && !local_busy;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(menu) = model_menu.as_mut() {
+            redraw |= menu.poll();
+        }
 
         if redraw {
             let snapshot = run.as_ref().map(Run::snapshot).transpose()?;
             let transcript = run.as_ref().map(Run::text);
             terminal.draw(|frame| {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(task) = local_task {
+                if let Some(menu) = model_menu.as_mut() {
+                    menu.draw(frame);
+                    return;
+                }
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                if let Some(task) = local_task.as_deref() {
                     let previous = local_result.as_ref().map_or_else(
                         || local_activity.map_or("", local_read::ReadActivity::label),
                         |result| result.text.as_str(),
@@ -918,6 +942,12 @@ fn interact(
 
         let next_poll =
             next_step.or_else(|| local_busy.then(|| Instant::now() + Duration::from_millis(40)));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let next_poll = next_poll.or_else(|| {
+            model_menu
+                .as_ref()
+                .and_then(model_picker::ModelMenu::deadline)
+        });
         if !shutdown.wait_for_event(next_poll)? || shutdown.requested() {
             continue;
         }
@@ -927,6 +957,31 @@ fn interact(
             }
             result => result?,
         };
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(menu) = model_menu.as_mut() {
+            let size = terminal.size()?;
+            match menu.handle(event, (size.width, size.height)) {
+                model_picker::MenuEffect::Unchanged => {}
+                model_picker::MenuEffect::Redraw => redraw = true,
+                model_picker::MenuEffect::Close => {
+                    model_menu = None;
+                    redraw = true;
+                }
+                model_picker::MenuEffect::Select(provider, model) => {
+                    if let Some(selection) = local_task
+                        .as_deref_mut()
+                        .and_then(local_read::LocalTask::session_model_mut)
+                    {
+                        if selection.select(menu.groups(), provider, model) {
+                            model_menu = None;
+                            local_warning = None;
+                            redraw = true;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
         if let Some(menu) = &mut palette {
             match event {
                 Event::Resize(..) => redraw = true,
@@ -957,6 +1012,16 @@ fn interact(
                                 palette::Command::PageDown => {
                                     reply.page_down();
                                 }
+                                palette::Command::Models =>
+                                {
+                                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                                    match model_picker::ModelMenu::open() {
+                                        Ok(menu) => model_menu = Some(menu),
+                                        Err(_) => {
+                                            local_warning = Some("Could not open model picker.")
+                                        }
+                                    }
+                                }
                             }
                             palette = None;
                         }
@@ -978,7 +1043,7 @@ fn interact(
                             && key.kind == KeyEventKind::Press
                             && key.modifiers == KeyModifiers::CONTROL =>
                     {
-                        palette = Some(palette::Palette::default());
+                        palette = Some(palette::Palette::for_chat(allow_models));
                         redraw = true;
                     }
                     KeyCode::Esc if key.kind == KeyEventKind::Press => {
@@ -1016,12 +1081,27 @@ fn interact(
                             redraw |= input.insert('\n');
                         }
                     }
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    _ if accepts_input
+                        && allow_models
+                        && requests_composer_submit(key)
+                        && input.text() == "/model" =>
+                    {
+                        match model_picker::ModelMenu::open() {
+                            Ok(menu) => {
+                                input.take();
+                                model_menu = Some(menu);
+                            }
+                            Err(_) => local_warning = Some("Could not open model picker."),
+                        }
+                        redraw = true;
+                    }
                     _ if accepts_input
                         && requests_composer_submit(key)
                         && input.text() == palette::HELP_COMMAND =>
                     {
                         input.take();
-                        palette = Some(palette::Palette::default());
+                        palette = Some(palette::Palette::for_chat(allow_models));
                         redraw = true;
                     }
                     _ if accepts_input
@@ -1029,7 +1109,7 @@ fn interact(
                         && !input.text().trim().is_empty() =>
                     {
                         #[cfg(any(target_os = "linux", target_os = "macos"))]
-                        if let Some(task) = local_task {
+                        if let Some(task) = local_task.as_deref() {
                             match task.start(input.text()) {
                                 Ok(pending) => {
                                     if let Some(previous) = local_result.take() {
