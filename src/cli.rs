@@ -20,7 +20,7 @@ mod providers;
 mod settings;
 mod setup;
 #[cfg(feature = "tui")]
-pub use setup::first_connection::{FirstConnection, FirstConnectionChoice};
+pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
 mod setup_probe;
 mod task;
 mod task_args;

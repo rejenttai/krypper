@@ -1,6 +1,6 @@
 //! First-time setup shares the picker, never the active session selection.
 use super::*;
-use rejentt::cli::{FirstConnection, FirstConnectionChoice};
+use rejentt::cli::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
 
 pub(super) fn directory() -> io::Result<Snapshot> {
     let choices = FirstConnection::choices()?;
@@ -184,10 +184,12 @@ impl ModelMenu {
         let Some(Step::Confirm(review)) = self.connection.take() else {
             return MenuEffect::Close;
         };
-        MenuEffect::Notice(if review.pending.confirm().is_ok() {
-            "Default saved for new chats. Not verified."
-        } else {
-            "Could not save. Check rejentt setup --status."
+        MenuEffect::Notice(match review.pending.confirm() {
+            Ok(FirstConnectionSave::Saved) => "Default saved for new chats. Not verified.",
+            Ok(FirstConnectionSave::CommittedWithoutSync) => {
+                "Default written; disk sync failed. Check rejentt setup --status."
+            }
+            Err(_) => "Could not save. Check rejentt setup --status.",
         })
     }
 }

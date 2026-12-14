@@ -135,7 +135,10 @@ fn quote(raw: &Value, query: PriceQuery<'_>, age: Option<u64>) -> Option<Referen
     if cost
         .keys()
         .any(|k| !rate_key(k) && !matches!(k.as_str(), "tiers" | "context_over_200k"))
-        || (threshold.is_some() && selected.keys().any(|k| !rate_key(k) && k != "tier"))
+        || (threshold.is_some()
+            && selected
+                .keys()
+                .any(|k| !rate_key(k) && !(k == "tier" && cost.contains_key("tiers"))))
     {
         return None;
     }

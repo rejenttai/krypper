@@ -985,11 +985,18 @@ fn setup_does_not_accept_a_key_as_an_argument_or_echo_it() {
     for option in ["--save-key", "--remove-key"] {
         let mut error = Vec::new();
         let args = [option.into(), "openai".into(), "synthetic-argument".into()];
-        assert_ne!(
-            run(&args, &mut io::empty(), &mut Vec::new(), &mut error).unwrap(),
-            0
+        let mut output = Vec::new();
+        assert_eq!(
+            run(&args, &mut io::empty(), &mut output, &mut error).unwrap(),
+            2
         );
-        assert!(!String::from_utf8_lossy(&error).contains("synthetic-argument"));
+        let error = String::from_utf8_lossy(&error);
+        assert!(
+            error.contains("unrecognized or duplicate option"),
+            "{error}"
+        );
+        assert!(!error.contains("synthetic-argument"));
+        assert!(!String::from_utf8_lossy(&output).contains("synthetic-argument"));
     }
 }
 

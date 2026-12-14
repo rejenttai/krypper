@@ -8,10 +8,34 @@ use crate::brain::{
     ProviderDecisionSourceRegistry, ProviderDescriptor,
 };
 use crate::catalog_data::{embedded_model_index, ModelSpec};
-use crate::cli::settings::{credential_file_or_journal_exists, valid_credential};
+use crate::cli::settings::{
+    credential_file_or_journal_exists, valid_credential, ModelConfigurationWriteError,
+    PrivateFileWriteError,
+};
 use std::collections::BTreeMap;
 use std::{fs, io};
 use zeroize::Zeroizing;
+
+/// Visible commit and durability are separate for the saved model default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FirstConnectionSave {
+    Saved,
+    CommittedWithoutSync,
+}
+
+fn model_save_outcome(
+    result: Result<(), ModelConfigurationWriteError>,
+) -> io::Result<FirstConnectionSave> {
+    match result {
+        Ok(()) => Ok(FirstConnectionSave::Saved),
+        Err(ModelConfigurationWriteError::Write(PrivateFileWriteError::AfterCommit { .. })) => {
+            Ok(FirstConnectionSave::CommittedWithoutSync)
+        }
+        Err(_) => Err(io::Error::other(
+            "Could not save the model default; check setup status",
+        )),
+    }
+}
 
 /// A supported first-time setup option, not proof of an available credential
 /// or of provider access. The environment field is a name, never its value.
@@ -149,19 +173,48 @@ impl FirstConnection {
 
     /// Save the reviewed preference only on a fresh, explicit confirmation.
     /// Existing settings must be managed through normal interactive setup.
-    pub fn confirm(self) -> io::Result<()> {
+    pub fn confirm(self) -> io::Result<FirstConnectionSave> {
         self.check()?;
         let _lock = lock_provider_settings(&self.paths).map_err(|_| unavailable())?;
         self.check()?;
-        save_model_configuration(
+        model_save_outcome(save_model_configuration(
             &self.paths.model,
             self.provider,
             &self.model,
             RoutingMode::Manual,
             false,
             None,
-        )
-        .map_err(|_| io::Error::other("Could not save the model default; check setup status"))
+        ))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn confirmation_distinguishes_the_commit_boundary_without_exposing_error_details() {
+    assert_eq!(
+        model_save_outcome(Ok(())).unwrap(),
+        FirstConnectionSave::Saved
+    );
+    for committed in [false, true] {
+        let write = if committed {
+            PrivateFileWriteError::AfterCommit {
+                message: "fixture private path".into(),
+                source: None,
+            }
+        } else {
+            PrivateFileWriteError::BeforeCommit {
+                message: "fixture private path".into(),
+                source: None,
+            }
+        };
+        let result = model_save_outcome(Err(ModelConfigurationWriteError::Write(write)));
+        if committed {
+            assert_eq!(result.unwrap(), FirstConnectionSave::CommittedWithoutSync);
+        } else {
+            let message = result.unwrap_err().to_string();
+            assert!(message.contains("check setup status"));
+            assert!(!message.contains("fixture private path"));
+        }
     }
 }
 

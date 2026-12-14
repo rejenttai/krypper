@@ -663,6 +663,29 @@ fn reference_price_never_guesses_unavailable_rates_or_tier_conditions() {
 }
 
 #[test]
+fn legacy_context_price_rejects_unvalidated_tier_fields() {
+    use serde_json::json;
+    let query = PriceQuery {
+        context_tokens: Some(200_001),
+        ..price_query()
+    };
+    assert_eq!(
+        reference(
+            query,
+            json!({"input": 1, "context_over_200k": {
+                "input": 2, "tier": {"type": "service", "size": 10}
+            }})
+        ),
+        ReferencePrice::Unknown
+    );
+    assert!(matches!(
+        reference(query, json!({"input": 1, "context_over_200k": {"input": 2}})),
+        ReferencePrice::Declared { context_over: Some(200_000), usd_per_million_tokens: TokenRates { input: Some(input), .. } }
+            if input == 2.into()
+    ));
+}
+
+#[test]
 fn reference_price_tracks_snapshot_digest_time_and_freshness() {
     let read = |rate, retrieved, now| {
         let bytes =

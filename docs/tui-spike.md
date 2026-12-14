@@ -60,6 +60,8 @@ cancel. Saving does not switch the current chat, send a draft or store the
 key. Start a new chat with the environment variable still set to use the
 default. If the key changes, update it in your environment and restart;
 environment values take precedence over saved credentials.
+If the default was written but disk sync failed, check it with
+`rejentt setup --status` instead of repeating first-time setup.
 
 Use [the offline directory](CLI_REFERENCE.md#browse-provider-connections)
 to inspect methods and field names. The [bundled catalog](models-dev-catalog.md)
