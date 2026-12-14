@@ -1,8 +1,11 @@
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
+from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -181,6 +184,55 @@ class ModelRoutingEvaluationTests(unittest.TestCase):
         self.assertEqual(summaries["coding"]["manual"]["task_successes"], 1)
         self.assertEqual(summaries["reasoning"]["manual"]["runs"], 0)
         self.assertEqual(summaries["tool_use"]["automatic"]["runs"], 0)
+
+    def test_timeout_after_one_decision_keeps_partial_usage_but_blocks_readiness(self):
+        suite = json.loads(evaluation.SUITE.read_text(encoding="utf-8"))
+        route = {"provider": "cloudflare", "model": "@cf/model", "reason": "lowest_latency"}
+        routes = {"manual": route, "automatic": route}
+        stderr = (
+            b"rejentt: selected route cloudflare/@cf/model (lowest_latency)\n"
+            b'REJENTT_MODEL_USAGE {"type":"model_token_usage","decision":1,'
+            b'"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"elapsed_ms":30}\n'
+        )
+        metadata = {
+            "catalog_stale": False,
+            "model": {"context_window": 4096, "max_output_tokens": 1024},
+            "pricing": {"input_usd_per_million_tokens": 2, "output_usd_per_million_tokens": 8},
+        }
+        timeout = subprocess.TimeoutExpired(["rejentt"], 1, stderr=stderr)
+        cargo = subprocess.CompletedProcess(["cargo"], 101)
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            patch.object(evaluation.context_eval, "read_context", return_value={"bytes": 0}),
+            patch.object(evaluation.subprocess, "run", side_effect=[timeout, cargo]),
+        ):
+            partial = evaluation.run_live_arm(
+                Path("rejentt"), suite["tasks"][0], "automatic", 1, 1, route, metadata, {},
+                Path(temporary), Namespace(action_budget=4, context_budget_bytes=4096, timeout_seconds=1),
+                "fixture", "revision",
+            )
+        self.assertTrue(partial["timed_out"])
+        self.assertEqual(partial["total_tokens"], 15)
+        self.assertEqual(partial["model_decisions"], 1)
+        runs = [
+            {**partial, "task": task["id"], "arm": arm, "repetition": repetition,
+             "timed_out": False, "task_exit_code": 1}
+            for task in suite["tasks"]
+            for repetition in range(1, 4)
+            for arm in ("automatic", "manual")
+        ]
+        complete = evaluation.sample_readiness(runs, len(runs), 3, len(suite["tasks"]), routes)
+        self.assertTrue(complete["ready_for_issue_acceptance"])
+        runs[0] = partial
+        readiness = evaluation.sample_readiness(runs, len(runs), 3, len(suite["tasks"]), routes)
+        self.assertTrue(readiness["independent_outcomes_complete"])
+        self.assertTrue(readiness["route_trace_complete"])
+        self.assertFalse(readiness["token_usage_complete"])
+        self.assertIsNone(evaluation.summarize(runs, "automatic")["total_tokens"])
+        self.assertIsNone(partial["token_usage_cost_estimate_micro_usd"])
+        self.assertIsNone(partial["router_reserved_estimate_micro_usd"])
+        self.assertFalse(readiness["ready_for_issue_acceptance"])
+        self.assertFalse(readiness["matched_model_comparison_ready"])
 
     def test_readiness_requires_complete_independent_route_and_usage_evidence(self):
         route = {"provider": "cloudflare", "model": "@cf/model", "reason": "manual_override"}
