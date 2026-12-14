@@ -28,7 +28,7 @@ mod tui_local_read;
 #[cfg(feature = "tui")]
 pub use self::tui_local_read::{
     run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
-    LocalReadCancellation, LocalReadWorkspace,
+    run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace, TuiSessionTurn,
 };
 mod task_routing_state;
 use self::help::{
@@ -91,6 +91,24 @@ pub fn configured_model_groups_for_current_user(
     match model_routing::ModelRoutingService::for_current_user() {
         Some(service) => service.configured_model_groups(),
         None => Ok(Vec::new()),
+    }
+}
+
+/// Read the same non-secret model preference as a fresh CLI task without
+/// resolving automatic routing or contacting a provider.
+#[cfg(feature = "tui")]
+pub fn session_model_default() -> io::Result<crate::frontend::session_model::SessionModelDefault> {
+    use crate::frontend::session_model::{SessionModelDefault, SessionModelRoute};
+
+    match model_selection::configured_model_defaults(&mut io::sink()).map_err(io::Error::other)? {
+        None => Ok(SessionModelDefault::Unconfigured),
+        Some(defaults) if defaults.routing_mode == config::RoutingMode::Automatic => {
+            Ok(SessionModelDefault::Automatic)
+        }
+        Some(defaults) => Ok(SessionModelDefault::Manual(SessionModelRoute {
+            provider: defaults.provider.unwrap_or_else(|| "ollama".to_owned()),
+            model: defaults.model,
+        })),
     }
 }
 

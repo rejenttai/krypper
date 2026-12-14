@@ -1,7 +1,6 @@
 """Launch an explicit model-backed CLI task and follow it in a separate viewer."""
 
 import argparse
-import json
 import os
 from pathlib import Path
 import selectors
@@ -27,7 +26,6 @@ def action_budget(value):
 
 _POLL_SECONDS = 0.1
 _READY_SECONDS = 5
-_PICK_RESULT_LIMIT = 512
 
 
 class Shutdown:
@@ -99,67 +97,6 @@ def await_viewer(fd, shutdown):
                 return False
             if ready.select(min(_POLL_SECONDS, remaining)):
                 return os.read(fd, 1) == b"R"
-
-
-def select_route(args, shutdown):
-    read_fd, write_fd = os.pipe()
-    picker = None
-    try:
-        os.set_blocking(read_fd, False)
-        os.set_blocking(write_fd, False)
-        picker = subprocess.Popen(
-            [args.tui, "--take-terminal", "--pick-model", "--result-fd", str(write_fd)],
-            pass_fds=(write_fd,),
-        )
-        os.close(write_fd)
-        write_fd = None
-        if wait_child(picker, shutdown) != 0:
-            return None
-        try:
-            raw = os.read(read_fd, _PICK_RESULT_LIMIT + 1)
-            if len(raw) > _PICK_RESULT_LIMIT or raw.count(b"\n") != 1 or not raw.endswith(b"\n"):
-                return None
-            route = json.loads(raw)
-        except (BlockingIOError, UnicodeError, ValueError):
-            return None
-        if (not isinstance(route, dict) or set(route) != {"provider", "model"}
-                or any(not isinstance(v, str) or not v.strip()
-                       or any(ord(ch) < 32 or 127 <= ord(ch) < 160 for ch in v)
-                       for v in route.values())):
-            return None
-        return route
-    finally:
-        os.close(read_fd)
-        if write_fd is not None:
-            os.close(write_fd)
-        if picker is not None and picker.poll() is None:
-            picker.terminate()
-            try:
-                picker.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                picker.kill()
-                picker.wait()
-
-
-def confirm_route(route, shutdown):
-    import termios
-
-    # Do not reuse input buffered during picker teardown or leave rejected
-    # input for the parent shell. JSON quoting keeps the prompt on one line.
-    fd = sys.stdin.fileno()
-    termios.tcflush(fd, termios.TCIFLUSH)
-    label = json.dumps(route, ensure_ascii=True, sort_keys=True)
-    print(f"Start this CLI task in Ask mode using {label}? Type start to confirm: ",
-          end="", flush=True)
-    try:
-        with selectors.DefaultSelector() as ready:
-            ready.register(fd, selectors.EVENT_READ)
-            while True:
-                shutdown.check()
-                if ready.select(_POLL_SECONDS):
-                    return os.read(fd, 16) in (b"start\n", b"start\r\n")
-    finally:
-        termios.tcflush(fd, termios.TCIFLUSH)
 
 
 def run(args, shutdown):
@@ -257,10 +194,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--cli", type=executable, required=True)
     parser.add_argument("--tui", type=executable, required=True)
-    parser.add_argument("--provider")
-    parser.add_argument("--model")
-    parser.add_argument("--pick-model", action="store_true",
-                        help="choose a configured model, then confirm before starting the task")
+    parser.add_argument("--provider", required=True)
+    parser.add_argument("--model", required=True)
     parser.add_argument("--workspace", type=Path, required=True)
     parser.add_argument("--goal", required=True)
     parser.add_argument("--max-actions", type=action_budget, default=4)
@@ -273,23 +208,12 @@ def main():
         parser.error("run from a standalone Linux or macOS terminal")
     if not args.workspace.is_absolute() or not args.workspace.is_dir():
         parser.error("select an existing absolute workspace directory")
-    if not args.goal.strip():
-        parser.error("provide a nonempty goal")
-    if args.pick_model:
-        if args.provider is not None or args.model is not None:
-            parser.error("--pick-model cannot be combined with --provider or --model")
-    elif not args.provider or not args.model:
-        parser.error("provide --provider and --model, or use --pick-model")
+    if not args.provider or not args.model or not args.goal.strip():
+        parser.error("provide an explicit provider, model, and nonempty goal")
     shutdown = Shutdown()
     for signum in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
         signal.signal(signum, shutdown.request)
     try:
-        if args.pick_model:
-            route = select_route(args, shutdown)
-            shutdown.check()
-            if route is None or not confirm_route(route, shutdown):
-                return 1
-            args.provider, args.model = route["provider"], route["model"]
         status, message = run(args, shutdown)
     except OSError as error:
         status = 1

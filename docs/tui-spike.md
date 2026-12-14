@@ -8,6 +8,7 @@ without taking over the terminal.
 | What you want to do | Mode | Availability and limits |
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
+| Send a message with the saved model | `--take-terminal --chat WORKSPACE` | Linux and macOS. Uses the saved manual built-in model; Enter submits in Ask mode with workspace reads only. |
 | Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
@@ -15,8 +16,13 @@ without taking over the terminal.
 | Try a real local read | `--take-terminal --read-local WORKSPACE` | Linux and macOS. [The local pilot](#local-read-pilot) reads one workspace-relative path per submission without displaying file contents. It does not start a model or save a checkpoint. |
 The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
 
-The TUI does not connect to a model itself. Provider examples below start the
-normal CLI separately and only display its events in the TUI. The Windows
+The scripted preview and read-only viewers do not connect to a model. The native
+chat pilot uses the existing task host instead: set a manual built-in default
+with `rejentt setup`, open `--take-terminal --chat WORKSPACE` with an absolute
+workspace, and type and submit a message with Enter. Opening the terminal or
+editing a draft does not contact the provider. The pilot does not edit settings,
+offer automatic routing, or turn on write/process tools. Each submitted draft
+runs a separate task; the displayed transcript is not model conversation memory. The Windows
 preview has automated ConPTY coverage; it does not provide the read-only event
 viewers, checkpoint inspection, or local-read pilot.
 
@@ -318,12 +324,6 @@ python3 scripts/follow-cli-task.py \
   --goal "Finish with a short reply without editing any files."
 ```
 
-Alternatively, replace `--provider "$PROVIDER" --model "$MODEL"` with
-`--pick-model`. Choose a configured provider/model pair in the terminal and
-type `start` at the confirmation prompt to run the supplied goal in Ask mode.
-Closing the picker or declining confirmation starts no task. The helper uses
-the pair only for this task and does not save a new default or request a key.
-
 Add `--task-model-usage-events` to that helper command to show final
 provider-reported counts when they fit next to the status. Use an explicit
 built-in Ollama or OpenAI-compatible provider and model. For Ollama, this
@@ -345,8 +345,7 @@ The helper waits up to five seconds for a compatible viewer to draw its first
 frame. If the viewer fails to initialize or does not confirm readiness, the CLI
 task does not start. Once ready, the helper starts a normal model-backed CLI
 task in its existing Ask permission mode. It does not feed interactive
-approvals, grant extra permissions, send typed input to the task or add
-credentials. The viewer is read-only; the CLI task is not.
+approvals, grant extra permissions, accept manual input or add credentials. The viewer is read-only; the CLI task is not.
 Escape or Ctrl+C in the viewer restores the terminal and detaches the display.
 A terminal hangup sent to the launcher instead stops its child processes.
 The helper keeps draining a detached task and waits for its exit; use the normal CLI

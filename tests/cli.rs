@@ -3441,6 +3441,53 @@ fn task_flags_disable_the_configured_defaults() {
 }
 
 #[test]
+fn task_model_override_does_not_replace_the_saved_model_for_the_next_invocation() {
+    let directory = TempDir::new();
+    let saved = "provider = \"openai\"\nmodel = \"configured-model\"\n";
+    let config = write_user_config(&directory, saved);
+
+    let switched = task_command_with_config(
+        &directory,
+        &config,
+        &[
+            "task",
+            "--goal",
+            "Try a different model for this task",
+            "--max-actions",
+            "1",
+            "--provider",
+            "gemini",
+            "--model",
+            "gemini-2.5-flash",
+        ],
+    )
+    .output()
+    .expect("run one task with a model override");
+    assert_eq!(switched.status.code(), Some(2), "{}", stderr(&switched));
+    assert!(
+        stderr(&switched).contains("GEMINI_API_KEY"),
+        "{}",
+        stderr(&switched)
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), saved);
+
+    let fresh = task_command_with_config(
+        &directory,
+        &config,
+        &["task", "--goal", "Start fresh", "--max-actions", "1"],
+    )
+    .output()
+    .expect("run a new task with the unchanged default");
+    assert_eq!(fresh.status.code(), Some(2), "{}", stderr(&fresh));
+    let error = stderr(&fresh);
+    assert!(
+        error.contains("using model 'configured-model' (provider: openai)"),
+        "{error}"
+    );
+    assert!(error.contains("OPENAI_API_KEY"), "{error}");
+}
+
+#[test]
 fn task_rejects_a_broken_config_file_before_any_action() {
     let directory = TempDir::new();
     let config = write_user_config(&directory, "api_key = \"sk-secret-value\"\n");

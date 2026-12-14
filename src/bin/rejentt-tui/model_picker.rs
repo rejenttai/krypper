@@ -11,7 +11,6 @@ use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 use rejentt::frontend::configured_models::ConfiguredModelGroup;
-use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, TryRecvError};
@@ -39,7 +38,7 @@ impl Entry {
     }
 }
 
-pub(super) fn run(result_pipe: Option<File>) -> io::Result<ExitCode> {
+pub(super) fn run() -> io::Result<ExitCode> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -79,30 +78,16 @@ pub(super) fn run(result_pipe: Option<File>) -> io::Result<ExitCode> {
     match result {
         Outcome::Exit(code) => Ok(code),
         Outcome::Selected(provider, model) => {
-            let identity = serde_json::json!({"provider": provider, "model": model});
-            if let Some(mut pipe) = result_pipe {
-                write_result(&mut pipe, identity)?;
-            } else {
-                let (mut display, _) = terminal_output::open()?;
-                writeln!(display, "{identity}")?;
-                display.flush()?;
-            }
+            let (mut display, _) = terminal_output::open()?;
+            writeln!(
+                display,
+                "{}",
+                serde_json::json!({"provider": provider, "model": model})
+            )?;
+            display.flush()?;
             Ok(ExitCode::SUCCESS)
         }
     }
-}
-
-// POSIX guarantees at least 512 atomic bytes for a pipe write.
-fn write_result(mut pipe: impl Write, identity: serde_json::Value) -> io::Result<()> {
-    let mut line = serde_json::to_vec(&identity).map_err(io::Error::other)?;
-    line.push(b'\n');
-    if line.len() > 512 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "model result exceeds 512 bytes",
-        ));
-    }
-    pipe.write_all(&line)
 }
 
 type PickerTerminal = Terminal<CrosstermBackend<terminal_output::TerminalOutput>>;
@@ -330,26 +315,6 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn result_pipe_emits_one_bounded_identity() {
-        let mut output = Vec::new();
-        let result = serde_json::json!({"provider": "openai", "model": "gpt-4.1"});
-        write_result(&mut output, result.clone()).unwrap();
-        assert_eq!(output.iter().filter(|byte| **byte == b'\n').count(), 1);
-        assert_eq!(
-            serde_json::from_slice::<serde_json::Value>(&output).unwrap(),
-            result
-        );
-
-        output.clear();
-        let oversized = serde_json::json!({"provider": "openai", "model": "a".repeat(512)});
-        assert_eq!(
-            write_result(&mut output, oversized).unwrap_err().kind(),
-            io::ErrorKind::InvalidData
-        );
-        assert!(output.is_empty());
-    }
 
     #[test]
     fn selection_requires_a_complete_frame_at_the_current_size() {

@@ -153,23 +153,14 @@ fn run() -> io::Result<ExitCode> {
         (Some(take), Some(picker), None, None)
             if take == "--take-terminal" && picker == "--pick-model" =>
         {
-            model_picker::run(None)
+            model_picker::run()
         }
         #[cfg(any(target_os = "linux", target_os = "macos"))]
-        (Some(take), Some(picker), Some(option), Some(fd))
-            if take == "--take-terminal"
-                && picker == "--pick-model"
-                && option == "--result-fd"
-                && args.next().is_none() =>
+        (Some(take), Some(mode), Some(root), None)
+            if take == "--take-terminal" && mode == "--chat" =>
         {
-            let fd = fd
-                .to_str()
-                .and_then(|value| value.parse::<i32>().ok())
-                .filter(|fd| *fd >= 3)
-                .ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "expected a model result descriptor >= 3")
-                })?;
-            model_picker::run(Some(live::model_result_pipe(fd)?))
+            let root = LocalReadWorkspace::capture(Path::new(&root))?;
+            run_interactive(Some(EventInput::SessionChat(root)))
         }
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--read-local" =>
@@ -284,6 +275,8 @@ fn write_help(mut output: impl Write) -> io::Result<()> {
          rejentt-tui --take-terminal --read-local WORKSPACE\n\n\
          Submit one relative file path at a time from an absolute workspace.\n\
          No model, file contents, or workspace changes.\n\
+         For a configured model chat, use --take-terminal --chat WORKSPACE.\n\
+         It uses the saved manual model and the Ask workspace-read-only policy.\n\
          Set REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot\n\
          while keeping the task status visible."
     )?;
@@ -299,6 +292,8 @@ enum EventInput {
     Live(i32),
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     LocalRead(LocalReadWorkspace),
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    SessionChat(LocalReadWorkspace),
     #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     LocalModelFixture(LocalReadWorkspace),
 }
@@ -412,6 +407,15 @@ fn run_interactive_with_ready(
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Some(EventInput::LocalRead(root)) => {
             local = Some(local_read::LocalTask::Read(root));
+            None
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Some(EventInput::SessionChat(root)) => {
+            let default = rejentt::cli::session_model_default()?;
+            local = Some(local_read::LocalTask::SessionChat(
+                root,
+                rejentt::frontend::session_model::SessionModelSelection::new(default),
+            ));
             None
         }
         #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -764,7 +768,7 @@ fn interact(
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut local_result: Option<local_read::ReadResult> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let mut local_warning = None;
+    let mut local_warning: Option<&'static str> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut pending_local: Option<local_read::RunningRead> = None;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -841,7 +845,19 @@ fn interact(
                         || local_activity.map_or("", local_read::ReadActivity::label),
                         |result| result.text.as_str(),
                     );
-                    let conversation = if task.is_model() && prompt.is_empty() {
+                    let conversation = if let Some(selection) =
+                        task.session_model().filter(|_| prompt.is_empty())
+                    {
+                        let label = selection.active_route().map_or_else(
+                            || String::from("No manual model selected. Use rejentt setup."),
+                            |route| format!("{} / {} | Ask", route.provider, route.model),
+                        );
+                        let mut lines = vec![label];
+                        if let Some(warning) = local_warning {
+                            lines.push(warning.into());
+                        }
+                        Text::from(lines.join("\n"))
+                    } else if task.is_model() && prompt.is_empty() {
                         let mut lines = vec![
                             "Rejentt local model fixture",
                             "Read-only task using synthetic Ollama.",
@@ -1033,7 +1049,10 @@ fn interact(
                                         "Enter one relative file path."
                                     });
                                 }
-                                Err(_) => local_warning = Some("Could not start local read."),
+                                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                                    local_warning = Some("No manual model is selected.");
+                                }
+                                Err(_) => local_warning = Some("Could not start the task."),
                             }
                             redraw = true;
                             continue;

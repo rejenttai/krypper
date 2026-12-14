@@ -118,6 +118,7 @@ where
             pinned_session: None,
             pinned_setup_source: None,
             bind_cancellation: None,
+            on_answer: None,
         },
         load_configured_selection,
     )
@@ -131,6 +132,7 @@ struct TaskHost<'a> {
     pinned_session: Option<TaskSession>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
+    on_answer: Option<&'a dyn Fn(&str)>,
 }
 
 pub(super) fn run_pinned_setup_probe(
@@ -152,6 +154,7 @@ pub(super) fn run_pinned_setup_probe(
             pinned_session: None,
             pinned_setup_source: Some(source),
             bind_cancellation: None,
+            on_answer: None,
         },
         |_| Ok(None),
     )
@@ -178,6 +181,33 @@ pub(super) fn run_pinned_local_task(
             pinned_session: Some(session),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
+            on_answer: None,
+        },
+        |_| Ok(None),
+    )
+}
+
+#[cfg(feature = "tui")]
+pub(super) fn run_pinned_frontend_task(
+    arguments: &[OsString],
+    output: &mut dyn Write,
+    session: TaskSession,
+    bind_cancellation: &BindCancellation<'_>,
+    on_answer: &dyn Fn(&str),
+) -> io::Result<i32> {
+    run_task_impl(
+        arguments,
+        &mut io::empty(),
+        output,
+        &mut io::sink(),
+        OLLAMA_ADDRESS,
+        TaskHost {
+            use_config: true,
+            workspace_reads_only: true,
+            pinned_session: Some(session),
+            pinned_setup_source: None,
+            bind_cancellation: Some(bind_cancellation),
+            on_answer: Some(on_answer),
         },
         |_| Ok(None),
     )
@@ -618,6 +648,14 @@ where
         },
     )?;
     let succeeded = task_state == TaskState::Succeeded;
+    if succeeded {
+        if let (Some(deliver), Some(crate::task_lifecycle::TurnOutcome::Success { result })) = (
+            host.on_answer,
+            turn_results.last().and_then(|turn| turn.outcome()),
+        ) {
+            deliver(result);
+        }
+    }
     let cancelled = task_state == TaskState::Cancelled;
 
     if fallback_task_id.is_some() && task_state != TaskState::Running {

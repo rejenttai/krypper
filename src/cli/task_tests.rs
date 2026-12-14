@@ -2217,6 +2217,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 workspace_reads_only: true,
                 pinned_session: Some(TaskSession::with_workspace_root(Arc::clone(&root))),
                 bind_cancellation: Some(&bind),
+                on_answer: None,
             },
             |_| panic!("explicit pinned fixture must not load saved routing settings"),
         );

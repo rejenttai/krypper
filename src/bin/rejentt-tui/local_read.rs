@@ -3,6 +3,7 @@
 use crate::{capture::EventCapture, view::PreviewHistory};
 use ratatui::text::{Line, Text};
 use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
+use rejentt::frontend::session_model::SessionModelSelection;
 use rejentt::streaming::{
     JsonlEventReader, StreamEvent, TaskInvocationOutcome, TaskLifecycleTransition,
 };
@@ -42,6 +43,7 @@ struct Frames {
     progress: mpsc::SyncSender<ReadProgress>,
     sent_started: bool,
     sent_activity: bool,
+    allow_model_text: bool,
     #[cfg(test)]
     release_path: Option<String>,
 }
@@ -53,6 +55,7 @@ impl Frames {
             progress,
             sent_started: false,
             sent_activity: false,
+            allow_model_text: false,
             #[cfg(test)]
             release_path: None,
         }
@@ -74,7 +77,9 @@ impl Write for Frames {
         if self.sent_started && self.sent_activity {
             return Ok(());
         }
-        let Some(prefix) = decode(&self.bytes).filter(|prefix| prefix.outcome.is_none()) else {
+        let Some(prefix) =
+            decode(&self.bytes, self.allow_model_text).filter(|prefix| prefix.outcome.is_none())
+        else {
             return Ok(());
         };
         if prefix.started && !self.sent_started {
@@ -146,6 +151,7 @@ pub(super) struct ReadResult {
 
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
+    SessionChat(LocalReadWorkspace, SessionModelSelection),
     #[cfg(test)]
     ModelFixture(LocalReadWorkspace),
 }
@@ -154,6 +160,42 @@ impl LocalTask {
     pub(super) fn start(&self, draft: &str) -> io::Result<RunningRead> {
         match self {
             Self::Read(workspace) => RunningRead::start(workspace, draft),
+            Self::SessionChat(workspace, selection) => {
+                let route = selection.active_route().cloned().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
+                })?;
+                let workspace = workspace.clone();
+                let goal = draft.to_owned();
+                RunningRead::spawn(move |progress, cancellation| {
+                    let mut frames = Frames::new(progress);
+                    frames.allow_model_text = true;
+                    let turn = match rejentt::cli::run_tui_session_turn(
+                        &workspace,
+                        &route,
+                        &goal,
+                        &mut frames,
+                        cancellation,
+                    ) {
+                        Ok(code) => code,
+                        Err(_) => return unknown(),
+                    };
+                    if turn.exit_code == 2 && frames.bytes.is_empty() {
+                        return ReadResult {
+                            text: "Could not use the selected model. Check its connection.".into(),
+                            state: None,
+                        };
+                    }
+                    let mut result = present_with_empty_result(&frames.bytes, turn.exit_code, true)
+                        .unwrap_or_else(unknown);
+                    if result.state == Some(TaskState::Succeeded) {
+                        if let Some(answer) = turn.final_answer.filter(|answer| !answer.is_empty())
+                        {
+                            result.text = answer;
+                        }
+                    }
+                    result
+                })
+            }
             #[cfg(test)]
             Self::ModelFixture(workspace) => {
                 let workspace = workspace.clone();
@@ -195,14 +237,22 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
+            Self::SessionChat(..) => super::view::ComposerMode::LocalModel,
             #[cfg(test)]
             Self::ModelFixture(_) => super::view::ComposerMode::LocalModel,
         }
     }
 
+    pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
+        match self {
+            Self::SessionChat(_, model) => Some(model),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_model(&self) -> bool {
         match self {
-            Self::Read(_) => false,
+            Self::Read(_) | Self::SessionChat(..) => false,
             #[cfg(test)]
             Self::ModelFixture(_) => true,
         }
@@ -306,7 +356,7 @@ struct Observed {
     outcome: Option<TaskInvocationOutcome>,
 }
 
-fn decode(frames: &[u8]) -> Option<Observed> {
+fn decode(frames: &[u8], allow_model_text: bool) -> Option<Observed> {
     let mut reader = JsonlEventReader::new(frames, RECORD_BUDGET);
     let mut observed = Observed {
         capture: EventCapture::live(),
@@ -336,6 +386,7 @@ fn decode(frames: &[u8]) -> Option<Observed> {
             StreamEvent::TurnStarted { .. } => observed.started = true,
             StreamEvent::TaskLifecycleChanged { .. }
             | StreamEvent::ActivityPositionUpdated { .. } => {}
+            StreamEvent::TextDelta { .. } if allow_model_text => {}
             _ => return None,
         }
         observed.capture.apply(event).ok()?;
@@ -348,7 +399,7 @@ fn present(frames: &[u8], code: i32) -> Option<ReadResult> {
 }
 
 fn present_with_empty_result(frames: &[u8], code: i32, allow_empty: bool) -> Option<ReadResult> {
-    let observed = decode(frames)?;
+    let observed = decode(frames, allow_empty)?;
     let state = match (observed.outcome?, code) {
         (TaskInvocationOutcome::Succeeded, 0) => TaskState::Succeeded,
         (TaskInvocationOutcome::Failed, 1) => TaskState::Failed,

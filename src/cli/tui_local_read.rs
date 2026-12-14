@@ -211,6 +211,99 @@ pub fn run_tui_local_model_read_only(
     )
 }
 
+/// An actual task outcome and optional final reply, separate from JSONL history.
+pub struct TuiSessionTurn {
+    pub exit_code: i32,
+    pub final_answer: Option<String>,
+}
+
+/// Run one normal composer submission with an explicit session route and
+/// the existing task host. The caller must have explicitly submitted `goal`.
+/// Existing user authentication is available only to the task host; this API
+/// does not write model defaults or enable permission prompts or shell tools.
+pub fn run_tui_session_turn(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+) -> io::Result<TuiSessionTurn> {
+    use crate::brain::ModelProvider;
+
+    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a built-in session provider",
+        )
+    })?;
+    crate::brain::validate_model_name_for_provider(&route.model, provider)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    validate_model_goal(goal)?;
+    let mut args = [
+        "--permission-mode",
+        "ask",
+        "--provider",
+        &route.provider,
+        "--model",
+        &route.model,
+        "--goal",
+        goal,
+        "--max-actions",
+        "4",
+        "--json",
+        "--task-start-event",
+        "--task-history-events",
+        "--task-outcome-events",
+    ]
+    .map(std::ffi::OsString::from)
+    .to_vec();
+    if matches!(
+        provider,
+        ModelProvider::OpenAi | ModelProvider::Xai | ModelProvider::Anthropic
+    ) {
+        args.push("--stream-text-jsonl".into());
+    }
+    let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
+    let answer = std::cell::RefCell::new(None);
+    let exit_code = super::task::run_pinned_frontend_task(
+        &args,
+        events,
+        session,
+        &|flag| cancellation.bind(flag),
+        &|result| *answer.borrow_mut() = Some(clean_chat_answer(result)),
+    )?;
+    Ok(TuiSessionTurn {
+        exit_code,
+        final_answer: answer.into_inner(),
+    })
+}
+
+fn clean_chat_answer(result: &str) -> String {
+    result
+        .chars()
+        .filter(|ch| {
+            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                || *ch == '\n'
+        })
+        .take(4096)
+        .collect()
+}
+
+fn validate_model_goal(goal: &str) -> io::Result<()> {
+    if goal.trim().is_empty()
+        || goal.len() > 4096
+        || goal
+            .chars()
+            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a bounded model goal",
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a local pilot model before starting a task.
 fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
     crate::brain::validate_model_name_for_provider(model, crate::brain::ModelProvider::Ollama)
