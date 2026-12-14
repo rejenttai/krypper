@@ -1676,3 +1676,61 @@ fn nvidia_reset_serializes_with_the_complete_provider_settings_commit() {
         assert!(!paths.permission_mode.exists());
     });
 }
+
+#[test]
+fn credential_browse_does_not_create_settings_or_recover_an_interrupted_write() {
+    let dir = TempDir::new();
+    let path = dir.path().join("rejentt").join(CREDENTIALS_FILE);
+    let key_store = TestKeyStore::default();
+    assert!(load_credentials_for_browse_using(&path, &key_store)
+        .unwrap()
+        .is_none());
+    assert!(!path.parent().unwrap().exists());
+
+    let mut credentials = credentials_with_secret("synthetic-browse-test");
+    assert!(matches!(
+        save_credentials_using(
+            &path,
+            &mut credentials,
+            &key_store,
+            &CommitThenReportSyncFailure,
+            false,
+        ),
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    let journal = credential_journal_path(&path);
+    let journal_bytes = fs::read(&journal).unwrap();
+    let original_document = fs::read(&path).unwrap();
+    let key_count = key_store.key_count();
+
+    assert!(matches!(
+        load_credentials_for_browse_using(&path, &key_store),
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    assert_eq!(fs::read(&path).unwrap(), original_document);
+    assert_eq!(key_store.key_count(), key_count);
+
+    {
+        let _writer_lock = CredentialFileLock::acquire(&path).unwrap();
+        assert!(matches!(
+            load_credentials_for_browse_using(&path, &key_store),
+            Err(CredentialStoreError::Io { .. })
+        ));
+    }
+    assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+    // Normal setup/task loading still owns recovery.
+    load_credentials_using(
+        &path,
+        &key_store,
+        open_private_file,
+        &PrivateCredentialFileWriter,
+    )
+    .unwrap();
+    assert!(!journal.exists());
+    let saved = load_credentials_for_browse_using(&path, &key_store)
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.get("OPENAI_API_KEY"), Some("synthetic-browse-test"));
+    assert_eq!(fs::read(&path).unwrap(), original_document);
+}
