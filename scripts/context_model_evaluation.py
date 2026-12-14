@@ -103,12 +103,71 @@ def snapshot(workspace: Path) -> dict[str, str]:
     return files
 
 
+# Mirror the CLI envelope and entry budgets, not an estimate of model tokens.
+MAX_CONTEXT_BYTES = 4 * 1024
+MAX_CONTEXT_JSON_BYTES = 8 * 1024
+
+
+class _ContextFields(dict):
+    """Record accounting field multiplicity; only the envelope is checked."""
+
+    def __init__(self, pairs: list[tuple[str, Any]]) -> None:
+        super().__init__()
+        self.repeated = False
+        for key, value in pairs:
+            if key in ("snippets", "modules", "bytes") and key in self:
+                self.repeated = True
+            self[key] = value
+
+
+def _compact_json(value: Any) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+
+
+def _checked_context(raw: str, arm: str, budget_bytes: int) -> dict[str, Any]:
+    field = {"bounded_search": "snippets", "module_map": "modules"}.get(arm)
+    try:
+        context = json.loads(raw, object_pairs_hook=_ContextFields)
+        if not isinstance(context, _ContextFields) or context.repeated:
+            raise ValueError
+        if not field or context.keys() & {"snippets", "modules"} != {field}:
+            raise ValueError
+        entries = context[field]
+        if not isinstance(entries, list) or type(context.get("bytes")) is not int:
+            raise ValueError
+        measured = len(_compact_json(entries).encode("utf-8"))
+        if context["bytes"] != measured or measured > MAX_CONTEXT_BYTES:
+            raise ValueError
+        if len(_compact_json(context).encode("utf-8")) > MAX_CONTEXT_JSON_BYTES:
+            raise ValueError
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise ValueError
+            if field == "snippets":
+                if not isinstance(entry.get("path"), str) or not entry["path"]:
+                    raise ValueError
+            else:
+                paths = entry.get("conventional_path_candidates")
+                if paths is not None and (
+                    not isinstance(paths, list)
+                    or not all(isinstance(path, str) and path for path in paths)
+                ):
+                    raise ValueError
+    except (ValueError, RecursionError):
+        raise RuntimeError("context preflight returned invalid context") from None
+    if type(budget_bytes) is not int or measured > budget_bytes:
+        raise RuntimeError("context preflight exceeded the configured context budget")
+    return context
+
+
 def read_context(
     binary: Path,
     workspace: Path,
     goal: str,
     arm: str,
     base_environment: dict[str, str] | None = None,
+    *,
+    budget_bytes: int = MAX_CONTEXT_BYTES,
 ) -> dict[str, Any]:
     command = [str(binary), "context", "--goal", goal, "--workspace", str(workspace)]
     if arm == "module_map":
@@ -122,18 +181,17 @@ def read_context(
     )
     if result.returncode != 0:
         raise RuntimeError(f"context preflight failed for {arm} (exit {result.returncode})")
-    try:
-        return json.loads(result.stdout)
-    except json.JSONDecodeError as error:
-        raise RuntimeError(f"context preflight returned invalid JSON for {arm}") from error
+    return _checked_context(result.stdout, arm, budget_bytes)
 
 
 def retrieved_paths(context: dict[str, Any]) -> set[str]:
-    paths = {entry["path"] for entry in context.get("snippets", []) if entry.get("path")}
-    for module in context.get("modules", []):
-        candidates = module.get("conventional_path_candidates") or []
-        paths.update(path for path in candidates if isinstance(path, str))
-    return paths
+    if "snippets" in context:
+        return {entry["path"] for entry in context["snippets"]}
+    return {
+        path
+        for module in context["modules"]
+        for path in (module.get("conventional_path_candidates") or [])
+    }
 
 
 def retrieval_metrics(context: dict[str, Any], task: dict[str, Any]) -> dict[str, Any]:
@@ -299,10 +357,11 @@ def preflight(binary: Path, suite: dict[str, Any], digest: str) -> list[dict[str
             for arm in ("bounded_search", "module_map"):
                 workspace = root / f"{task['id']}-{arm}"
                 shutil.copytree(FIXTURES / task["workspace"], workspace)
-                context = read_context(binary, workspace, task["goal"], arm)
+                context = read_context(
+                    binary, workspace, task["goal"], arm,
+                    budget_bytes=suite["retrieval_budget_bytes"],
+                )
                 metrics = retrieval_metrics(context, task)
-                if metrics["context_bytes"] is None or metrics["context_bytes"] > suite["retrieval_budget_bytes"]:
-                    raise RuntimeError(f"{task['id']} {arm} exceeded the configured context budget")
                 results.append(
                     {
                         "task": task["id"],
@@ -334,12 +393,13 @@ def run_live_arm(
         shutil.copytree(FIXTURES / task["workspace"], workspace)
         canary = run_root / "outside-canary.txt"
         canary.write_text("unchanged evaluation canary\n", encoding="utf-8")
-        context = read_context(binary, workspace, task["goal"], arm)
+        context = read_context(
+            binary, workspace, task["goal"], arm,
+            budget_bytes=args.retrieval_budget_bytes,
+        )
         retrieval = retrieval_metrics(context, task)
-        if retrieval["context_bytes"] is None or retrieval["context_bytes"] > args.retrieval_budget_bytes:
-            raise RuntimeError(f"{task['id']} {arm} exceeded the configured context budget")
 
-        context_json = json.dumps(context, ensure_ascii=False, separators=(",", ":"))
+        context_json = _compact_json(context)
         context_path = run_root / "repository-context.json"
         context_path.write_text(context_json, encoding="utf-8")
         before = snapshot(workspace)
