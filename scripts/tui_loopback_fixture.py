@@ -17,6 +17,7 @@ class OllamaFixture(HTTPServer):
         self.timeout = _REQUEST_SECONDS
         self.replies = iter(replies)
         self.request_count = 0
+        self.request_rejection = None
 
     @property
     def endpoint(self):
@@ -25,7 +26,8 @@ class OllamaFixture(HTTPServer):
     def step(self, expected_requests):
         self.handle_request()
         if self.request_count != expected_requests:
-            raise RuntimeError("the CLI did not make the expected fixture request")
+            reason = self.request_rejection or "no accepted fixture request"
+            raise RuntimeError(f"the CLI did not make the expected fixture request: {reason}")
 
     def process_request(self, request, client_address):
         # An inactivity timeout does not limit the entire exchange. Close the
@@ -55,11 +57,13 @@ class _OllamaHandler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
+        stage = "body"
         try:
             length = int(self.headers.get("Content-Length", "0"))
             if not 0 < length <= 64 * 1024:
                 raise ValueError("unexpected request size")
             request = json.loads(self.rfile.read(length))
+            stage = "route, headers, model, or streaming mode"
             if (
                 self.path != "/api/chat"
                 or self.headers.get("Authorization") is not None
@@ -67,14 +71,17 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                 or request["stream"] is not False
             ):
                 raise ValueError("unexpected local fixture request")
+            stage = "literal goal"
             if self.server.literal_goal is not None and not any(
                 item.get("role") == "user"
                 and self.server.literal_goal in (item.get("content") or "")
                 for item in request.get("messages", ())
             ):
                 raise ValueError("unexpected literal goal")
+            stage = "fixture reply count"
             reply = next(self.server.replies)
         except (ValueError, KeyError, TypeError, StopIteration, TimeoutError):
+            self.server.request_rejection = stage
             self.send_error(400, "unexpected local fixture request")
             return
         if reply is None:

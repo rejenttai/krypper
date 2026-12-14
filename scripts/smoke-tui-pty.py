@@ -2356,13 +2356,27 @@ def smoke_chat_uses_saved_session_model(binary):
                 env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
                      "PATH": os.defpath, "TERM": "xterm-256color"},
             )
-            screen = StatusRow(80, rows=(2, 3, 4))
+            screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
             screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
             os.write(master, goal.encode())
+            # Wait for a complete native draft frame, not an inter-key delay.
+            screen.wait_for(master, b"   " + goal.encode(), row=22)
             if select.select([provider.socket], [], [], 0.15)[0]:
                 raise RuntimeError("opening or editing the chat sent a request")
             os.write(master, b"\r")
-            provider.step(1)
+            screen.wait_for(master, (" You: " + goal).encode(), row=2)
+            try:
+                provider.step(1)
+            except RuntimeError as error:
+                for _ in range(8):
+                    if not select.select([master], [], [], 0)[0]:
+                        break
+                    screen.feed(os.read(master, 4096))
+                observed = {
+                    row: bytes(screen.rows[row]).strip().decode("utf-8", "replace")
+                    for row in (2, 3, 4, 21, 22, 23)
+                }
+                raise RuntimeError(f"submitted native chat did not reach fixture: {observed}") from error
             screen.wait_for(master, b" Rejentt: fixture completed", row=3)
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
