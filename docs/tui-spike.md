@@ -20,16 +20,23 @@ The scripted preview and read-only viewers do not connect to a model. The native
 chat pilot uses the existing task host instead: set a manual built-in default
 with `rejentt setup`, open `--take-terminal --chat WORKSPACE` with an absolute
 workspace, and type and submit a message with Enter. Opening the terminal or
-editing a draft does not contact the provider. The pilot does not edit settings,
-offer automatic routing, or turn on write/process tools. Each submitted draft
-runs a separate task; the displayed transcript is not model conversation memory. The Windows
-preview has automated ConPTY coverage; it does not provide the read-only event
-viewers, checkpoint inspection, or local-read pilot.
+editing a draft does not contact the provider. Before sending, check the model
+and provider shown in the terminal. Enter sends the draft to that provider; a
+hosted provider can also receive the contents of any permitted workspace
+reads the model requests. Ask mode and read-only tools do not keep those
+contents local. Choose a workspace whose readable contents you can share with
+the selected provider. Cancelling cannot retract data already sent.
 
-The model composer is exercised only in the Rust test binary against a
-synthetic loopback service, not through an installed TUI command. An address on
-the same machine does not authenticate the service that receives a draft.
-To run the isolated smoke, use the test executable reported by
+The pilot does not edit settings, offer automatic routing, or enable write or
+process tools. Each submission is a separate task: the displayed transcript
+is not sent as conversation memory. The Windows preview has automated ConPTY
+coverage; it does not provide native chat, read-only event viewers, checkpoint
+inspection, or the local-read pilot.
+
+The isolated loopback composer fixture is a separate path in the Rust test
+binary. It is not an installed command and does not contact hosted providers.
+A loopback address alone does not authenticate the service. To run that
+isolated smoke, use the test executable reported by
 `cargo test --locked --features tui --bin rejentt-tui --no-run` as the
 first argument to `python3 -B scripts/smoke-tui-pty.py TEST_BINARY --local-model-pilot-only`.
 The script binds the fixture before starting the test. The test executable
