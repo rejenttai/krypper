@@ -27,6 +27,8 @@ reads the model requests. Ask mode and read-only tools do not keep those
 contents local. Choose a workspace whose readable contents you can share with
 the selected provider. Cancelling cannot retract data already sent.
 
+The footer below the draft shows the active provider, model and Ask mode
+after each turn. Widen the terminal if the full identity does not fit.
 To switch models in this chat, enter `/model` or open the command palette with
 Ctrl+P and choose **Models**. The picker lists models from configured built-in
 connections by provider. Choosing a model updates only this chat's selection;

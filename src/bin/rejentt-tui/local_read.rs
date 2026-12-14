@@ -236,9 +236,13 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
-            Self::SessionChat(..) => super::view::ComposerMode::LocalModel,
+            Self::SessionChat(_, selection) => super::view::ComposerMode::LocalModel(
+                selection
+                    .active_route()
+                    .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
+            ),
             #[cfg(test)]
-            Self::ModelFixture(_) => super::view::ComposerMode::LocalModel,
+            Self::ModelFixture(_) => super::view::ComposerMode::LocalModel(None),
         }
     }
 

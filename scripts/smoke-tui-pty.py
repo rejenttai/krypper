@@ -2331,6 +2331,10 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
+SAVED_CHAT_FOOTER = b" ollama / fixture-model | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
+SELECTED_CHAT_FOOTER = b" openai / gpt-4.1 | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
+
+
 def smoke_chat_model_modal(binary, *, capture_dispatch=False):
     """Only the Rust test binary may submit after selecting a synthetic hosted route."""
     cases = ("palette", "slash") if capture_dispatch else ("cancel", "palette", "slash")
@@ -2364,8 +2368,8 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                          "PATH": os.defpath, "TERM": "xterm-256color",
                          "OPENAI_API_KEY": "synthetic-picker-not-for-network"},
                 )
-                screen = StatusRow(80, rows=(2, 3, 22))
-                screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
+                screen = StatusRow(80, rows=(2, 3, 22, 23))
+                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                 def wait_draft_at_caret():
                     deadline = time.monotonic() + 5
                     while b"abcd" not in bytes(screen.rows[22]) or (screen.row, screen.column) != (22, 6):
@@ -2393,7 +2397,7 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
 
                 if choose:
                     os.write(master, b"\r")
-                    screen.wait_for(master, b" openai / gpt-4.1 | Ask", row=2)
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
                     if case == "palette":
                         wait_draft_at_caret()
                     if capture_dispatch:
@@ -2401,14 +2405,25 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                             raise RuntimeError("model selection dispatched before submit")
                         os.write(master, b"X\r")
                         screen.wait_for(master, b" Rejentt: No task outcome available.", row=3)
+                        screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
                 else:
                     os.write(master, b"\x1b")
-                    screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                     wait_draft_at_caret()
                     if select.select([fixture.socket], [], [], 0.15)[0]:
                         raise RuntimeError("cancelling the model menu queued a request before submit")
                     os.write(master, b"X\r")
                     fixture.step(1)
+                    screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                    # The first reply replaced the welcome text. Switch without
+                    # submitting again; the footer must still track the selection.
+                    os.write(master, b"/model\r")
+                    screen.feed(wait_for(master, b"Enter: choose"))
+                    os.write(master, b"gpt-4.1")
+                    screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                    os.write(master, b"\r")
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
                     screen.wait_for(master, b" Rejentt: fixture completed", row=3)
                 if select.select([fixture.socket], [], [], 0.15)[0]:
                     raise RuntimeError("the model menu left an unexpected request queued")
@@ -2461,7 +2476,7 @@ def smoke_chat_uses_saved_session_model(binary):
                      "PATH": os.defpath, "TERM": "xterm-256color"},
             )
             screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
-            screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
             os.write(master, goal.encode())
             # Wait for a complete native draft frame, not an inter-key delay.
             screen.wait_for(master, b"   " + goal.encode(), row=22)
@@ -2482,6 +2497,7 @@ def smoke_chat_uses_saved_session_model(binary):
                 }
                 raise RuntimeError(f"submitted native chat did not reach fixture: {observed}") from error
             screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (

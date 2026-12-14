@@ -872,13 +872,13 @@ fn interact(
                     let conversation = if let Some(selection) =
                         task.session_model().filter(|_| prompt.is_empty())
                     {
-                        let label = selection.active_route().map_or_else(
-                            || String::from("No manual model selected. Use rejentt setup."),
-                            |route| format!("{} / {} | Ask", route.provider, route.model),
-                        );
-                        let mut lines = vec![label];
+                        let mut lines = vec![if selection.active_route().is_some() {
+                            "Commands: Ctrl+P or /help"
+                        } else {
+                            "No manual model selected. Use rejentt setup."
+                        }];
                         if let Some(warning) = local_warning {
-                            lines.push(warning.into());
+                            lines.push(warning);
                         }
                         Text::from(lines.join("\n"))
                     } else if task.is_model() && prompt.is_empty() {
