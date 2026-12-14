@@ -447,6 +447,25 @@ fn compatible_final_token_reports_remain_distinct_from_missing_data_and_failure(
 }
 
 #[test]
+fn other_compatible_routes_reconcile_usage_without_rejecting_the_decision() {
+    use OpenAiCompatibleProvider::*;
+    for (route, selector, model) in [
+        (Cloudflare, "cloudflare", "@cf/meta/llama-3.1-8b-instruct"),
+        (
+            CloudflareAiGateway,
+            "cloudflare-ai-gateway",
+            "@cf/meta/llama-3.1-8b-instruct",
+        ),
+        (OpenRouter, "openrouter", "vendor/fixture-model"),
+        (DeepSeek, "deepseek", "deepseek-flash"),
+        (Zai, "zai", "fixture-model"),
+        (Mistral, "mistral", "fixture-model"),
+    ] {
+        verify_compatible_final_token_reports(route, selector, model);
+    }
+}
+
+#[test]
 fn nvidia_nim_final_token_reports_use_the_explicit_cli_route_without_streaming() {
     verify_compatible_final_token_reports(
         OpenAiCompatibleProvider::NvidiaNim,
@@ -725,7 +744,7 @@ fn verify_compatible_final_token_reports(
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route,
-                model_usage_jsonl: false,
+                model_usage_jsonl: true,
                 task_start_event: true,
                 cancellation: None,
             },
@@ -848,7 +867,32 @@ fn verify_compatible_final_token_reports(
         ] {
             assert!(!raw.contains(forbidden));
         }
-        assert!(!String::from_utf8(stderr).unwrap().contains(KEY));
+        let stderr = String::from_utf8(stderr).unwrap();
+        assert!(!stderr.contains(KEY));
+        let diagnostics: Vec<Value> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("REJENTT_MODEL_USAGE "))
+            .map(|payload| serde_json::from_str(payload).unwrap())
+            .collect();
+        assert_eq!(diagnostics.len(), 2);
+        for (index, diagnostic) in diagnostics.iter().enumerate() {
+            let decision = index as u64 + 1;
+            assert_eq!(diagnostic["decision"], decision);
+            let sample = samples.iter().find(|sample| sample.0 == decision);
+            for (key, count) in [
+                ("prompt_tokens", sample.and_then(|s| s.1)),
+                ("completion_tokens", sample.and_then(|s| s.2)),
+                ("total_tokens", sample.and_then(|s| s.3)),
+            ] {
+                assert_eq!(diagnostic.get(key), Some(&json!(count)));
+            }
+            for (key, count) in [
+                ("cached_prompt_tokens", sample.and_then(|s| s.4)),
+                ("reasoning_completion_tokens", sample.and_then(|s| s.5)),
+            ] {
+                assert_eq!(diagnostic.get(key), count.map(Value::from).as_ref());
+            }
+        }
     }
 }
 
