@@ -1,5 +1,6 @@
-//! Standalone picker: a selection is a route descriptor, not a task or a write.
+//! Shared offline picker. Only explicit first-connection confirmation may save a default.
 
+mod connect;
 use super::{run_terminal_session, terminal_output, Shutdown, TerminalGuard};
 use crate::editor::{visible_line_for_caret, Editor};
 use crossterm::event::{self, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -23,18 +24,46 @@ enum Outcome {
     Selected(&'static str, &'static str),
 }
 
-struct Entry {
-    provider: &'static str,
-    model: &'static str,
+enum Entry {
+    Model {
+        provider: &'static str,
+        model: &'static str,
+    },
+    Provider {
+        source: Box<rejentt::frontend::provider_directory::ProviderDirectoryEntry>,
+        choice: Option<(&'static str, &'static str)>,
+    },
 }
 
 impl Entry {
     fn label(&self) -> String {
-        format!("{} / {}", self.provider, self.model)
+        match self {
+            Self::Model { provider, model } => format!("{provider} / {model}"),
+            Self::Provider { source, choice } => {
+                let method = match choice {
+                    Some((_, field)) => *field,
+                    None if source.connection_methods.is_empty() => "listed only",
+                    None => "CLI setup",
+                };
+                format!("{} / {method}", source.id)
+            }
+        }
     }
 
     fn matches(&self, needle: &str) -> bool {
-        self.provider.contains(needle) || self.model.to_ascii_lowercase().contains(needle)
+        match self {
+            Self::Model { provider, model } => {
+                provider.contains(needle) || model.to_ascii_lowercase().contains(needle)
+            }
+            Self::Provider { source, .. } => needle.is_empty() || source.matches_search(needle),
+        }
+    }
+
+    fn target(&self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Self::Model { provider, model } => Some((*provider, *model)),
+            Self::Provider { choice, .. } => *choice,
+        }
     }
 }
 
@@ -87,13 +116,15 @@ type PickerTerminal = Terminal<CrosstermBackend<terminal_output::TerminalOutput>
 /// Input consumed by either the standalone screen or the chat modal.
 pub(super) enum MenuEffect {
     Unchanged,
+    Notice(&'static str),
     Redraw,
     Close,
     Select(&'static str, &'static str),
 }
 
 pub(super) struct ModelMenu {
-    receiver: mpsc::Receiver<io::Result<Groups>>,
+    receiver: mpsc::Receiver<io::Result<Snapshot>>,
+    connection: Option<connect::Step>,
     groups: Option<Groups>,
     entries: Vec<Entry>,
     search: Editor,
@@ -102,18 +133,33 @@ pub(super) struct ModelMenu {
     rendered_size: (u16, u16),
 }
 
+enum Snapshot {
+    Configured(Groups),
+    Providers(Vec<rejentt::cli::FirstConnectionChoice>, Vec<Entry>),
+}
+
 impl ModelMenu {
-    pub(super) fn open() -> io::Result<Self> {
+    fn open() -> io::Result<Self> {
+        Self::open_for_chat(false)
+    }
+
+    pub(super) fn open_for_chat(connect: bool) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(1);
         std::thread::Builder::new()
             .name("configured-models".into())
             .spawn(move || {
                 // The worker supplies a snapshot only, never owning the UI.
-                let groups = rejentt::cli::configured_model_groups_for_current_user();
+                let groups = if connect {
+                    connect::directory()
+                } else {
+                    rejentt::cli::configured_model_groups_for_current_user()
+                        .map(Snapshot::Configured)
+                };
                 let _ = sender.send(groups);
             })?;
         Ok(Self {
             receiver,
+            connection: None,
             groups: None,
             entries: Vec::new(),
             search: Editor::default(),
@@ -132,7 +178,13 @@ impl ModelMenu {
             return false;
         }
         match self.receiver.try_recv() {
-            Ok(Ok(groups)) => {
+            Ok(Ok(Snapshot::Providers(choices, entries))) => {
+                self.entries = entries;
+                self.connection = Some(connect::Step::Provider(choices));
+                self.groups = Some(Vec::new());
+                true
+            }
+            Ok(Ok(Snapshot::Configured(groups))) => {
                 self.entries = rows(&groups);
                 self.groups = Some(groups);
                 true
@@ -161,8 +213,41 @@ impl ModelMenu {
         let area = frame.area();
         self.rendered_size = (area.width, area.height);
         frame.render_widget(Clear, area);
+        let title = match self.connection.as_ref() {
+            None => " Configured models | access unverified ",
+            Some(connect::Step::Provider(_)) => " Connect: required key or local model ",
+            Some(connect::Step::Ollama) => {
+                self.draw_local_model(frame);
+                return;
+            }
+            Some(connect::Step::Recovery(field)) => {
+                let reason = match field {
+                    Some(name) => format!("Set {name} before starting chat."),
+                    None => "First setup unavailable. Check rejentt setup --status.".to_owned(),
+                };
+                let actions = "Enter: providers | Esc: cancel";
+                let hint = "Do not paste keys here. Use rejentt setup.";
+                let text = if area.height >= 3
+                    && [reason.as_str(), hint, actions]
+                        .iter()
+                        .all(|line| line.len() <= usize::from(area.width))
+                {
+                    format!("{reason}\n{hint}\n{actions}")
+                } else {
+                    "Widen for help. Esc: cancel".into()
+                };
+                frame.render_widget(Paragraph::new(text), area);
+                return;
+            }
+            Some(connect::Step::Model(_)) => " First default: choose a model ",
+            Some(connect::Step::Confirm(review)) => {
+                review.draw(frame);
+                return;
+            }
+        };
         draw(
             frame,
+            title,
             &self.matches(),
             &self.search,
             self.selected,
@@ -172,6 +257,31 @@ impl ModelMenu {
     }
 
     pub(super) fn handle(&mut self, event: Event, current_size: (u16, u16)) -> MenuEffect {
+        if matches!(self.connection, Some(connect::Step::Recovery(_))) {
+            return match event {
+                Event::Resize(..) => MenuEffect::Redraw,
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    match (key.code, key.modifiers) {
+                        (KeyCode::Esc, KeyModifiers::NONE)
+                        | (KeyCode::Char('c'), KeyModifiers::CONTROL) => MenuEffect::Close,
+                        (KeyCode::Enter, KeyModifiers::NONE)
+                            if self.rendered_size == current_size && current_size != (0, 0) =>
+                        {
+                            let Ok(menu) = Self::open_for_chat(true) else {
+                                return MenuEffect::Notice("Could not load providers.");
+                            };
+                            *self = menu;
+                            MenuEffect::Redraw
+                        }
+                        _ => MenuEffect::Unchanged,
+                    }
+                }
+                _ => MenuEffect::Unchanged,
+            };
+        }
+        if matches!(self.connection, Some(connect::Step::Confirm(_))) {
+            return self.confirm_event(event, current_size);
+        }
         match event {
             Event::Resize(..) => MenuEffect::Redraw,
             Event::Paste(value) => {
@@ -200,9 +310,18 @@ impl ModelMenu {
                     KeyCode::Enter
                         if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
                     {
+                        if matches!(self.connection, Some(connect::Step::Ollama)) {
+                            return self.prepare_local_model(current_size);
+                        }
                         if let Some(entry) = self.matches().get(self.selected) {
                             if can_activate(self.rendered_size, current_size, entry) {
-                                return MenuEffect::Select(entry.provider, entry.model);
+                                let Some((provider, model)) = entry.target() else {
+                                    return MenuEffect::Unchanged;
+                                };
+                                if self.connection.is_some() {
+                                    return self.connect_select(provider, model);
+                                }
+                                return MenuEffect::Select(provider, model);
                             }
                         }
                         false
@@ -275,13 +394,15 @@ fn interact(
         match menu.handle(event, (size.width, size.height)) {
             MenuEffect::Unchanged => {}
             MenuEffect::Redraw => redraw = true,
-            MenuEffect::Close => return Ok(Outcome::Exit(ExitCode::from(1))),
+            MenuEffect::Close | MenuEffect::Notice(_) => {
+                return Ok(Outcome::Exit(ExitCode::from(1)))
+            }
             MenuEffect::Select(provider, model) => return Ok(Outcome::Selected(provider, model)),
         }
     }
 }
 
-fn rows(groups: &Groups) -> Vec<Entry> {
+fn rows(groups: &[ConfiguredModelGroup<'static>]) -> Vec<Entry> {
     groups
         .iter()
         .flat_map(|group| {
@@ -292,7 +413,7 @@ fn rows(groups: &Groups) -> Vec<Entry> {
                         ch.is_control()
                             || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
                     }))
-                .then_some(Entry {
+                .then_some(Entry::Model {
                     provider: group.provider_id,
                     model: model.id.as_str(),
                 })
@@ -314,6 +435,7 @@ fn can_activate(rendered: (u16, u16), current: (u16, u16), entry: &Entry) -> boo
 
 fn draw(
     frame: &mut Frame<'_>,
+    title: &str,
     matches: &[&Entry],
     search: &Editor,
     selected: usize,
@@ -325,9 +447,7 @@ fn draw(
         frame.render_widget(Paragraph::new("Esc: close"), area);
         return;
     }
-    let block = Block::default()
-        .title(" Configured models ")
-        .borders(Borders::ALL);
+    let block = Block::default().title(title).borders(Borders::ALL);
     let bounds = block.inner(area);
     frame.render_widget(block, area);
     let row = |offset| Rect::new(bounds.x, bounds.y + offset, bounds.width, 1);
@@ -354,9 +474,11 @@ fn draw(
     } else if loading {
         "Loading settings. Esc: close"
     } else if matches.is_empty() && search.text().is_empty() {
-        "No models. Use rejentt setup."
+        "No models. Chat: /connect or rejentt setup."
     } else if matches.is_empty() {
         "No matches. Esc: close"
+    } else if matches[selected].target().is_none() {
+        "Not available here. Esc: close"
     } else if !fits(area.width, area.height, matches[selected]) {
         "Widen to select. Esc: close"
     } else {
@@ -371,7 +493,7 @@ mod tests {
 
     #[test]
     fn selection_requires_a_complete_frame_at_the_current_size() {
-        let entry = Entry {
+        let entry = Entry::Model {
             provider: "openai",
             model: "gpt-4.1",
         };
@@ -386,11 +508,11 @@ mod tests {
 
     #[test]
     fn picker_search_preserves_distinct_connection_identity_and_stops_at_tiny_width() {
-        let direct = Entry {
+        let direct = Entry::Model {
             provider: "cloudflare",
             model: "@cf/fixture",
         };
-        let gateway = Entry {
+        let gateway = Entry::Model {
             provider: "cloudflare-ai-gateway",
             model: "@cf/fixture",
         };

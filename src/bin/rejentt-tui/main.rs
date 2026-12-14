@@ -875,7 +875,7 @@ fn interact(
                         let mut lines = vec![if selection.active_route().is_some() {
                             "Commands: Ctrl+P or /help"
                         } else {
-                            "No manual model selected. Use rejentt setup."
+                            "No manual model selected. /connect or rejentt setup."
                         }];
                         if let Some(warning) = local_warning {
                             lines.push(warning);
@@ -967,6 +967,11 @@ fn interact(
                     model_menu = None;
                     redraw = true;
                 }
+                model_picker::MenuEffect::Notice(message) => {
+                    model_menu = None;
+                    local_warning = Some(message);
+                    redraw = true;
+                }
                 model_picker::MenuEffect::Select(provider, model) => {
                     if let Some(selection) = local_task
                         .as_deref_mut()
@@ -1012,10 +1017,12 @@ fn interact(
                                 palette::Command::PageDown => {
                                     reply.page_down();
                                 }
-                                palette::Command::Models =>
+                                palette::Command::Models | palette::Command::Connect =>
                                 {
                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
-                                    match model_picker::ModelMenu::open() {
+                                    match model_picker::ModelMenu::open_for_chat(
+                                        command == palette::Command::Connect,
+                                    ) {
                                         Ok(menu) => model_menu = Some(menu),
                                         Err(_) => {
                                             local_warning = Some("Could not open model picker.")
@@ -1085,9 +1092,9 @@ fn interact(
                     _ if accepts_input
                         && allow_models
                         && requests_composer_submit(key)
-                        && input.text() == "/model" =>
+                        && matches!(input.text(), "/model" | "/connect") =>
                     {
-                        match model_picker::ModelMenu::open() {
+                        match model_picker::ModelMenu::open_for_chat(input.text() == "/connect") {
                             Ok(menu) => {
                                 input.take();
                                 model_menu = Some(menu);

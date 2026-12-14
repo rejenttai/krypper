@@ -1,13 +1,11 @@
 //! Trusted, per-user provider profile definitions.
 
 use super::settings::{
-    ensure_private_permissions_with_source, open_private_file, PrivatePermissionsError,
-    SettingsIoAction,
+    ensure_private_permissions_with_source, open_private_file, persist_private_file,
+    remove_file_if_present, PrivatePermissionsError, SettingsIoAction,
 };
 #[cfg(test)]
-use super::settings::{
-    load_credentials, remove_file_if_present, save_credentials, write_private_file, CredentialStore,
-};
+use super::settings::{load_credentials, save_credentials, write_private_file, CredentialStore};
 use crate::brain::{
     provider_descriptor_by_selector, validate_endpoint, validate_model_name_for_provider,
     DecisionProtocol, ModelProvider,
@@ -228,7 +226,6 @@ pub(super) fn load_provider_profiles(
     Ok(profiles)
 }
 
-#[cfg(test)]
 pub(super) fn save_provider_profiles(
     path: &Path,
     profiles: &[ProviderProfile],
@@ -251,10 +248,9 @@ pub(super) fn save_provider_profiles(
             "provider profiles exceed {MAX_PROVIDER_PROFILE_BYTES} bytes"
         ));
     }
-    write_private_file(path, &bytes, "provider profiles").map_err(|error| error.to_string())
+    persist_private_file(path, &bytes, "provider profiles").map_err(|error| error.to_string())
 }
 
-#[cfg(test)]
 pub(super) fn add_profile(path: &Path, profile: ProviderProfile) -> Result<(), String> {
     validate_profile(&profile).map_err(str::to_owned)?;
     let mut profiles = load_provider_profiles(path).map_err(|error| error.to_string())?;
@@ -310,11 +306,36 @@ pub(super) fn remove_profile(
     save_provider_profiles(profile_path, &profiles)
 }
 
-pub(super) fn selected_profile(
-    profiles: &[ProviderProfile],
+/// One validated destination for a single selection. The credential lookup
+/// remains ID-only; this snapshot is not proof of account or endpoint binding.
+pub(super) struct SelectedProfile<'a> {
+    profile: &'a ProviderProfile,
+    endpoint: String,
+    model: String,
+}
+
+impl SelectedProfile<'_> {
+    pub(super) fn credential_name(&self) -> Option<String> {
+        self.profile
+            .protocol
+            .has_api_key()
+            .then(|| credential_name(&self.profile.id))
+    }
+
+    pub(super) fn protocol(&self) -> DecisionProtocol {
+        self.profile.protocol.decision_protocol()
+    }
+
+    pub(super) fn into_target(self) -> (DecisionProtocol, String, String) {
+        (self.protocol(), self.endpoint, self.model)
+    }
+}
+
+pub(super) fn selected_profile<'a>(
+    profiles: &'a [ProviderProfile],
     id: &str,
-    model: &str,
-) -> Result<(DecisionProtocol, String, Option<String>), &'static str> {
+    model: impl Into<String>,
+) -> Result<SelectedProfile<'a>, &'static str> {
     let profile = profiles
         .iter()
         .find(|profile| profile.id == id)
@@ -322,16 +343,17 @@ pub(super) fn selected_profile(
     if !profile.enabled {
         return Err("provider profile is disabled");
     }
-    profile.protocol.validate_model(model)?;
+    let model = model.into();
+    profile.protocol.validate_model(&model)?;
     let endpoint = profile
         .protocol
-        .endpoint_for_model(&profile.endpoint, model);
+        .endpoint_for_model(&profile.endpoint, &model);
     validate_endpoint(&endpoint).map_err(|_| "invalid provider profile endpoint")?;
-    let name = profile
-        .protocol
-        .has_api_key()
-        .then(|| credential_name(&profile.id));
-    Ok((profile.protocol.decision_protocol(), endpoint, name))
+    Ok(SelectedProfile {
+        profile,
+        endpoint,
+        model,
+    })
 }
 
 pub(super) fn is_profile_id_candidate(id: &str) -> bool {
@@ -359,7 +381,7 @@ fn validate_profiles(profiles: &[ProviderProfile]) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static str> {
+pub(super) fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static str> {
     let id = profile.id.as_str();
     validate_profile_id(id)?;
     if profile.label.trim().is_empty()
@@ -417,6 +439,44 @@ mod tests {
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: endpoint.to_owned(),
             credential_ref: Some(format!("profile:{id}:api-key")),
+        }
+    }
+
+    #[test]
+    fn selected_destinations_are_distinct_even_when_the_key_name_is_not() {
+        let mut profile = compatible_profile("alpha", "https://one.invalid/v1");
+        let select = |p: &ProviderProfile, model: &str| {
+            let selected = selected_profile(std::slice::from_ref(p), "alpha", model).unwrap();
+            assert_eq!(
+                selected.credential_name().as_deref(),
+                Some("REJENTT_PROVIDER_ALPHA_API_KEY")
+            );
+            selected.into_target()
+        };
+        let original = select(&profile, "test-model");
+        profile.endpoint = "https://two.invalid/v2".into();
+        assert_ne!(original, select(&profile, "test-model"));
+        profile.endpoint = original.1.clone();
+        profile.protocol = ProfileProtocol::OpenAiResponses;
+        assert_ne!(original, select(&profile, "test-model"));
+        assert_ne!(
+            select(&profile, "test-model"),
+            select(&profile, "other-model")
+        );
+        profile.protocol = ProfileProtocol::GeminiGenerateContent;
+        for model in ["gemini-2.0-flash", "gemini-2.5-flash"] {
+            let (protocol, endpoint, selected) = select(&profile, model);
+            assert_eq!(protocol, DecisionProtocol::GeminiGenerateContent);
+            assert_eq!(
+                endpoint,
+                format!("https://one.invalid/v1/models/{model}:generateContent")
+            );
+            assert_eq!(selected, model);
+        }
+        for field in ["principal", "workspace"] {
+            let mut document = serde_json::to_value(&profile).unwrap();
+            document[field] = "not-a-profile-field".into();
+            assert!(serde_json::from_value::<ProviderProfile>(document).is_err());
         }
     }
 

@@ -5,7 +5,7 @@ use super::super::provider_profiles::load_provider_profiles;
 #[cfg(target_os = "linux")]
 use super::super::settings::load_offline_process_configuration;
 use super::super::settings::{
-    load_credentials, load_permission_mode, user_settings_paths, UserSettingsPaths,
+    load_credentials_for_browse, load_permission_mode, user_settings_paths, UserSettingsPaths,
 };
 use super::{has_config_override, provider_label};
 use std::io::{self, Write};
@@ -31,14 +31,14 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             return Ok(2);
         }
     };
-    let credentials = match load_credentials(&paths.credentials) {
+    let credentials = match load_credentials_for_browse(&paths.credentials) {
         Ok(credentials) => credentials,
         Err(message) => {
             writeln!(output, "rejentt setup: {message}")?;
             return Ok(2);
         }
     };
-    let isolated = load_credentials(&paths.nvidia_nim_credentials());
+    let isolated = load_credentials_for_browse(&paths.nvidia_nim_credentials());
     let isolated_unavailable = isolated.is_err();
     let shared_count = credentials.as_ref().map_or(0, |store| store.len());
     let isolated_count = isolated
@@ -53,13 +53,15 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             return Ok(2);
         }
     };
-    let profile_count = match load_provider_profiles(&paths.provider_profiles) {
-        Ok(profiles) => profiles.len(),
+    let profiles = match load_provider_profiles(&paths.provider_profiles) {
+        Ok(profiles) => profiles,
         Err(message) => {
             writeln!(output, "rejentt setup: {message}")?;
             return Ok(2);
         }
     };
+    let profile_count = profiles.len();
+    let enabled_count = profiles.iter().filter(|p| p.enabled).count();
     #[cfg(target_os = "linux")]
     let offline_process_configured =
         match load_offline_process_configuration(&paths.offline_process) {
@@ -117,6 +119,7 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             },
             "credential_count": shared_count + isolated_count,
             "provider_profile_count": profile_count,
+            "provider_profiles":profiles.iter().map(|p|serde_json::json!({"id":p.id,"protocol":p.protocol,"enabled":p.enabled})).collect::<Vec<_>>(),
             "permission_mode": permission_mode.as_str(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
@@ -145,6 +148,22 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
         &paths,
         has_config_override(),
     )?;
+    if profile_count != 0 {
+        writeln!(
+            output,
+            "Provider profile flags: {enabled_count} enabled, {} disabled",
+            profile_count - enabled_count
+        )?;
+        for p in &profiles {
+            writeln!(
+                output,
+                "  {} ({:?}): {}",
+                p.id,
+                p.protocol,
+                if p.enabled { "enabled" } else { "disabled" }
+            )?;
+        }
+    }
     if isolated_unavailable {
         writeln!(output, "Saved NVIDIA NIM credentials: unavailable")?;
     }
@@ -283,7 +302,7 @@ pub(super) fn write_status(
     } else {
         writeln!(
             output,
-            "Provider profiles: {profile_count} configured ({})",
+            "Provider profiles: {profile_count} stored ({})",
             paths.provider_profiles.display()
         )?;
     }
@@ -292,4 +311,118 @@ pub(super) fn write_status(
         "Environment values override saved credentials. Use `rejentt setup --reset` to remove these per-user settings."
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::settings::write_private_file;
+    use crate::test_support::{lock_environment, RestoreEnvironmentVariable as Env, TempDir};
+
+    #[test]
+    fn stored_profile_flags_do_not_imply_configured_credentials() {
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let _missing = Env::remove("REJENTT_PROVIDER_ENABLED_API_KEY");
+        let _disabled = Env::set("REJENTT_PROVIDER_DISABLED_API_KEY", "synthetic-hidden-key");
+        let paths = user_settings_paths().unwrap();
+        assert!(paths.model.starts_with(home.path()));
+        let profiles = ["enabled", "disabled"].map(|id| {
+            serde_json::json!({
+                "id": id,
+                "enabled": id == "enabled",
+                "label": "private-label",
+                "protocol": "openai-compatible-chat",
+                "endpoint": "https://example.invalid/private-path",
+                "credential_ref": format!("profile:{id}:api-key")
+            })
+        });
+        let document =
+            serde_json::to_vec(&serde_json::json!({"version":1, "profiles":profiles})).unwrap();
+        write_private_file(&paths.provider_profiles, &document, "test profiles").unwrap();
+
+        for id in ["enabled", "disabled"] {
+            let defaults = format!("provider = {id:?}\nmodel = \"fixture\"\n");
+            write_private_file(&paths.model, defaults.as_bytes(), "test defaults").unwrap();
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(show_status(&mut out, json).unwrap(), 0);
+                let output = String::from_utf8(out).unwrap();
+                for hidden in [
+                    "private-label",
+                    "example.invalid",
+                    "private-path",
+                    "synthetic-hidden-key",
+                    "profile:disabled:api-key",
+                ] {
+                    assert!(!output.contains(hidden));
+                }
+                if json {
+                    let status: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(status["provider_profile_count"], 2);
+                    assert_eq!(
+                        status["provider_profiles"],
+                        serde_json::json!([
+                            {"id":"disabled","protocol":"openai-compatible-chat","enabled":false},
+                            {"id":"enabled","protocol":"openai-compatible-chat","enabled":true}
+                        ])
+                    );
+                    assert_eq!(status["provider_readiness"]["configured"], false);
+                } else {
+                    assert!(output.contains("Provider profiles: 2 stored"));
+                    assert!(output.contains("Provider profile flags: 1 enabled, 1 disabled"));
+                    assert!(output.contains("configured=false"));
+                }
+            }
+            for value in ["synthetic-hidden-key", "invalid\nsynthetic-hidden-key"] {
+                let _key = Env::set("REJENTT_PROVIDER_ENABLED_API_KEY", value);
+                let mut out = Vec::new();
+                assert_eq!(show_status(&mut out, true).unwrap(), 0);
+                assert!(!String::from_utf8_lossy(&out).contains("synthetic-hidden-key"));
+                let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(
+                    status["provider_readiness"]["configured"],
+                    id == "enabled" && value == "synthetic-hidden-key"
+                );
+                assert_eq!(status["provider_readiness"]["verification"], "unknown");
+            }
+            assert_eq!(std::fs::read_to_string(&paths.model).unwrap(), defaults);
+        }
+        assert_eq!(std::fs::read(&paths.provider_profiles).unwrap(), document);
+        assert!(!paths.credentials.exists());
+    }
+
+    #[test]
+    fn status_never_recovers_shared_or_isolated_pending_transactions() {
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let paths = user_settings_paths().unwrap();
+        let pending = br#"{"version":1,"old_key_reference":null,"new_key_reference":null}"#;
+        for path in [paths.nvidia_nim_credentials(), paths.credentials.clone()] {
+            let journal = path.with_file_name("credentials.json.pending");
+            let lock = path.with_file_name("credentials.json.lock");
+            write_private_file(&lock, b"", "test lock").unwrap();
+            write_private_file(&journal, pending, "test pending").unwrap();
+            for routing in ["manual", "automatic"] {
+                let config=format!("provider = \"nvidia_nim\"\nmodel = \"fixture\"\nrouting_mode = \"{routing}\"\n");
+                write_private_file(&paths.model, config.as_bytes(), "test defaults").unwrap();
+                for json in [false, true] {
+                    let mut output = Vec::new();
+                    let code = show_status(&mut output, json).unwrap();
+                    assert_eq!(std::fs::read(&journal).unwrap(), pending);
+                    assert!(!path.exists());
+                    if path == paths.credentials {
+                        assert_ne!(code, 0);
+                    } else {
+                        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+                        assert!(String::from_utf8(output).unwrap().contains("unavailable"));
+                    }
+                }
+            }
+        }
+    }
 }

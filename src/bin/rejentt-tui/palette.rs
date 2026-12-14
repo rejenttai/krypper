@@ -20,15 +20,17 @@ pub(super) enum Command {
     PageUp,
     PageDown,
     Models,
+    Connect,
 }
 
 impl Command {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::FirstReply,
         Self::LatestReply,
         Self::PageUp,
         Self::PageDown,
         Self::Models,
+        Self::Connect,
     ];
 
     fn entry(self) -> (&'static str, &'static str) {
@@ -38,6 +40,7 @@ impl Command {
             Self::PageUp => ("Page up", "PgUp"),
             Self::PageDown => ("Page down", "PgDn"),
             Self::Models => ("Models", "/model"),
+            Self::Connect => ("Connect", "/connect"),
         }
     }
 
@@ -49,6 +52,7 @@ impl Command {
             Self::LatestReply => Some("newest reply"),
             Self::PageUp | Self::PageDown => None,
             Self::Models => Some("choose model"),
+            Self::Connect => Some("provider"),
         };
         if name.starts_with(query) {
             Some(0)
@@ -99,7 +103,9 @@ impl Palette {
         ranked.sort_by_key(|&(rank, _)| rank.unwrap_or(u8::MAX));
         ranked
             .into_iter()
-            .filter(|(_, command)| self.allow_models || *command != Command::Models)
+            .filter(|(_, command)| {
+                self.allow_models || !matches!(command, Command::Models | Command::Connect)
+            })
             .filter_map(|(rank, command)| rank.map(|_| command))
             .collect()
     }

@@ -948,6 +948,20 @@ See [the opt-in Linux profile](offline-cargo-profile.md). See Ollama's
 [tool-calling API example](https://github.com/ollama/ollama/blob/main/docs/capabilities/tool-calling.mdx)
 for its local chat tool-call format.
 
+### List local model IDs
+
+Run `rejentt setup --list-local-models ollama` for `127.0.0.1:11434/api/tags`
+or `rejentt setup --list-local-models lmstudio` for `127.0.0.1:1234/v1/models`.
+Only use this with a trusted runtime on that port. Each invocation makes one
+direct GET with no credentials, redirects, proxy, prompt, download or saved
+changes. The client does not reuse lists. It rejects cache warnings, nonzero
+Age, invalid replies, and responses over 512 KiB or 512 rows. The deadline
+is five seconds. Empty results are distinct from unavailable or stale replies.
+
+IDs are advisory, not proof of entitlement, local residency or tool support.
+Use manual Ollama selection in `rejentt setup`. Listing LM Studio does not
+register an execution route. Ordinary setup and browsing do not run this probe.
+
 ### Guided per-user setup
 
 Run `rejentt setup` from any directory to choose a provider, search the offline
@@ -1052,6 +1066,24 @@ always writes to the ordinary per-user configuration directory.
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
 from a different file. Rejentt does not move existing settings directories.
 
+### Rotate or remove one key
+
+For a built-in provider with a single dedicated key, use
+`rejentt setup --save-key openai` to enter or replace its key at a hidden
+terminal prompt. Use `rejentt setup --remove-key openai` to forget only that
+saved key. Substitute the exact built-in selector. Neither command changes
+the default model, contacts a provider, or revokes a key at its issuer.
+Confirm to save or decline to leave the store unchanged. Do not put keys in
+command arguments. For shared credentials or multi-field providers, use
+interactive `rejentt setup` instead. For a custom profile, change its
+[scoped environment variable](#trusted-provider-profiles).
+
+If removing a key does not disconnect the provider, check for a matching
+environment variable. If a write was interrupted, unlock the vault and
+retry through normal setup. Status reports unavailable or interrupted
+credential stores without attempting journal recovery. Do not delete lock
+or pending files. A configured provider is not a verified connection.
+
 ### Browse provider connections
 
 Run `rejentt providers` to browse the bundled provider directory without
@@ -1081,7 +1113,8 @@ called `nvidia` distinct; its credentials and destination are unchanged.
 Setup saves the built-in NVIDIA NIM key in an encrypted file separate from
 the shared provider credentials in the ordinary Rejentt settings directory.
 
-Use the current build's `rejentt setup --reset` to remove both stores.
+Use `rejentt setup --remove-key nvidia_nim` for just this saved key. Only use
+`rejentt setup --reset` to remove both stores and all other settings.
 Reset attempts key
 removal in both stores before deleting unrelated settings. If Rejentt cannot
 establish its private setup/reset lock, reset stops without deleting settings
@@ -1095,7 +1128,26 @@ See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/
 
 ### Trusted provider profiles
 
-To connect an endpoint that uses one of Rejentt's existing protocols, create
+Run `rejentt setup --add-profile` in a terminal. Enter a new profile ID,
+the exact protocol and a trusted endpoint **without secrets**. Check the
+destination before confirming. The ID doubles as the label. For hosted
+protocols, set the displayed profile-specific environment variable after
+saving. Existing IDs cannot be replaced. A saved default pointing at that ID
+or an existing corresponding key blocks a new hosted binding. No connection
+test runs, and no key or default is written. Select the profile and model
+explicitly as described below.
+
+Use `rejentt setup --status` to see profile IDs, protocols and activation
+flags. An enabled profile is not proof of a working credential or model.
+For separate accounts use distinct IDs and environment keys; explicitly
+select one with `--provider ID --model MODEL`. To suspend a route, run
+`rejentt setup --disable-profile ID` and confirm. For future selections
+that profile is unavailable even if its key is present. This is not
+credential revocation: existing tasks, keys and defaults remain unchanged.
+Run `rejentt setup --enable-profile ID`, re-enter the exact trusted endpoint
+and confirm to restore it. Neither command sends a test request.
+
+Alternatively, create
 `provider-profiles.json` in the ordinary per-user configuration directory
 (`$XDG_CONFIG_HOME/rejentt/` or `$HOME/.config/rejentt/`). This file is never
 read from `REJENTT_CONFIG` or the task workspace. On Unix, keep it private with
@@ -1132,8 +1184,7 @@ followed.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the
-environment, or save a value under that exact name in the separate per-user
-`credentials.json`. Environment values override saved values. The profile
+environment. Environment values override existing saved values. The profile
 file stores only the fixed credential reference; it cannot define headers,
 authentication schemes, aliases, endpoint templates, or code.
 
@@ -1145,8 +1196,8 @@ custom profile; use `--provider` or the per-user model configuration. Either
 choice is the user's explicit opt-in to send task data to that profile.
 `--no-config` ignores saved model defaults and saved credentials;
 an explicit `--provider my-worker` still loads its per-user profile and can use
-the profile's environment variable. Profile editing is file-based in this
-phase; interactive setup management is planned for the later CLI/TUI phase.
+the profile's environment variable. To undo the addition, remove only its entry from the private file and unset
+its environment variable. Do not use a full reset for one profile.
 
 The JSON schema is versioned and strict. It supports at most 16 profiles and
 64 KiB, rejects unknown fields and built-in selector conflicts, and fails

@@ -17,9 +17,11 @@ without taking over the terminal.
 The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
 
 The scripted preview and read-only viewers do not connect to a model. The native
-chat pilot uses the existing task host instead: set a manual built-in default
-with `rejentt setup`, open `--take-terminal --chat WORKSPACE` with an absolute
-workspace, and type and submit a message with Enter. Opening the terminal or
+chat pilot uses the existing task host instead. Open
+`rejentt-tui --take-terminal --chat WORKSPACE` with an absolute workspace path.
+If no model is selected, use `/connect` as described below or run `rejentt setup`
+in a separate terminal, then restart chat. With a model selected, type a
+message and press Enter to submit it. Opening the terminal or
 editing a draft does not contact the provider. Before sending, check the model
 and provider shown in the terminal. Enter sends the draft to that provider; a
 hosted provider can also receive the contents of any permitted workspace
@@ -33,9 +35,44 @@ To switch models in this chat, enter `/model` or open the command palette with
 Ctrl+P and choose **Models**. The picker lists models from configured built-in
 connections by provider. Choosing a model updates only this chat's selection;
 it does not send the draft or change the saved default. Esc closes the picker
-without changing either. Configure new connections separately with `rejentt setup`.
+without changing either.
 
-The pilot does not edit settings, offer automatic routing, or enable write or
+### Choose a first default
+
+In native chat on Linux or macOS, open `/connect` or Ctrl+P → **Connect**.
+Search by ID, alias, or label. Use Up/Down and Enter to choose a row. Widen
+the terminal if the full selection or confirmation does not fit.
+
+| Row | What to do |
+| --- | --- |
+| Environment variable, e.g. `openai / OPENAI_API_KEY` | Set that variable before starting chat. Choose a model from the bundled catalog. Never paste a key into search. |
+| `ollama / manual local model` | Enter an existing local model ID, not a URL or cloud model. Nothing is discovered, downloaded or probed. |
+| CLI setup | Use `rejentt setup` for routes with additional fields, such as Cloudflare account credentials. |
+| Listed only | No built-in connection method. Searching for an alias does not enable a route. |
+
+If a required environment key is missing or invalid, the picker shows the
+variable name, not its value. Do not paste a key into the picker. Press
+**Enter** to choose another provider or **Esc** to cancel. If first setup
+is unavailable, check `rejentt setup --status` outside chat.
+
+Check the exact provider and model, then press **Y** to save or **Esc** to
+cancel. Saving does not switch the current chat, send a draft or store the
+key. Start a new chat with the environment variable still set to use the
+default. If the key changes, update it in your environment and restart;
+environment values take precedence over saved credentials.
+
+Use [the offline directory](CLI_REFERENCE.md#browse-provider-connections)
+to inspect methods and field names. The [bundled catalog](models-dev-catalog.md)
+describes published models, not your account's access. Neither browsing nor
+saving tests a connection. An optional CLI connection test may incur charges.
+
+For existing settings, a configuration override or a failed save, inspect
+`rejentt setup --status` and use `rejentt setup` to reselect the previous
+default. Do not reset all settings to switch one model. A custom endpoint
+requires a [trusted CLI profile](CLI_REFERENCE.md#trusted-provider-profiles);
+the native picker does not accept endpoint URLs or edit profiles.
+
+The pilot does not replace existing defaults, offer automatic routing, or enable write or
 process tools. Each submission is a separate task: the displayed transcript
 is not sent as conversation memory. The Windows preview has automated ConPTY
 coverage; it does not provide native chat, read-only event viewers, checkpoint

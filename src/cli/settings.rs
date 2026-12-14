@@ -489,7 +489,6 @@ pub(super) fn load_credentials(
 
 /// Inspect saved credentials for display only. Do not create or recover a
 /// transaction, even if opening the normal store would do so.
-#[cfg(feature = "tui")]
 pub(super) fn load_credentials_for_browse(
     path: &Path,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
@@ -497,7 +496,6 @@ pub(super) fn load_credentials_for_browse(
     load_credentials_for_browse_using(path, &*key_store)
 }
 
-#[cfg(any(test, feature = "tui"))]
 fn load_credentials_for_browse_using(
     path: &Path,
     key_store: &dyn MasterKeyStore,
@@ -1108,7 +1106,7 @@ fn remove_noncredential_settings(paths: &UserSettingsPaths) -> Result<(), Settin
     remove_file_if_present(&paths.model, "model configuration").map_err(SettingsResetError::File)
 }
 
-fn credential_file_or_journal_exists(path: &Path) -> Result<bool, CredentialStoreError> {
+pub(super) fn credential_file_or_journal_exists(path: &Path) -> Result<bool, CredentialStoreError> {
     for candidate in [path.to_owned(), credential_journal_path(path)] {
         match fs::symlink_metadata(&candidate) {
             Ok(_) => return Ok(true),

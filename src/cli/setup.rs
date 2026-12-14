@@ -1,7 +1,13 @@
 //! Interactive, per-user model and provider configuration.
 
+mod activation;
+mod add_profile;
+#[cfg(feature = "tui")]
+pub(super) mod first_connection;
 mod input;
+mod local_models;
 mod modes;
+mod saved_key;
 mod status;
 
 #[cfg(test)]
@@ -70,10 +76,30 @@ pub(super) fn run(
     }
 
     let (mode, status_json) = match arguments {
+        [option, runtime] if option == "--list-local-models" => {
+            return local_models::list(runtime, output, error);
+        }
+        [option] if option == "--add-profile" => (SetupMode::AddProfile, false),
+        [option, _] if option == "--enable-profile" || option == "--disable-profile" => {
+            (SetupMode::Activation(option == "--enable-profile"), false)
+        }
         [] => (SetupMode::Configure, false),
         [argument] if argument == "--status" => (SetupMode::Status, false),
         [status, json] if status == "--status" && json == "--json" => (SetupMode::Status, true),
         [argument] if argument == "--reset" => (SetupMode::Reset, false),
+        [option, selector] if option == "--save-key" || option == "--remove-key" => {
+            let Some(change) = selector
+                .to_str()
+                .and_then(|id| saved_key::Change::resolve(id, option == "--remove-key"))
+            else {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "use a canonical built-in provider with one dedicated API key",
+                );
+            };
+            (SetupMode::SavedKey(change), false)
+        }
         _ => return usage_error(error, Some("setup"), "unrecognized or duplicate option"),
     };
 
@@ -99,6 +125,15 @@ pub(super) fn run(
         }
     };
 
+    if let SetupMode::Activation(enabled) = mode {
+        return activation::run(&paths, &arguments[1], enabled, input, output, error);
+    }
+    if mode == SetupMode::AddProfile {
+        return add_profile::run(&paths, input, output, error);
+    }
+    if let SetupMode::SavedKey(change) = mode {
+        return change.run(&paths, input, output, error, input::prompt_required_secret);
+    }
     if mode == SetupMode::Reset {
         return reset_settings(&paths, input, output, error);
     }

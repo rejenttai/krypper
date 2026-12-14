@@ -857,3 +857,291 @@ fn assert_nvidia_setup_rejects_reset_at_confirmation(
     assert!(!paths.credentials.exists());
     assert!(!paths.nvidia_nim_credentials().exists());
 }
+
+#[test]
+fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
+    use saved_key::Change;
+    for id in [
+        "ollama",
+        "anthropic",
+        "openAI",
+        "custom:work",
+        "https://invalid.example",
+        "",
+    ] {
+        assert!(Change::resolve(id, true).is_none());
+    }
+    for (id, field) in [
+        ("openai", "OPENAI_API_KEY"),
+        ("nvidia_nim", NVIDIA_NIM_API_KEY),
+    ] {
+        let dir = crate::test_support::TempDir::new();
+        let paths = settings_paths(&dir);
+        let mut store = CredentialStore::empty();
+        store.insert("GEMINI_API_KEY", "synthetic-other".into());
+        save_credentials(&paths.credentials, &mut store).unwrap();
+        let target = if field == NVIDIA_NIM_API_KEY {
+            paths.nvidia_nim_credentials()
+        } else {
+            paths.credentials.clone()
+        };
+        let before = fs::read(&paths.credentials).unwrap();
+        fs::write(&paths.model, b"unchanged model").unwrap();
+        fs::write(&paths.provider_profiles, b"unchanged profiles").unwrap();
+        for (key, answer, expected) in [
+            (Some("synthetic-cancel"), "n\n", None),
+            (Some("synthetic-first"), "y\n", Some("synthetic-first")),
+            (Some("synthetic-next"), "y\n", Some("synthetic-next")),
+            (None, "", Some("synthetic-next")),
+            (None, "y\n", None),
+            (None, "y\n", None),
+        ] {
+            let previous = fs::read(&target).ok();
+            let mut output = Vec::new();
+            let mut error = Vec::new();
+            let code = Change::resolve(id, key.is_none())
+                .unwrap()
+                .run(
+                    &paths,
+                    &mut answer.as_bytes(),
+                    &mut output,
+                    &mut error,
+                    |_, _| Ok(key.unwrap().into()),
+                )
+                .unwrap();
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&error));
+            assert!(error.is_empty());
+            assert!(!String::from_utf8_lossy(&output).contains("synthetic-"));
+            let document = fs::read(&target).ok();
+            if answer != "y\n" {
+                assert_eq!(previous, document);
+            }
+            if let Some(bytes) = document {
+                assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-"));
+            }
+            let saved = load_credentials(&target).unwrap();
+            assert_eq!(saved.as_ref().and_then(|s| s.get(field)), expected);
+            assert_eq!(
+                load_credentials(&paths.credentials)
+                    .unwrap()
+                    .unwrap()
+                    .get("GEMINI_API_KEY"),
+                Some("synthetic-other")
+            );
+            if field == NVIDIA_NIM_API_KEY {
+                assert_eq!(fs::read(&paths.credentials).unwrap(), before);
+            }
+            assert_eq!(fs::read(&paths.model).unwrap(), b"unchanged model");
+            assert_eq!(
+                fs::read(&paths.provider_profiles).unwrap(),
+                b"unchanged profiles"
+            );
+        }
+    }
+}
+
+#[test]
+fn dedicated_saved_key_rejects_locked_store_and_conflicting_rotation() {
+    use crate::cli::credential_vault::{fail_next_retrieval_for, CredentialsEnvelope};
+    let dir = crate::test_support::TempDir::new();
+    let paths = settings_paths(&dir);
+    let mut store = CredentialStore::empty();
+    store.insert("OPENAI_API_KEY", "synthetic-first".into());
+    save_credentials(&paths.credentials, &mut store).unwrap();
+    let mut expected = fs::read(&paths.credentials).unwrap();
+    let change = saved_key::Change::resolve("openai", false).unwrap();
+    for locked in [true, false] {
+        let mut error = Vec::new();
+        let code = change
+            .run(
+                &paths,
+                &mut &b"y\n"[..],
+                &mut Vec::new(),
+                &mut error,
+                |_, _| {
+                    if locked {
+                        fail_next_retrieval_for(
+                            CredentialsEnvelope::parse(&expected)
+                                .unwrap()
+                                .key_reference(),
+                        );
+                    } else {
+                        store.insert("OPENAI_API_KEY", "synthetic-concurrent".into());
+                        save_credentials(&paths.credentials, &mut store).unwrap();
+                        expected = fs::read(&paths.credentials).unwrap();
+                    }
+                    Ok("synthetic-refused".into())
+                },
+            )
+            .unwrap();
+        assert_ne!(code, 0);
+        assert!(!String::from_utf8_lossy(&error).contains("synthetic-"));
+        assert_eq!(fs::read(&paths.credentials).unwrap(), expected);
+    }
+}
+
+#[test]
+fn setup_does_not_accept_a_key_as_an_argument_or_echo_it() {
+    for option in ["--save-key", "--remove-key"] {
+        let mut error = Vec::new();
+        let args = [option.into(), "openai".into(), "synthetic-argument".into()];
+        assert_ne!(
+            run(&args, &mut io::empty(), &mut Vec::new(), &mut error).unwrap(),
+            0
+        );
+        assert!(!String::from_utf8_lossy(&error).contains("synthetic-argument"));
+    }
+}
+
+#[test]
+fn interactive_profile_requires_explicit_scope_and_preserves_existing_routes() {
+    use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let run = |form: &str| {
+        add_profile::run(
+            &paths,
+            &mut form.as_bytes(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    };
+    let base =
+        "fixture-endpoint\nopenai-compatible-chat\nhttps://example.invalid/v1/chat/completions\n";
+    assert_eq!(run(&format!("{base}n\n")), 0);
+    assert!(!paths.model.parent().unwrap().exists());
+    for invalid in [
+        "http://example.invalid/chat",
+        "https://user@example.invalid/chat",
+        "https://example.invalid?key=secret",
+        "https://example.invalid/#token",
+        "https://example.invalid:0/chat",
+    ] {
+        assert_ne!(
+            run(&format!(
+                "fixture-endpoint\nopenai-compatible-chat\n{invalid}\ny\n"
+            )),
+            0
+        );
+        assert!(!paths.provider_profiles.exists());
+    }
+    assert_eq!(run(&format!("{base}y\n")), 0);
+    let saved = fs::read(&paths.provider_profiles).unwrap();
+    assert_ne!(
+        run("fixture-endpoint\nopenai-responses\nhttps://second.invalid/responses\ny\n"),
+        0
+    );
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), saved);
+    assert_eq!(
+        run("fixture-local\nollama-chat\nhttp://127.0.0.1:11434\ny\n"),
+        0
+    );
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    let selected = selected_profile(&profiles, "fixture-endpoint", "model").unwrap();
+    let key = selected.credential_name();
+    let (_, endpoint, _) = selected.into_target();
+    assert_eq!(endpoint, "https://example.invalid/v1/chat/completions");
+    assert_eq!(
+        key.as_deref(),
+        Some("REJENTT_PROVIDER_FIXTURE_ENDPOINT_API_KEY")
+    );
+    let selected = selected_profile(&profiles, "fixture-local", "model").unwrap();
+    let key = selected.credential_name();
+    let (_, endpoint, _) = selected.into_target();
+    assert_eq!(endpoint, "http://127.0.0.1:11434/api/chat");
+    assert_eq!(key, None);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_profile_never_rebinds_orphaned_keys_or_model_defaults() {
+    let _lock = lock_environment();
+    let directory = TempDir::new();
+    let paths = settings_paths(&directory);
+    let attempt = || {
+        add_profile::run(&paths,&mut &b"fixture-unbound\nopenai-responses\nhttps://example.invalid/v1/responses\ny\n"[..],&mut Vec::new(),&mut Vec::new()).unwrap()
+    };
+    let key = "REJENTT_PROVIDER_FIXTURE_UNBOUND_API_KEY";
+    let _restore = RestoreEnvironmentVariable::remove(key);
+    {
+        let _env = RestoreEnvironmentVariable::set(key, "synthetic");
+        assert_ne!(attempt(), 0);
+        assert!(!paths.provider_profiles.exists());
+    }
+    let config = b"provider = \"fixture-unbound\"\nmodel = \"unchanged\"\n";
+    fs::write(&paths.model, config).unwrap();
+    assert_ne!(attempt(), 0);
+    assert!(!paths.provider_profiles.exists());
+    assert_eq!(fs::read(&paths.model).unwrap(), config);
+}
+
+#[test]
+fn profile_activation_is_exact_reversible_and_does_not_rebind_credentials() {
+    use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    for id in ["fixture-one", "fixture-two"] {
+        let form = format!("{id}\nopenai-responses\nhttps://{id}.invalid/responses\ny\n");
+        assert_eq!(
+            add_profile::run(
+                &paths,
+                &mut form.as_bytes(),
+                &mut Vec::new(),
+                &mut Vec::new()
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let before = fs::read(&paths.provider_profiles).unwrap();
+    let run = |id: &str, enable, form: &str| {
+        let mut output = Vec::new();
+        let result = activation::run(
+            &paths,
+            id.as_ref(),
+            enable,
+            &mut form.as_bytes(),
+            &mut output,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!String::from_utf8(output).unwrap().contains(".invalid"));
+        result
+    };
+    assert_ne!(run("fixture-missing", false, "yes\n"), 0);
+    assert_eq!(run("fixture-one", false, "n\n"), 0);
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), before);
+    assert_eq!(run("fixture-one", false, "y\n"), 0);
+    let disabled = fs::read(&paths.provider_profiles).unwrap();
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    assert!(selected_profile(&profiles, "fixture-one", "m").is_err());
+    assert_eq!(
+        selected_profile(&profiles, "fixture-two", "m")
+            .unwrap()
+            .credential_name()
+            .as_deref(),
+        Some("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY")
+    );
+    assert_ne!(
+        run(
+            "fixture-one",
+            true,
+            "https://fixture-two.invalid/responses\ny\n"
+        ),
+        0
+    );
+    assert_eq!(run("fixture-one", false, ""), 0);
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), disabled);
+    assert_eq!(
+        run(
+            "fixture-one",
+            true,
+            "https://fixture-one.invalid/responses\ny\n"
+        ),
+        0
+    );
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), before);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
+}
