@@ -516,3 +516,217 @@ fn ordinary_catalog_lookup_does_not_use_a_transport() {
     assert!(!crate::catalog_data::models().unwrap().is_empty());
     assert_eq!(transport.calls.get(), 0);
 }
+
+fn price_query() -> PriceQuery<'static> {
+    PriceQuery {
+        selector: "groq",
+        catalog_provider: "groq",
+        adapter_id: "openai-compatible-chat",
+        model: "shared",
+        context_tokens: Some(100),
+        service_tier: None,
+    }
+}
+
+fn reference(query: PriceQuery<'_>, cost: Value) -> ReferencePrice {
+    let bytes = serde_json::json!({
+        "groq": {"models":{"shared":{"cost":cost}}},
+        "mistral": {"models":{"shared":{"cost":{"input":8}}}},
+        "cloudflare-workers-ai":{"models":{"shared":{"cost":{"input":9}}}}
+    })
+    .to_string();
+    let (catalog, quote) = ModelsDevSource
+        .parse_with_reference_price(bytes.as_bytes(), 100, 110, query)
+        .unwrap();
+    assert_eq!(
+        catalog,
+        ModelsDevSource.parse(bytes.as_bytes(), 100).unwrap()
+    );
+    quote
+}
+
+#[test]
+fn reference_price_requires_unambiguous_host_model_and_api() {
+    let q = price_query();
+    let cost = serde_json::json!({"input":0,"cache_write":4});
+    let declared = |n: u64, write| ReferencePrice::Declared {
+        context_over: None,
+        usd_per_million_tokens: TokenRates {
+            input: Some(n.into()),
+            output: None,
+            cache_read: None,
+            cache_write: write,
+        },
+    };
+    assert_eq!(reference(q, cost.clone()), declared(0, Some(4.into())));
+    assert_eq!(
+        reference(
+            PriceQuery {
+                selector: "mistral",
+                catalog_provider: "mistral",
+                ..q
+            },
+            cost.clone()
+        ),
+        declared(8, None)
+    );
+    for query in [
+        PriceQuery {
+            selector: "mistral",
+            ..q
+        },
+        PriceQuery {
+            adapter_id: "openai-responses",
+            ..q
+        },
+        PriceQuery {
+            model: "SHARED",
+            ..q
+        },
+        PriceQuery {
+            service_tier: Some("fast"),
+            ..q
+        },
+        PriceQuery {
+            selector: "cloudflare",
+            catalog_provider: "cloudflare-workers-ai",
+            ..q
+        },
+        PriceQuery {
+            selector: "cloudflare-ai-gateway",
+            catalog_provider: "cloudflare-workers-ai",
+            ..q
+        },
+    ] {
+        assert_eq!(reference(query, cost.clone()), ReferencePrice::Unknown);
+    }
+}
+
+#[test]
+fn reference_price_uses_the_highest_strict_context_threshold_without_inheriting_cache() {
+    let cost = serde_json::json!({"input":1,"cache_read":7,"tiers":[
+        {"input":3,"tier":{"type":"context","size":200}},
+        {"input":2,"tier":{"type":"context","size":100}}
+    ]});
+    for (tokens, expected, over) in [
+        (100, 1u64, None),
+        (101, 2, Some(100)),
+        (200, 2, Some(100)),
+        (201, 3, Some(200)),
+    ] {
+        let q = PriceQuery {
+            context_tokens: Some(tokens),
+            ..price_query()
+        };
+        let ReferencePrice::Declared {
+            context_over,
+            usd_per_million_tokens: rates,
+        } = reference(q, cost.clone())
+        else {
+            panic!("missing tier")
+        };
+        assert_eq!(context_over, over);
+        assert_eq!(rates.input, Some(expected.into()));
+        assert_eq!(rates.cache_read, (tokens == 100).then(|| 7.into()));
+    }
+    assert_eq!(
+        reference(
+            PriceQuery {
+                context_tokens: None,
+                ..price_query()
+            },
+            cost
+        ),
+        ReferencePrice::Unknown
+    );
+}
+
+#[test]
+fn reference_price_never_guesses_unavailable_rates_or_tier_conditions() {
+    use serde_json::json;
+    for cost in [
+        json!(null),
+        json!({}),
+        json!({"input":-1}),
+        json!({"input":3,"currency":"EUR"}),
+        json!({"input":4,"tiers":[{"tier":{"type":"service","size":10}}]}),
+        json!({"input":4,"tiers":[{"tier":{"type":"context","size":1}},{"tier":{"type":"context","size":1}}]}),
+        json!({"input":4,"tiers":[{"tier":{"type":"context","size":1e30}}]}),
+        json!({"input":4,"tiers":[{"tier":{"type":"context","size":0,"service_tier":"fast"}}]}),
+    ] {
+        assert_eq!(reference(price_query(), cost), ReferencePrice::Unknown);
+    }
+    assert_eq!(
+        reference(price_query(), json!({"input":5,"unit":"image"})),
+        ReferencePrice::NonToken
+    );
+}
+
+#[test]
+fn reference_price_tracks_snapshot_digest_time_and_freshness() {
+    let read = |rate, retrieved, now| {
+        let bytes =
+            serde_json::json!({"groq":{"models":{"shared":{"cost":{"output":rate}}}}}).to_string();
+        ModelsDevSource
+            .parse_with_reference_price(bytes.as_bytes(), retrieved, now, price_query())
+            .unwrap()
+    };
+    let (first, old) = read(5, 10, 11);
+    let (second, new) = read(6, 20, 21);
+    assert_ne!(
+        first.provenance.source_sha256,
+        second.provenance.source_sha256
+    );
+    assert_eq!(second.provenance.retrieved_at_unix, 20);
+    assert_ne!(old, new);
+    assert_eq!(
+        read(5, 10, 11 + MAX_CATALOG_CACHE_AGE_SECONDS).1,
+        ReferencePrice::Stale
+    );
+    assert_eq!(read(5, 10, 9).1, ReferencePrice::Unknown);
+}
+
+#[test]
+fn replacing_a_source_retires_its_models_without_refreshing_other_sources() {
+    const UPDATED: &[u8] = br#"{"groq":{"models":{"replacement":{"name":"New"}}}}"#;
+    for via_transport in [false, true] {
+        let directory = TestDirectory::new();
+        let path = directory.0.path().join("catalog.json");
+        let original =
+            import_catalog_payload(&path, &CloudflareWorkersAiSource, CLOUDFLARE_FIXTURE, 10)
+                .unwrap()
+                .snapshot
+                .contributions
+                .remove(0);
+        import_catalog_payload(&path, &ModelsDevSource, MODELS_DEV_FIXTURE, 11).unwrap();
+        let now = 11 + MAX_CATALOG_CACHE_AGE_SECONDS;
+        let updated = if via_transport {
+            refresh_catalog(
+                &path,
+                &[&ModelsDevSource],
+                &FixtureTransport::response(UPDATED),
+                now,
+            )
+            .unwrap()
+        } else {
+            import_catalog_payload(&path, &ModelsDevSource, UPDATED, now).unwrap()
+        };
+        assert!(updated.updated && !updated.used_last_known_good);
+        assert!(updated.cache_is_stale);
+        let saved = read_catalog_cache(&path).unwrap().unwrap();
+        assert_eq!(updated.snapshot, saved);
+        assert_eq!(saved.contributions.len(), 2);
+        assert!(saved.contributions.contains(&original));
+        let replacement = ModelsDevSource.parse(UPDATED, now).unwrap();
+        assert!(saved.contributions.contains(&replacement));
+        let merged = saved.merged().unwrap();
+        let retained = merged
+            .models
+            .iter()
+            .find(|item| item.model.id == "@cf/test/model")
+            .unwrap();
+        assert_eq!(retained.sources, [CatalogSourceId::cloudflare_workers_ai()]);
+        assert_eq!(retained.pricing, None);
+        assert_eq!(merged.models.len(), 2);
+    }
+}
