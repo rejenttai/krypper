@@ -14,6 +14,7 @@ mod contracts;
 pub mod core;
 pub mod frontend;
 pub mod harness;
+mod http_tls;
 pub mod memory;
 pub mod routing;
 pub mod streaming;
