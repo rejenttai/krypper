@@ -8,11 +8,17 @@ use tempfile::TempDir;
 const CANARY: &str = "confidential_marker";
 
 fn context(root: &Path, args: &[&str]) -> Output {
+    // An instrumented child must not write its profile into the searched workspace.
+    let profiles = TempDir::new().unwrap();
+    let profile_file = std::env::var_os("LLVM_PROFILE_FILE")
+        .filter(|path| Path::new(path).is_absolute())
+        .unwrap_or_else(|| profiles.path().join("context-%p.profraw").into_os_string());
     Command::new(env!("CARGO_BIN_EXE_rejentt"))
         .current_dir(root)
         .env_clear()
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root)
+        .env("LLVM_PROFILE_FILE", profile_file)
         .arg("context")
         .args(args)
         .output()
@@ -30,7 +36,12 @@ fn compare(root: &Path, goal: &str, map: bool) -> Value {
     assert!(full.get("model_window_occupancy").is_none());
     args.push("--summary");
     let result = context(root, &args);
-    assert!(result.status.success() && result.stderr.is_empty());
+    assert!(
+        result.status.success() && result.stderr.is_empty(),
+        "context summary failed: {}: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr)
+    );
     assert!(!String::from_utf8_lossy(&result.stdout).contains(CANARY));
     let summary: Value = serde_json::from_slice(&result.stdout).unwrap();
     let entries = full[if map { "modules" } else { "snippets" }]
@@ -124,7 +135,12 @@ fn summary_is_a_switch_only_outside_literal_values() {
         let mut summary = args;
         summary.push("--summary");
         let result = context(root.path(), &summary);
-        assert!(result.status.success() && result.stderr.is_empty());
+        assert!(
+            result.status.success() && result.stderr.is_empty(),
+            "context summary failed: {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr)
+        );
         let counts: Value = serde_json::from_slice(&result.stdout).unwrap();
         assert_eq!(counts["entry_bytes"], full["bytes"]);
         assert_eq!(counts["model_window_occupancy"], "unknown");
