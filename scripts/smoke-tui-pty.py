@@ -2394,9 +2394,13 @@ def smoke_chat_model_modal(binary):
                     os.write(master, b"\x1b")
                     screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
                     wait_draft_at_caret()
+                    if select.select([fixture.socket], [], [], 0.15)[0]:
+                        raise RuntimeError("cancelling the model menu queued a request before submit")
                     os.write(master, b"X\r")
                     fixture.step(1)
                     screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+                if select.select([fixture.socket], [], [], 0.15)[0]:
+                    raise RuntimeError("the model menu left an unexpected request queued")
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
                 if (
