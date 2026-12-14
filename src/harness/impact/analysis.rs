@@ -114,7 +114,14 @@ pub(crate) fn analyze_plan(
             }
         }
         symbols.extend(changed_symbols);
-        let (public_api_status, public_api_symbols) = public_api_changes(&file.before, &file.after);
+        let (mut public_api_status, public_api_symbols) =
+            public_api_changes(&file.before, &file.after);
+        // Retain Changed and Unknown: both trigger review of embedded Rust declarations.
+        if file.path.extension().is_none_or(|ext| ext != "rs")
+            && public_api_status == PublicApiStatus::NoChangeDetected
+        {
+            public_api_status = PublicApiStatus::NotApplicable;
+        }
         if public_api_status == PublicApiStatus::Unknown {
             report.coverage = Some(ImpactCoverage::Partial);
             report.unknowns.push(format!(
