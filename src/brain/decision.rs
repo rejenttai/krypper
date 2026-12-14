@@ -640,13 +640,9 @@ impl OllamaDecisionSource {
                 }
                 Ok(())
             };
-            post_chat_stream(
-                &self.agent,
-                self.address,
-                &request,
-                cancellation,
-                accept_record,
-            )?;
+            with_local_decision_agent(&self.agent, self.address, cancellation, |agent| {
+                post_chat_stream(agent, self.address, &request, cancellation, accept_record)
+            })?;
             if task_cancellation_requested(cancellation) {
                 return Ok(DecisionSelection {
                     action: WorkspaceAction::Cancel,
@@ -671,7 +667,9 @@ impl OllamaDecisionSource {
         }
         let response = match self.profile_endpoint.as_deref() {
             Some(endpoint) => post_chat_at_endpoint(&self.agent, endpoint, &request)?,
-            None => post_chat(&self.agent, self.address, &request)?,
+            None => with_local_decision_agent(&self.agent, self.address, cancellation, |agent| {
+                post_chat(agent, self.address, &request)
+            })?,
         };
         let (selection, usage) = parse_ollama_decision(&response, &advertised_tools)?;
         if self.has_builtin_endpoint() {
