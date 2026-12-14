@@ -1,10 +1,10 @@
-//! Presentation of headings, fenced code, and diff examples for read-only viewers.
+//! Presentation of headings, checklists, fenced code, and diff examples for read-only viewers.
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Text};
 use std::ops::Range;
 
-/// Style simple headings and complete fences in recorded reply text. Keep
+/// Style simple headings, checklists and complete fences in recorded reply text. Keep
 /// the original lines unless the viewer explicitly folds a diff body.
 pub(crate) fn recorded_reply_text<'a>(
     text: &'a str,
@@ -102,6 +102,9 @@ fn emphasize_reply_lines(
         let Some((indent, kind, width, suffix)) = fence_prefix(line) else {
             if opening.is_none() && simple_heading(line) {
                 lines[index].style = Style::default().add_modifier(Modifier::BOLD);
+            } else if opening.is_none() && simple_checklist(line, line_start, normalized_tabs) {
+                // Both states get identical emphasis: reply text is not task status.
+                lines[index].style = Style::default().add_modifier(Modifier::ITALIC);
             }
             continue;
         };
@@ -166,6 +169,39 @@ fn simple_heading(line: &str) -> bool {
         && line[width..]
             .strip_prefix(' ')
             .is_some_and(|title| !title.trim().is_empty())
+}
+
+/// Recognize literal markers only, never spaces introduced by tab normalization.
+fn simple_checklist(line: &str, start: usize, normalized_tabs: &[usize]) -> bool {
+    let item = line.trim_start_matches(' ');
+    if line.len() - item.len() > 3 {
+        return false;
+    }
+    let marker = if let Some(marker) = item.strip_prefix("- ") {
+        marker
+    } else {
+        let digits = item.bytes().take_while(u8::is_ascii_digit).count();
+        if !(1..=9).contains(&digits) {
+            return false;
+        }
+        let Some(marker) = item[digits..].strip_prefix(". ") else {
+            return false;
+        };
+        marker
+    };
+    let Some(label) = marker
+        .strip_prefix("[ ] ")
+        .or_else(|| marker.strip_prefix("[x] "))
+        .or_else(|| marker.strip_prefix("[X] "))
+    else {
+        return false;
+    };
+    let marker_end = start + (line.len() - label.len());
+    let next = normalized_tabs.partition_point(|&tab| tab < start);
+    !label.trim().is_empty()
+        && normalized_tabs
+            .get(next)
+            .is_none_or(|&tab| tab >= marker_end)
 }
 
 /// Color only the existing line prefixes of explicitly labeled diff
@@ -280,6 +316,76 @@ fn fence_prefix(line: &str) -> Option<(usize, u8, usize, &str)> {
 mod tests {
     use super::*;
     use ratatui::widgets::{Paragraph, Wrap};
+
+    #[test]
+    fn checklist_lines_keep_literal_text_and_unicode_wrapping() {
+        let input = "- [ ] ข้อความภาษาไทย\n  - [x] 漢字🙂 with spaces\n   10. [X] done\n123456789. [ ] milestone";
+        let range = 0..input.len();
+        for styled in [
+            recorded_reply_text(input, &[], false),
+            live_reply_text(input, std::slice::from_ref(&range), &[], true, false),
+        ] {
+            for (line, source) in styled.lines.iter().zip(input.lines()) {
+                assert_eq!(diff_line_text(line), source);
+                assert_eq!(line.style, Style::default().add_modifier(Modifier::ITALIC));
+            }
+            for width in [7, 13, 40] {
+                let wrap = Wrap { trim: false };
+                assert_eq!(
+                    Paragraph::new(styled.clone()).wrap(wrap).line_count(width),
+                    Paragraph::new(input).wrap(wrap).line_count(width)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn checklist_emphasis_waits_for_complete_reply_lines_and_ignores_literals() {
+        let input = "- [x] one\n- [ ] activity\n- [ ] two";
+        let replies = [0..9, 25..input.len()];
+        for end in 26..=input.len() {
+            let frame = &input[..end];
+            let open = live_reply_text(frame, &[0..9, 25..end], &[], false, false);
+            assert!(open.lines[0].style.add_modifier.contains(Modifier::ITALIC));
+            assert_eq!(open.lines[1].style, Style::default());
+            assert_eq!(open.lines[2].style, Style::default());
+        }
+        let final_frame = live_reply_text(input, &replies, &[], true, false);
+        assert!(final_frame.lines[2]
+            .style
+            .add_modifier
+            .contains(Modifier::ITALIC));
+        for text in [
+            "- [x]",
+            "- [x]  ",
+            "- [a] text",
+            "- [x]text",
+            "    - [ ] indented code",
+            "    1. [x] indented code",
+            "1234567890. [x] long marker",
+            "10) [x] unsupported marker",
+            "１. [x] non-ASCII marker",
+            "- [\nx] split",
+            "~~~text\n- [x] literal\n~~~",
+            "~~~\n- [ ] open",
+        ] {
+            let styled = recorded_reply_text(text, &[], false);
+            assert!(styled
+                .lines
+                .iter()
+                .all(|line| !line.style.add_modifier.contains(Modifier::ITALIC)));
+        }
+        for tab in [1, 3, 5] {
+            let line = "- [ ] normalized tab";
+            let range = 0..line.len();
+            for styled in [
+                recorded_reply_text(line, &[tab], false),
+                live_reply_text(line, std::slice::from_ref(&range), &[tab], true, false),
+            ] {
+                assert_eq!(styled.lines[0].style, Style::default());
+            }
+        }
+    }
 
     #[test]
     fn recorded_headings_keep_markers_and_never_style_fenced_source_as_a_heading() {
