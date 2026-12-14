@@ -873,3 +873,233 @@ fn initial_complete_test_pass_keeps_the_no_failure_path() {
         TaskState::Succeeded
     );
 }
+
+fn write_plan(count: usize) -> Result<WorkspacePlan, WorkspacePlanError> {
+    WorkspacePlan::try_from_actions(
+        (0..count)
+            .map(|i| WorkspaceAction::CreateFile {
+                path: PathBuf::from(format!("item-{i}.txt")),
+                contents: "fixture".to_owned(),
+            })
+            .collect(),
+        count,
+    )
+}
+
+#[test]
+fn completion_correction_reserves_control_before_any_write() {
+    for count in [2, 3, 4] {
+        let fixture = TempWorkspace::new();
+        let (mut session, task_id, turn_id) = running_session(&fixture.workspace, []);
+        let mut decisions = |_: &str, _: &[WorkspaceObservation]| WorkspaceAction::Complete {
+            result: "done".to_owned(),
+        };
+        let result = super::run_goal_turn_with_completion_correction(
+            &mut session,
+            task_id,
+            turn_id,
+            GOAL,
+            4,
+            None,
+            &[required_check()],
+            |_, _| Vec::new(),
+            |_, _, _, _, _, remaining| {
+                assert_eq!(remaining, 3);
+                write_plan(count)
+            },
+            &mut decisions,
+        )
+        .expect("evaluate correction");
+        let correction = result.correction_result().expect("planned correction");
+        assert_eq!(fixture.workspace.join("item-0.txt").exists(), count == 2);
+        assert_eq!(fixture.workspace.join("item-1.txt").exists(), count == 2);
+        assert_eq!(correction.actions_taken(), if count == 2 { 3 } else { 1 });
+        assert_eq!(
+            session.get_task(task_id).unwrap().state(),
+            TaskState::Failed
+        );
+    }
+}
+
+#[test]
+fn process_correction_reserves_control_before_any_write() {
+    for count in [3, 4, 5] {
+        let fixture = TempWorkspace::new();
+        let failure = process_result(
+            ProcessOutcome::Exited(101),
+            "running 1 test\n",
+            "test focused_test ... FAILED\n",
+            Some(FILTER),
+            true,
+            Some(1),
+        );
+        let (mut session, task_id, turn_id) = running_session(&fixture.workspace, [failure]);
+        let mut decisions = ScriptedDecisions(VecDeque::from([
+            focused_test_action(),
+            WorkspaceAction::Complete {
+                result: "done".to_owned(),
+            },
+        ]));
+        let result = run_goal_turn_with_process_failure_correction(
+            &mut session,
+            task_id,
+            turn_id,
+            GOAL,
+            5,
+            &[required_check()],
+            |_, _| Vec::new(),
+            |_, _, _, _, _, _, remaining| {
+                assert_eq!(remaining, 4);
+                write_plan(count)
+            },
+            &mut decisions,
+        )
+        .expect("evaluate process correction");
+        let correction = result.correction_result().expect("planned correction");
+        assert_eq!(fixture.workspace.join("item-0.txt").exists(), count == 3);
+        assert_eq!(fixture.workspace.join("item-2.txt").exists(), count == 3);
+        assert_eq!(correction.actions_taken(), if count == 3 { 4 } else { 1 });
+        assert_eq!(
+            session.get_task(task_id).unwrap().state(),
+            TaskState::Failed
+        );
+    }
+}
+
+#[test]
+fn impact_correction_reserves_control_before_any_write() {
+    use crate::harness::impact::{analyze_plan, ImpactCheckedPlan};
+    for count in [4, 5] {
+        let fixture = TempWorkspace::new();
+        fs::write(fixture.workspace.join("input.txt"), "hello").unwrap();
+        let (mut session, task_id, turn_id) = running_session(&fixture.workspace, []);
+        let plan = WorkspacePlan::try_from_actions(
+            vec![WorkspaceAction::ReadFile {
+                path: PathBuf::from("input.txt"),
+            }],
+            1,
+        )
+        .unwrap();
+        let analysis = analyze_plan(&session, task_id, turn_id, &plan).unwrap();
+        let mut decisions = |_: &str, _: &[WorkspaceObservation]| WorkspaceAction::Complete {
+            result: "done".to_owned(),
+        };
+        let result = super::run_goal_turn_with_impact_checked_completion_correction(
+            &mut session,
+            task_id,
+            turn_id,
+            GOAL,
+            7,
+            Some(Ok(ImpactCheckedPlan { plan, analysis })),
+            &[required_check()],
+            |_, _| Vec::new(),
+            |_, session, task, turn, _, _, _, _, remaining| {
+                assert_eq!(remaining, 5);
+                let plan = write_plan(count)?;
+                let analysis = analyze_plan(session, task, turn, &plan).unwrap();
+                Ok::<_, WorkspacePlanError>(ImpactCheckedPlan { plan, analysis })
+            },
+            &mut decisions,
+        )
+        .expect("evaluate checked correction");
+        let correction = result.correction_result().expect("planned correction");
+        assert_eq!(fixture.workspace.join("item-0.txt").exists(), count == 4);
+        assert_eq!(correction.actions_taken(), if count == 4 { 5 } else { 1 });
+        assert_eq!(
+            session.get_task(task_id).unwrap().state(),
+            TaskState::Failed
+        );
+    }
+}
+
+#[test]
+fn completion_correction_requires_a_verification_target() {
+    for has_check in [false, true] {
+        let fixture = TempWorkspace::new();
+        let (mut session, task_id, turn_id) = running_session(&fixture.workspace, []);
+        let mut decisions = |_: &str, _: &[WorkspaceObservation]| WorkspaceAction::Complete {
+            result: "done".to_owned(),
+        };
+        let checks = [required_check()];
+        let mut planner_calls = 0;
+        let result = super::run_goal_turn_with_completion_correction(
+            &mut session,
+            task_id,
+            turn_id,
+            GOAL,
+            7,
+            None,
+            &checks[..usize::from(has_check)],
+            |_, _| Vec::new(),
+            |_, _, _, _, _, _| {
+                planner_calls += 1;
+                write_plan(1)
+            },
+            &mut decisions,
+        )
+        .expect("evaluate completion");
+        assert_eq!(planner_calls, usize::from(has_check));
+        assert_eq!(result.correction_result().is_some(), has_check);
+        assert_eq!(fixture.workspace.join("item-0.txt").exists(), has_check);
+        assert_eq!(
+            result.final_verification().status,
+            CompletionVerificationStatus::Unknown
+        );
+        assert_eq!(
+            session.get_task(task_id).unwrap().state(),
+            TaskState::Failed
+        );
+    }
+}
+
+#[test]
+fn impact_correction_requires_a_verification_target() {
+    use crate::harness::impact::{analyze_plan, ImpactCheckedPlan};
+    for has_check in [false, true] {
+        let fixture = TempWorkspace::new();
+        fs::write(fixture.workspace.join("input.txt"), "hello").unwrap();
+        let (mut session, task_id, turn_id) = running_session(&fixture.workspace, []);
+        let plan = WorkspacePlan::try_from_actions(
+            vec![WorkspaceAction::ReadFile {
+                path: PathBuf::from("input.txt"),
+            }],
+            1,
+        )
+        .unwrap();
+        let analysis = analyze_plan(&session, task_id, turn_id, &plan).unwrap();
+        let mut decisions = |_: &str, _: &[WorkspaceObservation]| WorkspaceAction::Complete {
+            result: "done".to_owned(),
+        };
+        let checks = [required_check()];
+        let mut planner_calls = 0;
+        let result = super::run_goal_turn_with_impact_checked_completion_correction(
+            &mut session,
+            task_id,
+            turn_id,
+            GOAL,
+            7,
+            Some(Ok(ImpactCheckedPlan { plan, analysis })),
+            &checks[..usize::from(has_check)],
+            |_, _| Vec::new(),
+            |_, session, task, turn, _, _, _, _, _| {
+                planner_calls += 1;
+                let plan = write_plan(1)?;
+                let analysis = analyze_plan(session, task, turn, &plan).unwrap();
+                Ok::<_, WorkspacePlanError>(ImpactCheckedPlan { plan, analysis })
+            },
+            &mut decisions,
+        )
+        .expect("evaluate checked completion");
+        assert_eq!(planner_calls, usize::from(has_check));
+        assert_eq!(result.correction_result().is_some(), has_check);
+        assert_eq!(fixture.workspace.join("item-0.txt").exists(), has_check);
+        assert_eq!(
+            result.final_verification().status,
+            CompletionVerificationStatus::Unknown
+        );
+        assert_eq!(
+            session.get_task(task_id).unwrap().state(),
+            TaskState::Failed
+        );
+    }
+}

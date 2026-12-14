@@ -273,6 +273,28 @@ where
     )
 }
 
+// A correction must fit in full before dispatch, including one final control action.
+// Planners account for their own decision budget separately.
+fn check_correction_budget(
+    plan: &WorkspacePlan,
+    remaining: usize,
+) -> Result<(), WorkspacePlanError> {
+    let maximum = remaining.saturating_sub(1);
+    if plan.operations().len() > maximum {
+        return Err(WorkspacePlanError::TooManyOperations { maximum });
+    }
+    Ok(())
+}
+
+fn bounded_correction<E: fmt::Display>(
+    proposal: Result<WorkspacePlan, E>,
+    remaining: usize,
+) -> Result<WorkspacePlan, String> {
+    let plan = proposal.map_err(|error| error.to_string())?;
+    check_correction_budget(&plan, remaining).map_err(|error| error.to_string())?;
+    Ok(plan)
+}
+
 /// Fail a correction task only after closing an active follow-up turn. The original
 /// execution error remains the caller-visible error when cleanup succeeds.
 fn fail_correction_task(
