@@ -102,6 +102,7 @@ fn interact(
     let mut selected = 0usize;
     let mut failed = false;
     let mut redraw = true;
+    let mut rendered_size = (0, 0);
     loop {
         if let Some(code) = shutdown.exit_code() {
             return Ok(Outcome::Exit(code));
@@ -128,6 +129,8 @@ fn interact(
             .collect();
         if redraw {
             terminal.draw(|frame| {
+                let area = frame.area();
+                rendered_size = (area.width, area.height);
                 draw(
                     frame,
                     &matches,
@@ -180,7 +183,7 @@ fn interact(
                     {
                         if let Some(entry) = matches.get(selected) {
                             let area = terminal.size()?;
-                            if fits(area.width, area.height, entry) {
+                            if can_activate(rendered_size, (area.width, area.height), entry) {
                                 return Ok(Outcome::Selected(entry.provider, entry.model));
                             }
                         }
@@ -251,6 +254,11 @@ fn fits(width: u16, height: u16, entry: &Entry) -> bool {
         && usize::from(entry.label().as_str().cell_width()) + 4 <= usize::from(width)
 }
 
+// A resize can be observed here before its input event is dispatched.
+fn can_activate(rendered: (u16, u16), current: (u16, u16), entry: &Entry) -> bool {
+    rendered == current && fits(rendered.0, rendered.1, entry)
+}
+
 fn draw(
     frame: &mut Frame<'_>,
     matches: &[&Entry],
@@ -307,6 +315,21 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_requires_a_complete_frame_at_the_current_size() {
+        let entry = Entry {
+            provider: "openai",
+            model: "gpt-4.1",
+        };
+
+        assert!(!can_activate((7, 4), (80, 24), &entry));
+        assert!(!can_activate((14, 24), (80, 24), &entry));
+        assert!(!can_activate((80, 24), (14, 24), &entry));
+        assert!(!can_activate((80, 24), (81, 24), &entry));
+        assert!(!can_activate((80, 24), (80, 25), &entry));
+        assert!(can_activate((80, 24), (80, 24), &entry));
+    }
 
     #[test]
     fn picker_search_preserves_distinct_connection_identity_and_stops_at_tiny_width() {
