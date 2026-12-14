@@ -24,6 +24,7 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 pub(super) struct VerifiedTurnBatch {
+    pub(super) invalid_initial_operation: bool,
     pub(super) turns: Vec<GoalTurnResult>,
     pub(super) verification: CompletionVerification,
     pub(super) correction_status: &'static str,
@@ -34,6 +35,7 @@ pub(super) struct VerifiedTurnBatch {
 }
 
 pub(super) struct VerifiedTaskReport {
+    pub(super) show_invalid_operation_hint: bool,
     pub(super) verification: CompletionVerification,
     pub(super) correction_status: &'static str,
     pub(super) stop_reason: GoalTurnStopReason,
@@ -76,6 +78,10 @@ pub(super) fn run_verified_turn(
         &plan_goal,
         &[],
         action_budget,
+    );
+    let invalid_initial_operation = matches!(
+        initial_plan,
+        Err(crate::brain::WorkspacePlanError::InvalidOperation)
     );
     let (
         turns,
@@ -232,6 +238,7 @@ pub(super) fn run_verified_turn(
     };
     let actions_taken = turns.iter().map(GoalTurnResult::actions_taken).sum();
     Ok(VerifiedTurnBatch {
+        invalid_initial_operation,
         turns,
         verification,
         correction_status,

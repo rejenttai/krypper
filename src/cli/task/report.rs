@@ -88,6 +88,9 @@ pub(super) fn write_task_report(
             writeln!(output)?;
         }
         writeln!(output, "Correction: {}", report.correction_status)?;
+        if report.show_invalid_operation_hint {
+            writeln!(output, "Plan rejected. Check the target and current file contents. For replacements, match unique text or use a patch with exact surrounding context.")?;
+        }
         writeln!(output, "Stop reason: {:?}", report.stop_reason)?;
         writeln!(output, "Actions remaining: {}", max_actions - actions_taken)?;
     }

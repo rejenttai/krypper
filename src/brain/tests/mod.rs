@@ -233,6 +233,7 @@ mod correction;
 mod endpoint;
 mod guidance;
 mod impact;
+mod local_decision;
 mod ollama_plan;
 mod parser;
 mod planner;

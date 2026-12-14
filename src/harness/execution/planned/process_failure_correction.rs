@@ -133,7 +133,7 @@ where
         correction_turn_id,
         goal,
         remaining_actions,
-        plan,
+        super::bounded_correction(plan, remaining_actions),
         decision_source,
         None,
     ) {

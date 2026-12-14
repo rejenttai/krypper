@@ -1183,3 +1183,143 @@ fn nvidia_ask_requires_an_action_after_read_even_with_usage() {
         assert_eq!(std::fs::read_to_string(file).unwrap(), MARKER);
     }
 }
+
+#[test]
+fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usage() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CancelOnPreview<'a> {
+        bytes: Vec<u8>,
+        flag: &'a AtomicBool,
+        cancelled: Option<SyncSender<()>>,
+        late_sent: mpsc::Receiver<()>,
+    }
+    impl Write for CancelOnPreview<'_> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.bytes.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            if self.cancelled.is_some() {
+                let mut reader = JsonlEventReader::new(
+                    self.bytes.as_slice(),
+                    NonZeroUsize::new(FRAME_LIMIT).unwrap(),
+                );
+                while let Some(envelope) = reader.next_event().unwrap() {
+                    if let StreamEvent::TextDelta { text, .. } = envelope.event {
+                        assert_eq!(text, "preview");
+                        self.flag.store(true, Ordering::SeqCst);
+                        self.cancelled.take().unwrap().send(()).unwrap();
+                        // Deliver the rest while the sink still owns the first delta.
+                        self.late_sent.recv_timeout(WAIT).unwrap();
+                        break;
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (cancelled, cancellation_seen) = mpsc::sync_channel(1);
+    let (late_sent, sent) = mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_request(&mut stream)["stream"], true);
+        let first = text_frame("preview");
+        let late = text_frame("late")
+            + &completion_with_usage(json!({
+                "input_tokens": 12, "output_tokens": 3, "total_tokens": 15
+            }));
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{first}",
+            first.len() + late.len()).unwrap();
+        cancellation_seen.recv_timeout(WAIT).unwrap();
+        stream.write_all(late.as_bytes()).unwrap();
+        late_sent.send(()).unwrap();
+        listener
+    });
+
+    let model = ResponsesDecisionSource::with_endpoint(
+        "fixture-model",
+        ResponsesProvider::OpenAi,
+        "synthetic-key",
+        2,
+        endpoint,
+    );
+    let mut source = ModelDecisionSource::from_source_for_test(AdapterId::RESPONSES, model);
+    source.enable_final_token_usage();
+    let flag = AtomicBool::new(false);
+    let mut output = CancelOnPreview {
+        bytes: Vec::new(),
+        flag: &flag,
+        cancelled: Some(cancelled),
+        late_sent: sent,
+    };
+    let mut stderr = Vec::new();
+    let start = Instant::now();
+    let (result, session, task, workspace) = drive_text_source_to_outputs(
+        source,
+        true,
+        None,
+        true,
+        true,
+        TestTaskOutput {
+            stdout: &mut output,
+            stderr: &mut stderr,
+            usage_route: Some(("openai", "fixture-model")),
+            model_usage_jsonl: false,
+            task_start_event: true,
+            cancellation: Some(&flag),
+        },
+    );
+    assert!(start.elapsed() < WAIT);
+    let listener = server.join().unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(flag.load(Ordering::SeqCst));
+    let turn = result.unwrap().turn_id;
+    assert_eq!(
+        session.get_task(task).unwrap().state(),
+        super::TaskState::Cancelled
+    );
+    assert_eq!(workspace.path().read_dir().unwrap().count(), 0);
+    let mut reader = JsonlEventReader::new(
+        output.bytes.as_slice(),
+        NonZeroUsize::new(FRAME_LIMIT).unwrap(),
+    );
+    let mut deltas = Vec::new();
+    let mut terminal = false;
+    while let Some(envelope) = reader.next_event().unwrap() {
+        assert!(!terminal, "event after terminal outcome");
+        match envelope.event {
+            StreamEvent::TextDelta { text, .. } => deltas.push(text),
+            StreamEvent::TaskModelUsageFinal { .. } => panic!("late usage accepted"),
+            StreamEvent::TaskOutcome {
+                task_id,
+                turn_id,
+                outcome,
+            } => {
+                assert_eq!(task_id, task.to_string());
+                assert_eq!(turn_id, turn.to_string());
+                assert_eq!(outcome, TaskInvocationOutcome::Cancelled);
+                terminal = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(terminal);
+    assert_eq!(deltas, ["preview"]);
+    for bytes in [&output.bytes, &stderr] {
+        let text = std::str::from_utf8(bytes).unwrap();
+        for hidden in ["finish-fixture", "synthetic-key", "call_fixture"] {
+            assert!(!text.contains(hidden));
+        }
+    }
+}

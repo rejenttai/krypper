@@ -27,7 +27,7 @@ const MIN_COMPLETION_CORRECTION_ACTIONS: usize = 3;
 /// decision source is passed to the correction planner and both Harness turns so its decision
 /// budget is shared. The caller must pass the original total action budget; correction receives
 /// only the slots left after the initial turn. A correction is considered only after a completed
-/// initial turn whose checks are failed or unknown. TaskSession is transitioned to success only
+/// initial turn with at least one required check and failed or unknown verification. TaskSession is transitioned to success only
 /// after the final independent checks pass on a completed turn. A correction-phase
 /// error fails the running task after closing any still-running correction turn.
 #[allow(clippy::too_many_arguments)] // Session, IDs, goal, budget, plan, checks, and correction hooks are distinct inputs.
@@ -71,7 +71,8 @@ where
 }
 
 /// Runs the independent-check flow using an impact-reviewed initial plan and at most one
-/// bounded correction.
+/// bounded correction. Completion-driven correction requires at least one required check.
+/// A correctable process failure still uses its existing test evidence and criteria.
 #[allow(clippy::too_many_arguments)] // Inputs mirror the existing completion-correction API.
 pub fn run_goal_turn_with_impact_checked_completion_correction<D, E, P, PE>(
     session: &mut TaskSession,
@@ -221,7 +222,8 @@ where
     let process_failure = last_correctable_process_failure(&initial_result);
     if (!initial_is_complete && process_failure.is_none())
         || (process_failure.is_none()
-            && initial_verification.status == CompletionVerificationStatus::Passed)
+            && (required_checks.is_empty()
+                || initial_verification.status == CompletionVerificationStatus::Passed))
     {
         return finish_completion_without_correction(
             session,
@@ -269,7 +271,11 @@ where
         goal,
         remaining_actions,
     )
-    .map_err(|_| WorkspacePlanError::InvalidResponse);
+    .map_err(|_| WorkspacePlanError::InvalidResponse)
+    .and_then(|checked| {
+        super::check_correction_budget(&checked.plan, remaining_actions)?;
+        Ok(checked)
+    });
     let correction_result = match run_goal_turn_with_impact_checked_plan_and_gate(
         session,
         task_id,
@@ -392,7 +398,10 @@ where
         Vec::new()
     };
     let initial_verification = verify_completion_checks(required_checks, &initial_evidence);
-    if !initial_is_complete || initial_verification.status == CompletionVerificationStatus::Passed {
+    if !initial_is_complete
+        || required_checks.is_empty()
+        || initial_verification.status == CompletionVerificationStatus::Passed
+    {
         return finish_completion_without_correction(
             session,
             task_id,
@@ -437,7 +446,7 @@ where
         correction_turn_id,
         goal,
         remaining_actions,
-        plan,
+        super::bounded_correction(plan, remaining_actions),
         decision_source,
         None,
     ) {

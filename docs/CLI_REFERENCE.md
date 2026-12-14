@@ -1147,7 +1147,14 @@ credential revocation: existing tasks, keys and defaults remain unchanged.
 Run `rejentt setup --enable-profile ID`, re-enter the exact trusted endpoint
 and confirm to restore it. Neither command sends a test request.
 
-Alternatively, create
+Use the setup commands above for routine profile changes. They coordinate
+with other setup commands, but external editors do not take the setup lock.
+If you edit a profile file by hand, finish all running setup commands first,
+and do not run setup while saving manual changes. After closing the editor,
+use `rejentt setup --status` to confirm the intended activation state before
+starting a new task.
+
+For manual configuration, create
 `provider-profiles.json` in the ordinary per-user configuration directory
 (`$XDG_CONFIG_HOME/rejentt/` or `$HOME/.config/rejentt/`). This file is never
 read from `REJENTT_CONFIG` or the task workspace. On Unix, keep it private with

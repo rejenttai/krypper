@@ -235,6 +235,49 @@ fn apply_auth(
     }
 }
 
+/// Only cancellable, built-in loopback decisions get a disposable pool.
+/// Shutdown affects every clone, so never interrupt the source's shared agent.
+/// The same watcher spans send, headers and body; connect retains its own deadline.
+pub(super) fn with_local_decision_agent<T>(
+    shared: &Agent,
+    address: SocketAddr,
+    cancellation: Option<&AtomicBool>,
+    request: impl FnOnce(&Agent) -> Result<T, ModelError>,
+) -> Result<T, ModelError> {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let Some(flag) = cancellation.filter(|_| address.ip().is_loopback()) else {
+        return request(shared);
+    };
+    let agent = model_agent();
+    let interrupt = agent.clone();
+    std::thread::scope(|scope| {
+        // Dropping the sender wakes the watcher even when the request unwinds.
+        let (done, receiver) = mpsc::channel::<()>();
+        let watcher = std::thread::Builder::new()
+            .spawn_scoped(scope, move || loop {
+                if task_cancellation_requested(Some(flag)) {
+                    interrupt.shutdown();
+                    break;
+                }
+                match receiver.recv_timeout(Duration::from_millis(25)) {
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    _ => break,
+                }
+            })
+            .map_err(|_| ModelError::Transport("cannot watch local decision".into()))?;
+        let result = if task_cancellation_requested(Some(flag)) {
+            Err(ModelError::Transport("local decision cancelled".into()))
+        } else {
+            request(&agent)
+        };
+        drop(done);
+        watcher
+            .join()
+            .map_err(|_| ModelError::Transport("local decision watcher failed".into()))?;
+        result
+    })
+}
+
 pub(crate) fn post_chat(
     agent: &Agent,
     address: SocketAddr,

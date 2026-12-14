@@ -41,7 +41,7 @@ pub(super) fn usage_error(
         }
         Some("task-history") => super::task_history::USAGE,
         Some("context") => {
-            "usage: rejentt context [-h] --goal GOAL [--workspace PATH] [--repository-map]"
+            "usage: rejentt context [-h] --goal GOAL [--workspace PATH] [--repository-map] [--summary]"
         }
         _ => "usage: rejentt [-h] [--version] {show,list,write,task,task-history,models,providers,context,setup} ...",
     };
@@ -65,7 +65,7 @@ pub(super) fn write_setup_help(output: &mut dyn Write) -> io::Result<()> {
 
 pub(super) fn write_context_help(output: &mut dyn Write) -> io::Result<()> {
     output.write_all(
-        b"usage: rejentt context [-h] --goal GOAL [--workspace PATH] [--repository-map]\n\nshow bounded offline repository context for a goal\n\noptions:\n  --goal GOAL        literal goal terms used for repository search\n  --workspace PATH   use an existing directory as the search root\n  --repository-map   show bounded Rust module declarations and path candidates\n  -h, --help         show this help message and exit\n\nThis command makes no model request and changes no workspace file.\nResults are untrusted advisory data; verify map path candidates through workspace reads.\n",
+        b"usage: rejentt context [-h] --goal GOAL [--workspace PATH] [--repository-map] [--summary]\n\nshow bounded offline repository context for a goal\n\noptions:\n  --goal GOAL        literal goal terms used for repository search\n  --workspace PATH   use an existing directory as the search root\n  --repository-map   show bounded Rust module declarations and path candidates\n  --summary          report only retrieval counts and byte limits; no paths or excerpts\n  -h, --help         show this help message and exit\n\nThis command makes no model request and changes no workspace file.\nResults are untrusted advisory data; verify map path candidates through workspace reads.\n",
     )
 }
 
