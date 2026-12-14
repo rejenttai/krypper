@@ -1,5 +1,8 @@
 #![cfg(target_os = "linux")]
 
+#[path = "../src/http_tls.rs"]
+mod http_tls;
+
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -75,6 +78,7 @@ fn full_access_public_https_probe_fixture() {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .https_only(true)
+        .tls_config(http_tls::client_config())
         .http_status_as_error(false)
         .max_redirects(0)
         .timeout_resolve(Some(Duration::from_secs(4)))
