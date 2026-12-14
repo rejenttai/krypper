@@ -82,6 +82,18 @@ pub fn inspect_local_saved_task(
     }
 }
 
+/// Reads ordinary user connection readiness for a local model picker.
+/// Returns descriptive model candidates only; never returns credentials,
+/// recovers a credential transaction, probes a provider, or selects a route.
+#[cfg(feature = "tui")]
+pub fn configured_model_groups_for_current_user(
+) -> io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>> {
+    match model_routing::ModelRoutingService::for_current_user() {
+        Some(service) => service.configured_model_groups(),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Runs Rejentt using the process arguments and standard streams.
 pub fn run() -> i32 {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();

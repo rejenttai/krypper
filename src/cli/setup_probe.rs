@@ -399,7 +399,15 @@ fn provider_config_values(
             },
         ),
     ];
-    values.extend(provider.auth_fields.iter().map(|field| {
+    values.extend(provider_auth_values(provider, credentials));
+    values
+}
+
+pub(super) fn provider_auth_values(
+    provider: ProviderDescriptor,
+    credentials: &CredentialStore,
+) -> impl Iterator<Item = (&'static str, Option<String>)> + '_ {
+    provider.auth_fields.iter().map(move |field| {
         let value = match effective_credential_value(
             std::env::var(field.name),
             credentials.get(field.name),
@@ -411,8 +419,7 @@ fn provider_config_values(
             }
         };
         (field.name, value)
-    }));
-    values
+    })
 }
 
 pub(super) fn provider_is_configured(

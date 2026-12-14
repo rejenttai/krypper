@@ -487,6 +487,67 @@ pub(super) fn load_credentials(
     )
 }
 
+/// Inspect saved credentials for display only. Do not create or recover a
+/// transaction, even if opening the normal store would do so.
+#[cfg(feature = "tui")]
+pub(super) fn load_credentials_for_browse(
+    path: &Path,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    let key_store = credential_vault::default_master_key_store();
+    load_credentials_for_browse_using(path, &*key_store)
+}
+
+#[cfg(any(test, feature = "tui"))]
+fn load_credentials_for_browse_using(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    if !credential_file_or_journal_exists(path)? {
+        return Ok(None);
+    }
+
+    // All writers use this same lock, exclusively. Open only an existing
+    // private regular file rather than creating the lock or its directory.
+    let lock_path = path.with_file_name(CREDENTIAL_LOCK_FILE);
+    let metadata = fs::symlink_metadata(&lock_path)
+        .map_err(|error| CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, error))?;
+    if !metadata.is_file() {
+        return Err(CredentialStoreError::NotRegularFile(lock_path));
+    }
+    let file = open_private_file(&lock_path)
+        .map_err(|error| CredentialStoreError::io(SettingsIoAction::Read, &lock_path, error))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, error))?;
+    if !opened.is_file() {
+        return Err(CredentialStoreError::NotRegularFile(lock_path));
+    }
+    ensure_private_permissions_with_source(&lock_path, &opened, "credential transaction lock")
+        .map_err(CredentialStoreError::Permissions)?;
+    FileExt::try_lock_shared(&file)
+        .map_err(|error| CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, error))?;
+    let _lock = CredentialFileLock(file);
+
+    let journal_path = credential_journal_path(path);
+    match fs::symlink_metadata(&journal_path) {
+        Ok(_) => {
+            return Err(CredentialStoreError::TransactionInterrupted(
+                path.to_owned(),
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(CredentialStoreError::io(
+                SettingsIoAction::Inspect,
+                &journal_path,
+                error,
+            ));
+        }
+    }
+
+    load_credentials_unlocked(path, key_store, open_private_file)
+}
+
 #[cfg(test)]
 fn load_credentials_with_open_file(
     path: &Path,

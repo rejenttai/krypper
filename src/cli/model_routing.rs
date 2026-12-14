@@ -121,6 +121,65 @@ impl ModelRoutingService {
             .map(|resolution| resolution.selection)
     }
 
+    /// A display-only catalog snapshot. Deliberately avoids evidence stores,
+    /// task routing, and any credential transaction recovery.
+    #[cfg(feature = "tui")]
+    pub(super) fn configured_model_groups(
+        &self,
+    ) -> std::io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>>
+    {
+        use super::settings::load_credentials_for_browse;
+        use super::setup_probe::{provider_auth_values, provider_is_configured};
+        use std::collections::BTreeMap;
+        use zeroize::Zeroize;
+
+        let shared = load_credentials_for_browse(&self.paths.credentials)
+            .map_err(std::io::Error::other)?
+            .unwrap_or_else(CredentialStore::empty);
+        let isolated = load_credentials_for_browse(&self.paths.nvidia_nim_credentials());
+        let empty = CredentialStore::empty();
+        let registry = ProviderDecisionSourceRegistry::with_builtins();
+        let mut readiness = BTreeMap::new();
+        for descriptor in provider_descriptors().iter().copied() {
+            if descriptor.catalog_provider_ids.is_empty()
+                || !registry.contains(descriptor.adapter_id)
+            {
+                continue;
+            }
+            let credentials = if descriptor
+                .auth_fields
+                .iter()
+                .any(|field| field.name == NVIDIA_NIM_API_KEY)
+            {
+                match &isolated {
+                    Ok(Some(store)) => store,
+                    Ok(None) => &empty,
+                    // An interrupted optional isolated store should not
+                    // block other configured providers or authorize a guess.
+                    Err(_) => continue,
+                }
+            } else {
+                &shared
+            };
+            let mut fields: Vec<_> = provider_auth_values(descriptor, credentials).collect();
+            let configured = provider_is_configured(descriptor, &fields);
+            for (_, value) in &mut fields {
+                value.zeroize();
+            }
+            readiness.insert(
+                descriptor.selector,
+                resolve_provider_readiness(
+                    true,
+                    true,
+                    configured,
+                    CapabilityFreshness::Missing,
+                    None,
+                ),
+            );
+        }
+        crate::frontend::configured_models::browse(&readiness).map_err(std::io::Error::other)
+    }
+
     pub(super) fn provider_readiness_for_default(
         &self,
         defaults: &ModelDefaults,
@@ -487,6 +546,34 @@ mod tests {
             model_evidence_key: directory.path().join("model-evidence.key"),
             offline_process: directory.path().join("offline-process.json"),
         }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn model_browser_uses_explicit_configuration_without_reading_probe_evidence() {
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _environment = lock_environment();
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let marker = b"not a valid probe revision";
+        std::fs::write(&paths.model_evidence_key, marker).unwrap();
+        let routing = ModelRoutingService::for_user_settings(&paths);
+
+        {
+            let _key = RestoreEnvironmentVariable::set("OPENAI_API_KEY", "fixture-not-sent");
+            let groups = routing.configured_model_groups().unwrap();
+            assert!(groups.iter().any(|group| group.provider_id == "openai"));
+            assert!(!format!("{groups:?}").contains("fixture-not-sent"));
+        }
+        {
+            let _key = RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
+            let groups = routing.configured_model_groups().unwrap();
+            assert!(groups.iter().all(|group| group.provider_id != "openai"));
+        }
+        assert_eq!(std::fs::read(&paths.model_evidence_key).unwrap(), marker);
+        assert!(!paths.credentials.exists());
+        assert!(!paths.model_evidence.exists());
     }
 
     fn openai_entry(catalog: &LoadedCatalog) -> &crate::catalog_sources::CatalogModel {
