@@ -7,6 +7,8 @@ mod editor;
 mod live;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_read;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod model_picker;
 mod palette;
 mod terminal_output;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -147,6 +149,12 @@ fn run() -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         (Some(option), None, None, None) if option == "--take-terminal" => run_interactive(None),
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        (Some(take), Some(picker), None, None)
+            if take == "--take-terminal" && picker == "--pick-model" =>
+        {
+            model_picker::run()
+        }
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--read-local" =>
         {
@@ -247,6 +255,7 @@ fn write_help(mut output: impl Write) -> io::Result<()> {
     writeln!(
         output,
         "\nRead-only modes (Linux and macOS):\n  \
+         rejentt-tui --take-terminal --pick-model\n  \
          rejentt-tui --take-terminal --view-events-fd FD [--recover-incomplete-tail]\n  \
          rejentt-tui --take-terminal --follow-events-fd FD\n  \
          rejentt-tui --inspect-checkpoint FILE\n\n\

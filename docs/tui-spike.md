@@ -8,10 +8,13 @@ without taking over the terminal.
 | What you want to do | Mode | Availability and limits |
 | --- | --- | --- |
 | Try the interface | `--take-terminal` | Linux, macOS, Windows. Scripted replies only; no model or workspace tool. |
+| Choose a configured model identity | `--take-terminal --pick-model` | Linux and macOS. Local picker only. Type to filter, use Up/Down and Enter to print the selected provider/model pair after leaving the terminal view. Esc closes without a selection. |
 | Read a saved CLI event stream | `--take-terminal --view-events-fd FD` | Linux and macOS. Uses a caller-supplied read-only descriptor for a regular file. |
 | Follow a running CLI task | `--take-terminal --follow-events-fd FD` | Linux and macOS. Read-only; uses a caller-supplied nonblocking pipe. Exiting the viewer sends no cancellation request to the CLI task. |
 | Inspect a saved task | `--inspect-checkpoint FILE` | Linux and macOS. Prints saved IDs and state without taking over the terminal or resuming. [Resume separately through the CLI](#saved-task-boundary). |
 | Try a real local read | `--take-terminal --read-local WORKSPACE` | Linux and macOS. [The local pilot](#local-read-pilot) reads one workspace-relative path per submission without displaying file contents. It does not start a model or save a checkpoint. |
+The standalone picker lists known, configured built-in routes without contacting a provider or modifying settings. It returns an identity for a caller to use separately; it does not set the default model, grant entitlement, or start a task. Widen a narrow terminal if the selected identity would be clipped.
+
 The TUI does not connect to a model itself. Provider examples below start the
 normal CLI separately and only display its events in the TUI. The Windows
 preview has automated ConPTY coverage; it does not provide the read-only event

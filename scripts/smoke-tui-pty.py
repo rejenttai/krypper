@@ -2265,6 +2265,72 @@ def smoke_command_palette(binary):
     print("Unix PTY: command search restores the draft; literal /help opens the menu at 32 columns")
 
 
+def smoke_configured_model_picker(binary):
+    refused = subprocess.run(
+        [str(binary), "--take-terminal", "--pick-model"], input=b"",
+        capture_output=True, timeout=5, check=False,
+    )
+    if refused.returncode == 0 or refused.stdout or b"requires an interactive terminal" not in refused.stderr:
+        raise RuntimeError("noninteractive model picker must refuse before taking over a terminal")
+    for available in (False, True):
+        with tempfile.TemporaryDirectory() as directory:
+            master, slave = pty.openpty()
+            process = None
+            try:
+                original = termios.tcgetattr(slave)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 18, 80, 0, 0))
+                settings = Path(directory) / "settings"
+                environment = {
+                    "HOME": directory,
+                    "XDG_CONFIG_HOME": str(settings),
+                    "TERM": "xterm-256color",
+                }
+                if available:
+                    environment["OPENAI_API_KEY"] = "synthetic-picker-key-not-sent"
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--pick-model"],
+                    stdin=slave, stdout=slave, stderr=slave,
+                    start_new_session=True, env=environment,
+                )
+                if available:
+                    output = wait_for(master, b"Enter: choose")
+                    screen = StatusRow(80, rows=(3,))
+                    screen.feed(output)
+                    # A pasted line break must not select a model.
+                    os.write(master, b"\x1b[200~ignore\r\n\x1b[201~gpt-4.1")
+                    screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                    os.write(master, b"\r")
+                    # The receipt must follow restoration, not just coexist with it.
+                    restored = wait_for(master, b"}\r\n")
+                    close = restored.index(b"}\r\n") + 1
+                    start = restored.rfind(b"{", 0, close)
+                    screen_end = restored.find(b"\x1b[?1049l")
+                    if screen_end < 0 or start <= screen_end:
+                        raise RuntimeError("picker returned a route before restoring the terminal")
+                    if json.loads(restored[start:close]) != {"model": "gpt-4.1", "provider": "openai"}:
+                        raise RuntimeError("picker returned the wrong provider/model pair")
+                    output += restored
+                else:
+                    output = wait_for(master, b"setup.")
+                    os.write(master, b"\x1b")
+                    output += wait_for(master, b"\x1b[?1049l")
+                    if b'"provider":' in output:
+                        raise RuntimeError("empty picker returned a route")
+                if process.wait(timeout=5) != (0 if available else 1):
+                    raise RuntimeError("unexpected picker exit status")
+                if termios.tcgetattr(slave) != original or settings.exists():
+                    raise RuntimeError("picker changed the terminal or created settings")
+                if b"synthetic-picker-key-not-sent" in output:
+                    raise RuntimeError("picker disclosed a credential")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: configured picker returns the exact pair, with no settings writes")
+
+
 def smoke_local_model_pilot(binary):
     """Submit a literal multiline draft to the real host with a synthetic local provider."""
     goal = "fixture alpha\nfixture beta"
@@ -2482,6 +2548,7 @@ def main():
         measure_idle_live_view(binary)
     smoke_compact(binary)
     smoke_command_palette(binary)
+    smoke_configured_model_picker(binary)
     smoke_local_read(binary, args.measure_linux)
     smoke_short_preview_resize(binary)
     smoke_event_capture(binary)
