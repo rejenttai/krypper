@@ -591,11 +591,8 @@ fn parse_model_token_usage(
             completion_tokens,
         ),
     };
-    if matches!(
-        provider,
-        Some(OpenAiCompatibleProvider::Groq | OpenAiCompatibleProvider::NvidiaNim)
-    ) && !usage_total_is_consistent(usage)
-    {
+    // Custom profiles keep advisory parsing; built-in routes also feed typed usage events.
+    if provider.is_some() && !usage_total_is_consistent(usage) {
         return None;
     }
     (usage != ModelTokenUsage::default()).then_some(usage)
@@ -998,11 +995,11 @@ mod usage_tests {
     }
 
     #[test]
-    fn groq_and_nvidia_usage_omit_impossible_totals_but_preserve_unknown_and_zero() {
-        for provider in [
-            OpenAiCompatibleProvider::Groq,
-            OpenAiCompatibleProvider::NvidiaNim,
-        ] {
+    fn built_in_usage_omits_impossible_totals_but_preserves_unknown_and_zero() {
+        for descriptor in provider_descriptors() {
+            let ModelProvider::OpenAiCompatible(provider) = descriptor.provider else {
+                continue;
+            };
             for body in [
                 br#"{"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":9}}"#.as_slice(),
                 br#"{"usage":{"prompt_tokens":18446744073709551615,"completion_tokens":1,"total_tokens":0}}"#,
