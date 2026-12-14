@@ -8,7 +8,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::buffer::CellWidth;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
 use rejentt::frontend::configured_models::ConfiguredModelGroup;
 use std::io::{self, IsTerminal, Write};
@@ -50,15 +50,7 @@ pub(super) fn run() -> io::Result<ExitCode> {
     if let Some(code) = shutdown.exit_code() {
         return Ok(code);
     }
-    let (sender, receiver) = mpsc::sync_channel(1);
-    std::thread::Builder::new()
-        .name("configured-models".into())
-        .spawn(move || {
-            // Vault access is off the render/input path. The worker can only
-            // supply a snapshot; it cannot change the terminal or a setting.
-            let groups = rejentt::cli::configured_model_groups_for_current_user();
-            let _ = sender.send(groups);
-        })?;
+    let menu = ModelMenu::open()?;
     let mut guard = TerminalGuard::enable_raw_mode(cleanup)?;
     let started = execute!(display, EnterAlternateScreen).and_then(|()| {
         guard.paste_mode = true;
@@ -68,7 +60,7 @@ pub(super) fn run() -> io::Result<ExitCode> {
         || started,
         || {
             let mut terminal = Terminal::new(CrosstermBackend::new(display))?;
-            interact(&mut terminal, &shutdown, receiver)
+            interact(&mut terminal, &shutdown, menu)
         },
         || guard.finish(),
     )?;
@@ -92,75 +84,102 @@ pub(super) fn run() -> io::Result<ExitCode> {
 
 type PickerTerminal = Terminal<CrosstermBackend<terminal_output::TerminalOutput>>;
 
-fn interact(
-    terminal: &mut PickerTerminal,
-    shutdown: &Shutdown,
+/// Input consumed by either the standalone screen or the chat modal.
+pub(super) enum MenuEffect {
+    Unchanged,
+    Redraw,
+    Close,
+    Select(&'static str, &'static str),
+}
+
+pub(super) struct ModelMenu {
     receiver: mpsc::Receiver<io::Result<Groups>>,
-) -> io::Result<Outcome> {
-    let mut entries = None;
-    let mut search = Editor::default();
-    let mut selected = 0usize;
-    let mut failed = false;
-    let mut redraw = true;
-    let mut rendered_size = (0, 0);
-    loop {
-        if let Some(code) = shutdown.exit_code() {
-            return Ok(Outcome::Exit(code));
-        }
-        if entries.is_none() {
-            match receiver.try_recv() {
-                Ok(Ok(groups)) => {
-                    entries = Some(rows(groups));
-                    redraw = true;
-                }
-                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
-                    failed = true;
-                    entries = Some(Vec::new());
-                    redraw = true;
-                }
-                Err(TryRecvError::Empty) => {}
-            }
-        }
-        let query = search.text().trim().to_ascii_lowercase();
-        let matches: Vec<_> = entries
-            .iter()
-            .flatten()
-            .filter(|entry| entry.matches(&query))
-            .collect();
-        if redraw {
-            terminal.draw(|frame| {
-                let area = frame.area();
-                rendered_size = (area.width, area.height);
-                draw(
-                    frame,
-                    &matches,
-                    &search,
-                    selected,
-                    entries.is_none(),
-                    failed,
-                )
+    groups: Option<Groups>,
+    entries: Vec<Entry>,
+    search: Editor,
+    selected: usize,
+    failed: bool,
+    rendered_size: (u16, u16),
+}
+
+impl ModelMenu {
+    pub(super) fn open() -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("configured-models".into())
+            .spawn(move || {
+                // The worker supplies a snapshot only, never owning the UI.
+                let groups = rejentt::cli::configured_model_groups_for_current_user();
+                let _ = sender.send(groups);
             })?;
-            redraw = false;
+        Ok(Self {
+            receiver,
+            groups: None,
+            entries: Vec::new(),
+            search: Editor::default(),
+            selected: 0,
+            failed: false,
+            rendered_size: (0, 0),
+        })
+    }
+
+    pub(super) fn groups(&self) -> &[ConfiguredModelGroup<'static>] {
+        self.groups.as_deref().unwrap_or(&[])
+    }
+
+    pub(super) fn poll(&mut self) -> bool {
+        if self.groups.is_some() || self.failed {
+            return false;
         }
-        // The bounded wait also works on Windows while the key store is busy.
-        let deadline = entries
-            .is_none()
-            .then(|| Instant::now() + Duration::from_millis(50));
-        if !shutdown.wait_for_event(deadline)? || shutdown.requested() {
-            continue;
-        }
-        let event = match event::read() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() => {
-                continue;
+        match self.receiver.try_recv() {
+            Ok(Ok(groups)) => {
+                self.entries = rows(&groups);
+                self.groups = Some(groups);
+                true
             }
-            result => result?,
-        };
+            Ok(Err(_)) | Err(TryRecvError::Disconnected) => {
+                self.failed = true;
+                true
+            }
+            Err(TryRecvError::Empty) => false,
+        }
+    }
+
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        (self.groups.is_none() && !self.failed).then(|| Instant::now() + Duration::from_millis(50))
+    }
+
+    fn matches(&self) -> Vec<&Entry> {
+        let query = self.search.text().trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|entry| entry.matches(&query))
+            .collect()
+    }
+
+    pub(super) fn draw(&mut self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        self.rendered_size = (area.width, area.height);
+        frame.render_widget(Clear, area);
+        draw(
+            frame,
+            &self.matches(),
+            &self.search,
+            self.selected,
+            self.groups.is_none() && !self.failed,
+            self.failed,
+        );
+    }
+
+    pub(super) fn handle(&mut self, event: Event, current_size: (u16, u16)) -> MenuEffect {
         match event {
-            Event::Resize(..) => redraw = true,
+            Event::Resize(..) => MenuEffect::Redraw,
             Event::Paste(value) => {
-                if !value.chars().any(char::is_control) && search.paste(&value) {
-                    selected = 0;
-                    redraw = true;
+                if !value.chars().any(char::is_control) && self.search.paste(&value) {
+                    self.selected = 0;
+                    MenuEffect::Redraw
+                } else {
+                    MenuEffect::Unchanged
                 }
             }
             Event::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
@@ -169,70 +188,104 @@ fn interact(
                         || (key.code == KeyCode::Char('c')
                             && key.modifiers == KeyModifiers::CONTROL))
                 {
-                    return Ok(Outcome::Exit(ExitCode::from(1)));
+                    return MenuEffect::Close;
                 }
                 if key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
                 {
-                    continue;
+                    return MenuEffect::Unchanged;
                 }
                 let changed = match key.code {
                     KeyCode::Enter
                         if key.kind == KeyEventKind::Press && key.modifiers.is_empty() =>
                     {
-                        if let Some(entry) = matches.get(selected) {
-                            let area = terminal.size()?;
-                            if can_activate(rendered_size, (area.width, area.height), entry) {
-                                return Ok(Outcome::Selected(entry.provider, entry.model));
+                        if let Some(entry) = self.matches().get(self.selected) {
+                            if can_activate(self.rendered_size, current_size, entry) {
+                                return MenuEffect::Select(entry.provider, entry.model);
                             }
                         }
                         false
                     }
                     KeyCode::Up => {
-                        selected = selected.saturating_sub(1);
+                        self.selected = self.selected.saturating_sub(1);
                         false
                     }
                     KeyCode::Down => {
-                        selected = (selected + 1).min(matches.len().saturating_sub(1));
+                        self.selected =
+                            (self.selected + 1).min(self.matches().len().saturating_sub(1));
                         false
                     }
                     KeyCode::Left => {
-                        search.left();
+                        self.search.left();
                         false
                     }
                     KeyCode::Right => {
-                        search.right();
+                        self.search.right();
                         false
                     }
                     KeyCode::Home => {
-                        search.home();
+                        self.search.home();
                         false
                     }
                     KeyCode::End => {
-                        search.end();
+                        self.search.end();
                         false
                     }
-                    KeyCode::Backspace => search.backspace(),
-                    KeyCode::Delete => search.delete(),
-                    KeyCode::Char(ch) if !ch.is_control() => search.insert(ch),
+                    KeyCode::Backspace => self.search.backspace(),
+                    KeyCode::Delete => self.search.delete(),
+                    KeyCode::Char(ch) if !ch.is_control() => self.search.insert(ch),
                     _ => false,
                 };
                 if changed {
-                    selected = 0;
+                    self.selected = 0;
                 }
-                redraw = true;
+                MenuEffect::Redraw
             }
-            _ => {}
+            _ => MenuEffect::Unchanged,
         }
     }
 }
 
-fn rows(groups: Groups) -> Vec<Entry> {
+fn interact(
+    terminal: &mut PickerTerminal,
+    shutdown: &Shutdown,
+    mut menu: ModelMenu,
+) -> io::Result<Outcome> {
+    let mut redraw = true;
+    loop {
+        if let Some(code) = shutdown.exit_code() {
+            return Ok(Outcome::Exit(code));
+        }
+        redraw |= menu.poll();
+        if redraw {
+            terminal.draw(|frame| menu.draw(frame))?;
+            redraw = false;
+        }
+        if !shutdown.wait_for_event(menu.deadline())? || shutdown.requested() {
+            continue;
+        }
+        let event = match event::read() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() => {
+                continue;
+            }
+            result => result?,
+        };
+        let size = terminal.size()?;
+        match menu.handle(event, (size.width, size.height)) {
+            MenuEffect::Unchanged => {}
+            MenuEffect::Redraw => redraw = true,
+            MenuEffect::Close => return Ok(Outcome::Exit(ExitCode::from(1))),
+            MenuEffect::Select(provider, model) => return Ok(Outcome::Selected(provider, model)),
+        }
+    }
+}
+
+fn rows(groups: &Groups) -> Vec<Entry> {
     groups
-        .into_iter()
+        .iter()
         .flat_map(|group| {
-            group.models.into_iter().filter_map(move |model| {
+            group.models.iter().copied().filter_map(move |model| {
                 // Never offer an ambiguous or terminal-control model identifier.
                 (!model.id.is_empty()
                     && !model.id.chars().any(|ch| {

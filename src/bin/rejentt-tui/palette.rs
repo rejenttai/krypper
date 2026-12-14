@@ -19,14 +19,16 @@ pub(super) enum Command {
     LatestReply,
     PageUp,
     PageDown,
+    Models,
 }
 
 impl Command {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::FirstReply,
         Self::LatestReply,
         Self::PageUp,
         Self::PageDown,
+        Self::Models,
     ];
 
     fn entry(self) -> (&'static str, &'static str) {
@@ -35,6 +37,7 @@ impl Command {
             Self::LatestReply => ("Latest reply", "Ctrl+End"),
             Self::PageUp => ("Page up", "PgUp"),
             Self::PageDown => ("Page down", "PgDn"),
+            Self::Models => ("Models", "/model"),
         }
     }
 
@@ -45,6 +48,7 @@ impl Command {
             Self::FirstReply => Some("oldest reply"),
             Self::LatestReply => Some("newest reply"),
             Self::PageUp | Self::PageDown => None,
+            Self::Models => Some("choose model"),
         };
         if name.starts_with(query) {
             Some(0)
@@ -65,6 +69,7 @@ impl Command {
 pub(super) struct Palette {
     search: Editor,
     selected: usize,
+    allow_models: bool,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -75,6 +80,13 @@ pub(super) enum Effect {
 }
 
 impl Palette {
+    pub(super) fn for_chat(allow_models: bool) -> Self {
+        Self {
+            allow_models,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn entries_fit(width: u16, height: u16) -> bool {
         // The menu must have room for the query and at least one complete
         // command label. Do not activate a clipped or invisible selection.
@@ -87,6 +99,7 @@ impl Palette {
         ranked.sort_by_key(|&(rank, _)| rank.unwrap_or(u8::MAX));
         ranked
             .into_iter()
+            .filter(|(_, command)| self.allow_models || *command != Command::Models)
             .filter_map(|(rank, command)| rank.map(|_| command))
             .collect()
     }

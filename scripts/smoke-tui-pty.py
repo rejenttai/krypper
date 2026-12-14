@@ -2331,6 +2331,125 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
+SAVED_CHAT_FOOTER = b" ollama / fixture-model | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
+SELECTED_CHAT_FOOTER = b" openai / gpt-4.1 | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
+
+
+def smoke_chat_model_modal(binary, *, capture_dispatch=False):
+    """Only the Rust test binary may submit after selecting a synthetic hosted route."""
+    cases = ("palette", "slash") if capture_dispatch else ("cancel", "palette", "slash")
+    for case in cases:
+        choose = case != "cancel"
+        with tempfile.TemporaryDirectory() as directory, OllamaFixture(
+            [] if choose else [("complete_task", {"result": "fixture completed"})],
+            port=11434,
+            literal_goal=None if choose else "abXcd",
+        ) as fixture:
+            root = Path(directory)
+            config = root / "config.toml"
+            saved = 'provider = "ollama"\nmodel = "fixture-model"\n'
+            config.write_text(saved, encoding="utf-8")
+            workspace = root / "workspace"
+            workspace.mkdir()
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                command = [str(binary), "--take-terminal", "--chat", str(workspace)]
+                if capture_dispatch:
+                    command = [str(binary), "--ignored", "--exact",
+                               "local_read::terminal_tests::selected_session_dispatch_fixture", "--nocapture"]
+                process = subprocess.Popen(
+                    command, cwd=workspace if capture_dispatch else None,
+                    stdin=slave, stdout=slave, stderr=subprocess.PIPE if capture_dispatch else slave,
+                    start_new_session=True,
+                    env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
+                         "PATH": os.defpath, "TERM": "xterm-256color",
+                         "OPENAI_API_KEY": "synthetic-picker-not-for-network"},
+                )
+                screen = StatusRow(80, rows=(2, 3, 22, 23))
+                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                def wait_draft_at_caret():
+                    deadline = time.monotonic() + 5
+                    while b"abcd" not in bytes(screen.rows[22]) or (screen.row, screen.column) != (22, 6):
+                        remaining = max(0, deadline - time.monotonic())
+                        if not select.select([master], [], [], remaining)[0]:
+                            raise RuntimeError(f"draft or caret missing: {screen.rows[22]!r}, col={screen.column}")
+                        screen.feed(os.read(master, 4096))
+
+                if case == "slash":
+                    os.write(master, b"/model")
+                    deadline = time.monotonic() + 5
+                    while b"/model" not in bytes(screen.rows[22]):
+                        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                            raise RuntimeError("literal /model did not reach the composer")
+                        screen.feed(os.read(master, 4096))
+                else:
+                    os.write(master, b"abcd\x1b[D\x1b[D")
+                    wait_draft_at_caret()
+                    os.write(master, b"\x10m")
+                    screen.feed(wait_for(master, b"Models"))
+                os.write(master, b"\r")
+                screen.feed(wait_for(master, b"Enter: choose"))
+                os.write(master, b"gpt-4.1")
+                screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+
+                if choose:
+                    os.write(master, b"\r")
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                    if case == "palette":
+                        wait_draft_at_caret()
+                    if capture_dispatch:
+                        if select.select([process.stderr, fixture.socket], [], [], 0.15)[0]:
+                            raise RuntimeError("model selection dispatched before submit")
+                        os.write(master, b"X\r")
+                        screen.wait_for(master, b" Rejentt: No task outcome available.", row=3)
+                        screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                else:
+                    os.write(master, b"\x1b")
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                    wait_draft_at_caret()
+                    if select.select([fixture.socket], [], [], 0.15)[0]:
+                        raise RuntimeError("cancelling the model menu queued a request before submit")
+                    os.write(master, b"X\r")
+                    fixture.step(1)
+                    screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                    # The first reply replaced the welcome text. Switch without
+                    # submitting again; the footer must still track the selection.
+                    os.write(master, b"/model\r")
+                    screen.feed(wait_for(master, b"Enter: choose"))
+                    os.write(master, b"gpt-4.1")
+                    screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                    os.write(master, b"\r")
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                    screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+                if select.select([fixture.socket], [], [], 0.15)[0]:
+                    raise RuntimeError("the model menu left an unexpected request queued")
+                os.write(master, b"\x1b")
+                wait_for(master, b"\x1b[?1049l")
+                if (
+                    process.wait(timeout=5) != 0
+                    or termios.tcgetattr(slave) != original
+                    or config.read_text(encoding="utf-8") != saved
+                    or any(workspace.iterdir())
+                    or fixture.request_count != int(not choose)
+                    or (capture_dispatch and process.stderr.read() != case.encode() + b"\n")
+                ):
+                    raise RuntimeError("model menu changed saved settings, terminal or task scope")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    if capture_dispatch:
+        print("Unix PTY: one selected route and draft reached the worker on Enter; no hosted request")
+    else:
+        print("Unix PTY: chat model modal keeps draft/caret and switches only the current session")
+
+
 def smoke_chat_uses_saved_session_model(binary):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
@@ -2357,7 +2476,7 @@ def smoke_chat_uses_saved_session_model(binary):
                      "PATH": os.defpath, "TERM": "xterm-256color"},
             )
             screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
-            screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
             os.write(master, goal.encode())
             # Wait for a complete native draft frame, not an inter-key delay.
             screen.wait_for(master, b"   " + goal.encode(), row=22)
@@ -2378,6 +2497,7 @@ def smoke_chat_uses_saved_session_model(binary):
                 }
                 raise RuntimeError(f"submitted native chat did not reach fixture: {observed}") from error
             screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (
@@ -2600,6 +2720,7 @@ def main():
         if args.builtin_ollama_usage_only or args.measure_linux or args.cli_binary:
             parser.error("--local-model-pilot-only runs just the local model pilot")
         smoke_local_model_pilot(args.binary.resolve(strict=True))
+        smoke_chat_model_modal(args.binary.resolve(strict=True), capture_dispatch=True)
         return
     if args.builtin_ollama_usage_only:
         if not args.cli_binary or args.measure_linux:
@@ -2627,6 +2748,7 @@ def main():
     smoke_follow_launcher_output_options(binary)
     if args.cli_binary:
         smoke_chat_uses_saved_session_model(binary)
+        smoke_chat_model_modal(binary)
         check_fragmented_status_row()
         cli = args.cli_binary.resolve(strict=True)
         smoke_live_events(binary, cli)

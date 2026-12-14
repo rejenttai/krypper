@@ -45,16 +45,15 @@ fn status_text(label: &str, lines: usize, width: u16) -> String {
     label.to_owned()
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum ComposerMode {
     Preview,
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     LocalRead,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    LocalModel,
+    LocalModel(Option<String>),
 }
 
-fn key_hints(mode: ComposerMode, running: bool, width: u16) -> &'static str {
+fn key_hints(mode: &ComposerMode, running: bool, width: u16) -> &'static str {
     // Keep each hint group whole. While running, expose cancellation and exit
     // before optional navigation; otherwise show the current mode's submission.
     let choices: &[&str] = if running {
@@ -85,7 +84,7 @@ fn key_hints(mode: ComposerMode, running: bool, width: u16) -> &'static str {
                 "Enter | Esc",
             ],
             #[cfg(any(target_os = "linux", target_os = "macos"))]
-            ComposerMode::LocalModel => &[
+            ComposerMode::LocalModel(_) => &[
                 "Enter: send | Ctrl+O: newline | Esc: exit | PgUp/PgDn: reply",
                 "Enter: send | Ctrl+O: newline | Esc: exit",
                 "Enter: send | Esc: exit",
@@ -344,7 +343,15 @@ pub(super) fn render_state(
         }
     };
     let status_height = u16::from(height >= 2 && (!label.is_empty() || line_count > 1));
-    let keys_height = u16::from(height >= input_height + status_height + 2);
+    // The active route belongs to the composer, not the scrolling transcript.
+    // Keep input and task status first, then the route before optional hints.
+    let route: Option<&str> = match &mode {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ComposerMode::LocalModel(route) => route.as_deref(),
+        _ => None,
+    };
+    let keys_height =
+        u16::from(height >= input_height + status_height + 1 + u16::from(route.is_none()));
     let [body, status, input_area, keys] = Layout::vertical([
         Constraint::Min(0),
         Constraint::Length(status_height),
@@ -408,6 +415,20 @@ pub(super) fn render_state(
     }
     // A visible caret also avoids Ratatui's hidden-cursor Drop path on output errors.
     frame.set_cursor_position(caret);
+    let mut hints_area = keys;
+    if let Some(route) = route {
+        // Never show a clipped identity that could be mistaken for a shorter ID.
+        let label = [route, "Widen for model", "Model…", "…"]
+            .into_iter()
+            .find(|s| Line::raw(*s).width() <= usize::from(keys.width))
+            .unwrap_or_default();
+        frame.render_widget(Line::raw(label), keys);
+        let used = (Line::raw(label).width() as u16)
+            .saturating_add(3)
+            .min(keys.width);
+        hints_area.x += used;
+        hints_area.width -= used;
+    }
     let hints = if !cancellable && crate::palette::help_discovery(input) {
         let choices = if input == crate::palette::HELP_COMMAND {
             [
@@ -424,12 +445,12 @@ pub(super) fn render_state(
         };
         choices
             .into_iter()
-            .find(|label| label.len() <= usize::from(keys.width))
-            .unwrap_or_else(|| key_hints(mode, cancellable, keys.width))
+            .find(|label| label.len() <= usize::from(hints_area.width))
+            .unwrap_or_else(|| key_hints(&mode, cancellable, hints_area.width))
     } else {
-        key_hints(mode, cancellable, keys.width)
+        key_hints(&mode, cancellable, hints_area.width)
     };
-    frame.render_widget(Line::from(hints), keys);
+    frame.render_widget(Line::from(hints), hints_area);
 }
 
 #[cfg(test)]
@@ -715,6 +736,42 @@ mod tests {
         assert!(rendered.contains("You: first line"));
         assert!(rendered.contains("second line"));
         assert!(rendered.contains("Rejentt: This scripted sample"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn chat_route_is_independent_of_turn_state_and_never_clipped_into_a_different_id() {
+        let mut reply = ReplyViewport::default();
+        for (width, expected) in [
+            (40, "openai / gpt-4.1 | Ask"),
+            (20, "Widen for model"),
+            (40, "openai / gpt-4.1 | Ask"),
+        ] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
+            for state in [
+                TaskState::Running,
+                TaskState::Cancelled,
+                TaskState::Failed,
+                TaskState::Succeeded,
+            ] {
+                let frame = terminal
+                    .draw(|frame| {
+                        render_state(
+                            frame,
+                            "abcd",
+                            2,
+                            Text::from("You: first\nRejentt: reply"),
+                            ComposerStatus::Task(Some(state)),
+                            ComposerMode::LocalModel(Some("openai / gpt-4.1 | Ask".into())),
+                            &mut reply,
+                        )
+                    })
+                    .unwrap();
+                let footer: String = (0..width).map(|x| frame.buffer[(x, 5)].symbol()).collect();
+                assert!(footer.starts_with(expected), "{footer}");
+                assert_eq!(frame.buffer[(4, 4)].symbol(), "c");
+            }
+        }
     }
 
     #[test]

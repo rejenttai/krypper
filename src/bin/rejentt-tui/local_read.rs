@@ -2,6 +2,8 @@
 
 use crate::{capture::EventCapture, view::PreviewHistory};
 use ratatui::text::{Line, Text};
+#[cfg(not(test))]
+use rejentt::cli::run_tui_session_turn;
 use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
 use rejentt::frontend::session_model::SessionModelSelection;
 use rejentt::streaming::{
@@ -13,6 +15,8 @@ use std::num::NonZeroUsize;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+#[cfg(test)]
+use terminal_tests::capture_session_turn as run_tui_session_turn;
 
 const OUTPUT_BUDGET: usize = 16 * 1024;
 const RECORD_BUDGET: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
@@ -164,7 +168,7 @@ impl LocalTask {
                 let goal = draft.to_owned();
                 RunningRead::spawn(move |progress, cancellation| {
                     let mut frames = Frames::new(progress);
-                    let turn = match rejentt::cli::run_tui_session_turn(
+                    let turn = match run_tui_session_turn(
                         &workspace,
                         &route,
                         &goal,
@@ -232,13 +236,24 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
-            Self::SessionChat(..) => super::view::ComposerMode::LocalModel,
+            Self::SessionChat(_, selection) => super::view::ComposerMode::LocalModel(
+                selection
+                    .active_route()
+                    .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
+            ),
             #[cfg(test)]
-            Self::ModelFixture(_) => super::view::ComposerMode::LocalModel,
+            Self::ModelFixture(_) => super::view::ComposerMode::LocalModel(None),
         }
     }
 
     pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
+        match self {
+            Self::SessionChat(_, model) => Some(model),
+            _ => None,
+        }
+    }
+
+    pub(super) fn session_model_mut(&mut self) -> Option<&mut SessionModelSelection> {
         match self {
             Self::SessionChat(_, model) => Some(model),
             _ => None,
