@@ -126,9 +126,11 @@ def run(args, shutdown):
                    "--task-outcome-events", "--permission-mode", "ask", "--provider", args.provider,
                    "--model", args.model, "--workspace", args.workspace, "--max-actions",
                    str(args.max_actions), "--goal", args.goal]
+        # The CLI owns eligibility and provider validation.
         if args.task_model_usage_events:
-            # The CLI owns eligibility and provider validation.
             command.append("--task-model-usage-events")
+        if args.stream_text_jsonl:
+            command.append("--stream-text-jsonl")
         producer = subprocess.Popen(
             command,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -145,8 +147,8 @@ def run(args, shutdown):
         shutdown.check()
         if status:
             advice = (
-                "check task state before retrying; token report delivery may have failed."
-                if args.task_model_usage_events
+                "check task state before retrying; live output delivery may have failed."
+                if args.task_model_usage_events or args.stream_text_jsonl
                 else "use the CLI directly for diagnostics."
             )
             return status if status > 0 else 128 - status, f"Rejentt CLI exited with status {status}; {advice}"
@@ -199,6 +201,8 @@ def main():
     parser.add_argument("--max-actions", type=action_budget, default=4)
     parser.add_argument("--task-model-usage-events", action="store_true",
                         help="show final token reports from an eligible built-in provider and model")
+    parser.add_argument("--stream-text-jsonl", action="store_true",
+                        help="show live text from an eligible provider in the read-only viewer")
     args = parser.parse_args()
     if sys.platform not in {"linux", "darwin"} or not os.isatty(0) or not os.isatty(1):
         parser.error("run from a standalone Linux or macOS terminal")

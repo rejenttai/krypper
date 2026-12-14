@@ -1926,7 +1926,7 @@ def smoke_local_read(binary, measure=False):
     print("Unix PTY: local read scrollback preserves the draft, caret and latest outcome")
 
 
-def smoke_follow_launcher_token_option(binary):
+def smoke_follow_launcher_output_options(binary):
     """Use a synthetic producer to verify opt-in wiring, not provider support."""
     script = Path(__file__).with_name("follow-cli-task.py")
     with tempfile.TemporaryDirectory() as directory:
@@ -1934,22 +1934,33 @@ def smoke_follow_launcher_token_option(binary):
         # Packaged smoke intentionally starts without interpreters on PATH.
         # Reuse the test runner's interpreter; the shell only quotes argv.
         producer_fixture = (
-            "import json, sys\n"
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
             "args = sys.argv[1:]\n"
             "assert args[:7] == ['task', '--json', '--task-start-event', '--task-history-events',"
             " '--task-outcome-events', '--permission-mode', 'ask']\n"
             "assert args[7:11] == ['--provider', 'groq', '--model', 'fixture-model']\n"
             "assert args[11] == '--workspace' and args[13:17] == ['--max-actions', '4', '--goal', 'fixture']\n"
-            "assert args[17:] in ([], ['--task-model-usage-events'])\n"
+            "opts = args[17:]\n"
+            "assert opts == json.loads(os.environ['EXPECTED_FLAGS'])\n"
             "task = '00000000-0000-4000-8000-000000000001'\n"
             "turn = '00000000-0000-4000-8000-000000000002'\n"
             "events = [dict(type='turn_started')]\n"
-            "if args[17:]:\n"
+            "if '--task-model-usage-events' in opts:\n"
             "    events.append(dict(type='task_model_usage_final', decision=1, attempt=1,"
             " provider='groq', model='SYNTHETIC_ONLY', completion_tokens=0, total_tokens=12))\n"
-            "events.append(dict(type='task_outcome', outcome='succeeded'))\n"
+            "if '--stream-text-jsonl' in opts:\n"
+            "    events.append(dict(type='text_delta', item_id='fixture-reply', text='EARLY-FIXTURE-TEXT'))\n"
             "for sequence, event in enumerate(events, 1):\n"
-            "    print(json.dumps(dict(version=1, sequence=sequence, task_id=task, turn_id=turn, **event)))\n"
+            "    print(json.dumps(dict(version=1, sequence=sequence, task_id=task, turn_id=turn, **event)),"
+            " flush=True)\n"
+            "if '--stream-text-jsonl' in opts:\n"
+            "    deadline = time.monotonic() + 15\n"
+            "    while not (Path(args[12]) / 'shown').is_file():\n"
+            "        assert time.monotonic() < deadline, 'viewer never showed the prefix'\n"
+            "        time.sleep(0.01)\n"
+            "print(json.dumps(dict(version=1, sequence=len(events) + 1, task_id=task,"
+            " turn_id=turn, type='task_outcome', outcome='succeeded')), flush=True)\n"
         )
         cli.write_text(
             f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S -c {shlex.quote(producer_fixture)} "$@"\n',
@@ -1958,7 +1969,9 @@ def smoke_follow_launcher_token_option(binary):
         cli.chmod(0o700)
         runtime_path = Path(directory) / "empty-path"
         runtime_path.mkdir()
-        for enabled in (False, True):
+        for usage, stream in ((False, False), (True, False), (False, True), (True, True)):
+            shown = Path(directory) / "shown"
+            shown.unlink(missing_ok=True)
             master, slave = pty.openpty()
             proc = None
             try:
@@ -1967,21 +1980,29 @@ def smoke_follow_launcher_token_option(binary):
                 command = [sys.executable, str(script), "--cli", str(cli), "--tui", str(binary),
                            "--workspace", directory, "--provider", "groq", "--model",
                            "fixture-model", "--goal", "fixture"]
-                if enabled:
-                    command.append("--task-model-usage-events")
+                options = [flag for enabled, flag in (
+                    (usage, "--task-model-usage-events"), (stream, "--stream-text-jsonl")
+                ) if enabled]
+                command.extend(options)
                 proc = subprocess.Popen(
                     command, stdin=slave, stdout=slave, stderr=slave,
                     start_new_session=True,
-                    env={"HOME": directory, "PATH": str(runtime_path), "TERM": "xterm-256color"},
+                    env={"HOME": directory, "PATH": str(runtime_path), "TERM": "xterm-256color",
+                         "EXPECTED_FLAGS": json.dumps(options)},
                 )
+                screen = StatusRow(80, rows=(3,))
+                if stream:
+                    # The producer waits for this receipt before it can emit an outcome.
+                    screen.feed(wait_for(master, b"EARLY-FIXTURE-TEXT"))
+                    shown.touch()
                 expected = b" Outcome: succeeded"
-                if enabled:
+                if usage:
                     expected += b" | Last token report: out 0 total 12"
-                StatusRow(80, rows=(3,)).wait_for(master, expected, row=3)
+                screen.wait_for(master, expected, row=3)
                 os.write(master, b"\x1b")
                 wait_for(master, b"\x1b[?1049l")
                 if proc.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
-                    raise RuntimeError("launcher usage opt-in did not preserve outcome or terminal")
+                    raise RuntimeError("launcher output opt-ins did not preserve outcome or terminal")
             finally:
                 if proc is not None and proc.poll() is None:
                     proc.terminate()
@@ -1992,7 +2013,7 @@ def smoke_follow_launcher_token_option(binary):
                         proc.wait(timeout=5)
                 os.close(slave)
                 os.close(master)
-    print("Unix PTY: launcher relays final token reports only when explicitly requested")
+    print("Unix PTY: launcher relays opt-in text before outcome and token reports only when requested")
 
 
 def smoke_launcher_requires_viewer(binary, *, stderr=subprocess.PIPE):
@@ -2467,7 +2488,7 @@ def main():
     smoke_diff_reply_styles(binary)
     smoke_live_final_token_report(binary)
     smoke_live_final_token_report(binary, compact=True)
-    smoke_follow_launcher_token_option(binary)
+    smoke_follow_launcher_output_options(binary)
     if args.cli_binary:
         check_fragmented_status_row()
         cli = args.cli_binary.resolve(strict=True)
