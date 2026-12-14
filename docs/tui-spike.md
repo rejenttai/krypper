@@ -321,9 +321,16 @@ built-in Ollama or OpenAI-compatible provider and model. For Ollama, this
 view uses the input and output counts from a completed
 [chat response](https://docs.ollama.com/api/chat); missing values and the
 unreported total remain unknown. The CLI rejects unsupported routes. The helper
-does not substitute another model or rerun the task. If it exits with a missing
-outcome, check the task state or saved
-checkpoint before retrying: a delivery error does not mean the task did not run.
+does not substitute another model or rerun the task.
+
+Add `--stream-text-jsonl` to opt in to displaying provider text as it arrives in
+the live viewer. Use a configured OpenAI or xAI Responses route, or an Anthropic
+Messages route that supports text streaming. The CLI rejects unsupported routes
+before making a provider request. Text is off by default, and a provider may
+complete without emitting any text. This does not make the viewer an interactive
+model composer. If the launcher exits without a known outcome, check the task
+state or saved checkpoint before retrying; a display or delivery error does not
+mean the task did not run.
 
 The helper waits up to five seconds for a compatible viewer to draw its first
 frame. If the viewer fails to initialize or does not confirm readiness, the CLI
