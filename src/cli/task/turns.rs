@@ -168,6 +168,10 @@ pub(super) fn run_task_turns(
             correction_used |= batch.correction_attempted;
             let stop_reason = batch.stop_reason;
             let report = VerifiedTaskReport {
+                show_invalid_operation_hint: batch.invalid_initial_operation
+                    && !stream_events_jsonl
+                    && !activity_jsonl
+                    && !model_usage_jsonl,
                 verification: batch.verification,
                 correction_status: batch.correction_status,
                 stop_reason,
