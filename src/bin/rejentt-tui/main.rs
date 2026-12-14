@@ -153,7 +153,23 @@ fn run() -> io::Result<ExitCode> {
         (Some(take), Some(picker), None, None)
             if take == "--take-terminal" && picker == "--pick-model" =>
         {
-            model_picker::run()
+            model_picker::run(None)
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        (Some(take), Some(picker), Some(option), Some(fd))
+            if take == "--take-terminal"
+                && picker == "--pick-model"
+                && option == "--result-fd"
+                && args.next().is_none() =>
+        {
+            let fd = fd
+                .to_str()
+                .and_then(|value| value.parse::<i32>().ok())
+                .filter(|fd| *fd >= 3)
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "expected a model result descriptor >= 3")
+                })?;
+            model_picker::run(Some(live::model_result_pipe(fd)?))
         }
         (Some(take), Some(mode), Some(root), None)
             if take == "--take-terminal" && mode == "--read-local" =>

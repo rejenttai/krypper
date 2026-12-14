@@ -2331,6 +2331,82 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
+def smoke_launch_with_selected_model(binary):
+    """Use the real picker/viewer and a fake CLI, with no provider requests."""
+    script = Path(__file__).with_name("follow-cli-task.py")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cli = root / "fixture-cli"
+        marker = root / "cli-started"
+        producer = (
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "args = sys.argv[1:]\n"
+            "assert args[5:11] == ['--permission-mode', 'ask', '--provider', 'openai',"
+            " '--model', 'gpt-4.1']\n"
+            "assert args[13:17] == ['--max-actions', '4', '--goal', 'fixture']\n"
+            "Path(args[12], 'cli-started').touch()\n"
+            "task = '00000000-0000-4000-8000-000000000001'\n"
+            "turn = '00000000-0000-4000-8000-000000000002'\n"
+            "for i, kind in enumerate(('turn_started', 'task_outcome'), 1):\n"
+            "    payload = {'outcome': 'succeeded'} if i == 2 else {}\n"
+            "    print(json.dumps(dict(version=1, sequence=i, task_id=task, turn_id=turn,"
+            " type=kind, **payload)), flush=True)\n"
+        )
+        cli.write_text(
+            f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -S -c {shlex.quote(producer)} "$@"\n',
+            encoding="utf-8",
+        )
+        cli.chmod(0o700)
+        for action in ("escape", "decline", "confirm"):
+            marker.unlink(missing_ok=True)
+            master, slave = pty.openpty()
+            process = None
+            try:
+                original = termios.tcgetattr(slave)
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                settings = root / "not-created"
+                process = subprocess.Popen(
+                    [sys.executable, str(script), "--cli", str(cli), "--tui", str(binary),
+                     "--workspace", directory, "--pick-model", "--goal", "fixture"],
+                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                    env={"HOME": directory, "XDG_CONFIG_HOME": str(settings),
+                         "TERM": "xterm-256color", "OPENAI_API_KEY": "synthetic-picker-secret"},
+                )
+                screen = StatusRow(80, rows=(3,))
+                screen.feed(wait_for(master, b"Enter: choose"))
+                if action == "escape":
+                    os.write(master, b"\x1b")
+                else:
+                    os.write(master, b"gpt-4.1")
+                    screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                    os.write(master, b"\r")
+                    output = wait_for(master, b"Type start to confirm:")
+                    if (b"\x1b[?1049l" not in output or b'"model": "gpt-4.1"' not in output
+                            or b'"provider": "openai"' not in output or marker.exists()):
+                        raise RuntimeError("picker did not confirm the selected route after restoration")
+                    os.write(master, b"start\n" if action == "confirm" else b"\n")
+                    if action == "confirm":
+                        screen.wait_for(master, b" Outcome: succeeded", row=3)
+                        os.write(master, b"\x1b")
+                expected = 0 if action == "confirm" else 1
+                if process.wait(timeout=5) != expected or marker.exists() != (expected == 0):
+                    raise RuntimeError("CLI launch did not respect picker and confirmation outcome")
+                if termios.tcgetattr(slave) != original or settings.exists():
+                    raise RuntimeError("model handoff changed terminal or settings")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: picked route launches the CLI in Ask only after confirmation")
+
+
 def smoke_local_model_pilot(binary):
     """Submit a literal multiline draft to the real host with a synthetic local provider."""
     goal = "fixture alpha\nfixture beta"
@@ -2549,6 +2625,7 @@ def main():
     smoke_compact(binary)
     smoke_command_palette(binary)
     smoke_configured_model_picker(binary)
+    smoke_launch_with_selected_model(binary)
     smoke_local_read(binary, args.measure_linux)
     smoke_short_preview_resize(binary)
     smoke_event_capture(binary)

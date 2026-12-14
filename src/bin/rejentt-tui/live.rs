@@ -15,15 +15,26 @@ const MAX_EVENTS_PER_DRAIN: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
 pub(super) fn readiness_pipe(fd: i32) -> io::Result<File> {
+    nonblocking_write_pipe(
+        fd,
+        "viewer readiness requires a caller-owned nonblocking write end of a pipe",
+    )
+}
+
+pub(super) fn model_result_pipe(fd: i32) -> io::Result<File> {
+    nonblocking_write_pipe(
+        fd,
+        "model result requires a caller-owned nonblocking write end of a pipe",
+    )
+}
+
+fn nonblocking_write_pipe(fd: i32, invalid: &'static str) -> io::Result<File> {
     let (file, flags) = duplicate_input(fd)?;
     if !file.metadata()?.file_type().is_fifo()
         || flags & libc::O_ACCMODE != libc::O_WRONLY
         || flags & libc::O_NONBLOCK == 0
     {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "viewer readiness requires a caller-owned nonblocking write end of a pipe",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, invalid));
     }
     Ok(file)
 }

@@ -318,6 +318,12 @@ python3 scripts/follow-cli-task.py \
   --goal "Finish with a short reply without editing any files."
 ```
 
+Alternatively, replace `--provider "$PROVIDER" --model "$MODEL"` with
+`--pick-model`. Choose a configured provider/model pair in the terminal and
+type `start` at the confirmation prompt to run the supplied goal in Ask mode.
+Closing the picker or declining confirmation starts no task. The helper uses
+the pair only for this task and does not save a new default or request a key.
+
 Add `--task-model-usage-events` to that helper command to show final
 provider-reported counts when they fit next to the status. Use an explicit
 built-in Ollama or OpenAI-compatible provider and model. For Ollama, this
@@ -339,7 +345,8 @@ The helper waits up to five seconds for a compatible viewer to draw its first
 frame. If the viewer fails to initialize or does not confirm readiness, the CLI
 task does not start. Once ready, the helper starts a normal model-backed CLI
 task in its existing Ask permission mode. It does not feed interactive
-approvals, grant extra permissions, accept manual input or add credentials. The viewer is read-only; the CLI task is not.
+approvals, grant extra permissions, send typed input to the task or add
+credentials. The viewer is read-only; the CLI task is not.
 Escape or Ctrl+C in the viewer restores the terminal and detaches the display.
 A terminal hangup sent to the launcher instead stops its child processes.
 The helper keeps draining a detached task and waits for its exit; use the normal CLI
