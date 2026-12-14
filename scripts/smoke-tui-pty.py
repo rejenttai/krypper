@@ -2331,9 +2331,10 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
-def smoke_chat_model_modal(binary):
-    """Exercise cancel and select without sending search text or saving defaults."""
-    for case in ("cancel", "palette", "slash"):
+def smoke_chat_model_modal(binary, *, capture_dispatch=False):
+    """Only the Rust test binary may submit after selecting a synthetic hosted route."""
+    cases = ("palette", "slash") if capture_dispatch else ("cancel", "palette", "slash")
+    for case in cases:
         choose = case != "cancel"
         with tempfile.TemporaryDirectory() as directory, OllamaFixture(
             [] if choose else [("complete_task", {"result": "fixture completed"})],
@@ -2351,9 +2352,14 @@ def smoke_chat_model_modal(binary):
             process = None
             try:
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                command = [str(binary), "--take-terminal", "--chat", str(workspace)]
+                if capture_dispatch:
+                    command = [str(binary), "--ignored", "--exact",
+                               "local_read::terminal_tests::selected_session_dispatch_fixture", "--nocapture"]
                 process = subprocess.Popen(
-                    [str(binary), "--take-terminal", "--chat", str(workspace)],
-                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                    command, cwd=workspace if capture_dispatch else None,
+                    stdin=slave, stdout=slave, stderr=subprocess.PIPE if capture_dispatch else slave,
+                    start_new_session=True,
                     env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
                          "PATH": os.defpath, "TERM": "xterm-256color",
                          "OPENAI_API_KEY": "synthetic-picker-not-for-network"},
@@ -2390,6 +2396,11 @@ def smoke_chat_model_modal(binary):
                     screen.wait_for(master, b" openai / gpt-4.1 | Ask", row=2)
                     if case == "palette":
                         wait_draft_at_caret()
+                    if capture_dispatch:
+                        if select.select([process.stderr, fixture.socket], [], [], 0.15)[0]:
+                            raise RuntimeError("model selection dispatched before submit")
+                        os.write(master, b"X\r")
+                        screen.wait_for(master, b" Rejentt: No task outcome available.", row=3)
                 else:
                     os.write(master, b"\x1b")
                     screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
@@ -2409,6 +2420,7 @@ def smoke_chat_model_modal(binary):
                     or config.read_text(encoding="utf-8") != saved
                     or any(workspace.iterdir())
                     or fixture.request_count != int(not choose)
+                    or (capture_dispatch and process.stderr.read() != case.encode() + b"\n")
                 ):
                     raise RuntimeError("model menu changed saved settings, terminal or task scope")
             finally:
@@ -2417,7 +2429,10 @@ def smoke_chat_model_modal(binary):
                     process.wait(timeout=5)
                 os.close(master)
                 os.close(slave)
-    print("Unix PTY: chat model modal keeps draft/caret and switches only the current session")
+    if capture_dispatch:
+        print("Unix PTY: one selected route and draft reached the worker on Enter; no hosted request")
+    else:
+        print("Unix PTY: chat model modal keeps draft/caret and switches only the current session")
 
 
 def smoke_chat_uses_saved_session_model(binary):
@@ -2689,6 +2704,7 @@ def main():
         if args.builtin_ollama_usage_only or args.measure_linux or args.cli_binary:
             parser.error("--local-model-pilot-only runs just the local model pilot")
         smoke_local_model_pilot(args.binary.resolve(strict=True))
+        smoke_chat_model_modal(args.binary.resolve(strict=True), capture_dispatch=True)
         return
     if args.builtin_ollama_usage_only:
         if not args.cli_binary or args.measure_linux:

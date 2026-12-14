@@ -5,6 +5,34 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+// Exercise the normal session worker without giving the test binary a hosted transport.
+// Emit only fixed receipt labels, never the actual draft or configuration.
+pub(super) fn capture_session_turn(
+    _workspace: &LocalReadWorkspace,
+    route: &rejentt::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    _events: &mut dyn Write,
+    _cancellation: &LocalReadCancellation,
+) -> io::Result<rejentt::cli::TuiSessionTurn> {
+    let receipt = match (route.provider.as_str(), route.model.as_str(), goal) {
+        ("openai", "gpt-4.1", "abXcd") => "palette\n",
+        ("openai", "gpt-4.1", "X") => "slash\n",
+        _ => "unexpected\n",
+    };
+    io::stderr().write_all(receipt.as_bytes())?;
+    Err(io::Error::other("dispatch captured without a provider"))
+}
+
+#[test]
+#[ignore = "run through the synthetic provider PTY smoke script"]
+fn selected_session_dispatch_fixture() {
+    let workspace = LocalReadWorkspace::capture(&std::env::current_dir().unwrap()).unwrap();
+    assert_eq!(
+        crate::run_interactive(Some(crate::EventInput::SessionChat(workspace))).unwrap(),
+        std::process::ExitCode::SUCCESS
+    );
+}
+
 pub(super) const BLOCKED_CHILD: &str = "REJENTT_TEST_LOCAL_READ_BLOCKED_CHILD";
 pub(super) const PENDING_PATH: &str = "pending.txt";
 const WARMUP_PATHS: [&str; 2] = ["first.txt", "second.txt"];
