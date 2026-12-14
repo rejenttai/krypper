@@ -213,6 +213,7 @@ fn model_agent_with_connect_timeout(connect_timeout: std::time::Duration) -> Age
     let config = Agent::config_builder()
         // Model requests go straight to their configured endpoints, not ambient proxies.
         .proxy(None)
+        .tls_config(crate::http_tls::client_config())
         .max_redirects(0)
         .max_response_header_size(MAX_HTTP_HEADER_BYTES)
         .timeout_connect(Some(connect_timeout))

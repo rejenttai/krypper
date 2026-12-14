@@ -273,6 +273,7 @@ impl CatalogTransport for UreqCatalogTransport {
         }
         let config = ureq::Agent::config_builder()
             .https_only(true)
+            .tls_config(crate::http_tls::client_config())
             .max_redirects(0)
             .timeout_global(Some(timeout))
             .build();
