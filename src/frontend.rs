@@ -5,6 +5,7 @@
 
 pub mod configured_models;
 pub mod provider_directory;
+pub mod session_model;
 
 use crate::streaming::{
     history_cursor_at_validated_positions, prepare_live_task_history_page, project_task_outcome,

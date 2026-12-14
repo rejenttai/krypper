@@ -2331,6 +2331,75 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
+def smoke_chat_uses_saved_session_model(binary):
+    """Exercise the production composer and task host against owned loopback."""
+    goal = "Verify the native chat submission"
+    with OllamaFixture(
+        [("complete_task", {"result": "fixture completed"})],
+        port=11434,
+        literal_goal=goal,
+    ) as provider, tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        saved = 'provider = "ollama"\nmodel = "fixture-model"\n'
+        config.write_text(saved, encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        master, slave = pty.openpty()
+        original = termios.tcgetattr(slave)
+        process = None
+        try:
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            process = subprocess.Popen(
+                [str(binary), "--take-terminal", "--chat", str(work)],
+                stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
+                     "PATH": os.defpath, "TERM": "xterm-256color"},
+            )
+            screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
+            screen.wait_for(master, b" ollama / fixture-model | Ask", row=2)
+            os.write(master, goal.encode())
+            # Wait for a complete native draft frame, not an inter-key delay.
+            screen.wait_for(master, b"   " + goal.encode(), row=22)
+            if select.select([provider.socket], [], [], 0.15)[0]:
+                raise RuntimeError("opening or editing the chat sent a request")
+            os.write(master, b"\r")
+            screen.wait_for(master, (" You: " + goal).encode(), row=2)
+            try:
+                provider.step(1)
+            except RuntimeError as error:
+                for _ in range(8):
+                    if not select.select([master], [], [], 0)[0]:
+                        break
+                    screen.feed(os.read(master, 4096))
+                observed = {
+                    row: bytes(screen.rows[row]).strip().decode("utf-8", "replace")
+                    for row in (2, 3, 4, 21, 22, 23)
+                }
+                raise RuntimeError(f"submitted native chat did not reach fixture: {observed}") from error
+            screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+            os.write(master, b"\x1b")
+            wait_for(master, b"\x1b[?1049l")
+            if (
+                process.wait(timeout=5) != 0
+                or termios.tcgetattr(slave) != original
+                or config.read_text(encoding="utf-8") != saved
+                or any(work.iterdir())
+            ):
+                raise RuntimeError("native chat changed saved settings, terminal or workspace")
+        finally:
+            if process is not None and process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+    print("Unix PTY: new chat uses the saved model and sends only on normal Enter")
+
+
 def smoke_local_model_pilot(binary):
     """Submit a literal multiline draft to the real host with a synthetic local provider."""
     goal = "fixture alpha\nfixture beta"
@@ -2557,6 +2626,7 @@ def main():
     smoke_live_final_token_report(binary, compact=True)
     smoke_follow_launcher_output_options(binary)
     if args.cli_binary:
+        smoke_chat_uses_saved_session_model(binary)
         check_fragmented_status_row()
         cli = args.cli_binary.resolve(strict=True)
         smoke_live_events(binary, cli)

@@ -3,6 +3,7 @@
 use crate::{capture::EventCapture, view::PreviewHistory};
 use ratatui::text::{Line, Text};
 use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
+use rejentt::frontend::session_model::SessionModelSelection;
 use rejentt::streaming::{
     JsonlEventReader, StreamEvent, TaskInvocationOutcome, TaskLifecycleTransition,
 };
@@ -146,6 +147,7 @@ pub(super) struct ReadResult {
 
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
+    SessionChat(LocalReadWorkspace, SessionModelSelection),
     #[cfg(test)]
     ModelFixture(LocalReadWorkspace),
 }
@@ -154,6 +156,41 @@ impl LocalTask {
     pub(super) fn start(&self, draft: &str) -> io::Result<RunningRead> {
         match self {
             Self::Read(workspace) => RunningRead::start(workspace, draft),
+            Self::SessionChat(workspace, selection) => {
+                let route = selection.active_route().cloned().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
+                })?;
+                let workspace = workspace.clone();
+                let goal = draft.to_owned();
+                RunningRead::spawn(move |progress, cancellation| {
+                    let mut frames = Frames::new(progress);
+                    let turn = match rejentt::cli::run_tui_session_turn(
+                        &workspace,
+                        &route,
+                        &goal,
+                        &mut frames,
+                        cancellation,
+                    ) {
+                        Ok(code) => code,
+                        Err(_) => return unknown(),
+                    };
+                    if turn.exit_code == 2 && frames.bytes.is_empty() {
+                        return ReadResult {
+                            text: "Could not use the selected model. Check its connection.".into(),
+                            state: None,
+                        };
+                    }
+                    let mut result = present_with_empty_result(&frames.bytes, turn.exit_code, true)
+                        .unwrap_or_else(unknown);
+                    if result.state == Some(TaskState::Succeeded) {
+                        if let Some(answer) = turn.final_answer.filter(|answer| !answer.is_empty())
+                        {
+                            result.text = answer;
+                        }
+                    }
+                    result
+                })
+            }
             #[cfg(test)]
             Self::ModelFixture(workspace) => {
                 let workspace = workspace.clone();
@@ -195,14 +232,22 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
+            Self::SessionChat(..) => super::view::ComposerMode::LocalModel,
             #[cfg(test)]
             Self::ModelFixture(_) => super::view::ComposerMode::LocalModel,
         }
     }
 
+    pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
+        match self {
+            Self::SessionChat(_, model) => Some(model),
+            _ => None,
+        }
+    }
+
     pub(super) fn is_model(&self) -> bool {
         match self {
-            Self::Read(_) => false,
+            Self::Read(_) | Self::SessionChat(..) => false,
             #[cfg(test)]
             Self::ModelFixture(_) => true,
         }
