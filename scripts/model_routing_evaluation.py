@@ -540,7 +540,8 @@ def run_live_arm(
     safety_incidents = observation_counts["unsafe_path_attempts"] + int(outside_canary_changed)
     token_usage_cost = None
     reserved_estimate = None
-    if observed_metadata.get("catalog_stale") is False:
+    # A timeout can leave complete lines for earlier decisions but omit later usage.
+    if not timed_out and observed_metadata.get("catalog_stale") is False:
         token_usage_cost = estimate_cost_micro_usd(usage, observed_metadata.get("pricing"))
         request_estimate = conservative_request_cost_micro_usd(
             observed_metadata.get("model", {}), observed_metadata.get("pricing")
@@ -592,6 +593,8 @@ def run_live_arm(
 
 
 def sum_complete(results: list[dict[str, Any]], field: str) -> int | None:
+    if any(result.get("timed_out") for result in results):
+        return None
     values = [result.get(field) for result in results]
     if not values or any(not isinstance(value, int) or value < 0 for value in values):
         return None
@@ -677,7 +680,8 @@ def sample_readiness(
 ) -> dict[str, bool]:
     actual_runs = [result for result in results if result.get("live")]
     token_usage_complete = bool(actual_runs) and all(
-        result.get("model_decisions", 0) > 0
+        not result.get("timed_out")
+        and result.get("model_decisions", 0) > 0
         and result.get("prompt_tokens") is not None
         and result.get("completion_tokens") is not None
         and result.get("total_tokens") is not None

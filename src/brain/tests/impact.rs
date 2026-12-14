@@ -568,15 +568,25 @@ fn python_rename_reviews_lexical_hits_without_expanding_the_edit_scope() {
             assert_eq!(file.public_api_status, PublicApiStatus::NotApplicable);
             assert!(file.public_api_symbols.is_empty());
         }
-        assert_eq!(
-            report
-                .limitations
-                .iter()
-                .filter(|s| s.contains("public API checks use Rust syntax"))
-                .count(),
-            1
-        );
+        assert!(prompt.contains("Public API checks use Rust syntax only."));
+        assert!(prompt.contains("other languages' APIs are not analyzed."));
         assert_eq!(report.coverage, Some(coverage));
+
+        // Fill a representative report to the existing reviewer byte limit
+        // without fixed capability prose. The real report must still fit.
+        let mut near_limit = report.clone();
+        near_limit.unknowns.push(String::new());
+        let mut evidence_only = near_limit.clone();
+        evidence_only
+            .limitations
+            .retain(|item| !item.contains("public API checks use Rust syntax"));
+        let evidence_size = serde_json::to_vec(&evidence_only).unwrap().len();
+        near_limit
+            .unknowns
+            .last_mut()
+            .unwrap()
+            .push_str(&"x".repeat(24 * 1024 - evidence_size));
+        assert_eq!(serde_json::to_vec(&near_limit).unwrap().len(), 24 * 1024);
         assert_eq!(report.mutation_targets, ["api.py", "caller.py"]);
         assert!(report
             .limitations
@@ -684,14 +694,6 @@ fn public_api_fallback_keeps_rust_review_signals_outside_rust_files() {
         assert_eq!(
             analysis.report.files[0].public_api_status, expected,
             "{path}"
-        );
-        assert_eq!(
-            analysis
-                .report
-                .limitations
-                .iter()
-                .any(|s| s.contains("public API checks use Rust syntax")),
-            path != "source.rs"
         );
     }
 }

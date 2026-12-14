@@ -73,7 +73,6 @@ pub(crate) fn analyze_plan(
     };
     let mut symbols = BTreeSet::new();
     let mut correspondences = Vec::with_capacity(changed.len());
-    let mut has_non_rust_target = false;
     for file in &changed {
         let (correspondence, old_lines, new_lines) = changed_lines(&file.before, &file.after);
         let changed_len = old_lines.len().max(new_lines.len());
@@ -117,12 +116,11 @@ pub(crate) fn analyze_plan(
         symbols.extend(changed_symbols);
         let (mut public_api_status, public_api_symbols) =
             public_api_changes(&file.before, &file.after);
-        if file.path.extension().is_none_or(|ext| ext != "rs") {
-            has_non_rust_target = true;
-            // Retain Changed and Unknown: both trigger review of embedded Rust declarations.
-            if public_api_status == PublicApiStatus::NoChangeDetected {
-                public_api_status = PublicApiStatus::NotApplicable;
-            }
+        // Retain Changed and Unknown: both trigger review of embedded Rust declarations.
+        if file.path.extension().is_none_or(|ext| ext != "rs")
+            && public_api_status == PublicApiStatus::NoChangeDetected
+        {
+            public_api_status = PublicApiStatus::NotApplicable;
         }
         if public_api_status == PublicApiStatus::Unknown {
             report.coverage = Some(ImpactCoverage::Partial);
@@ -140,12 +138,6 @@ pub(crate) fn analyze_plan(
             public_api_status,
             public_api_symbols,
         });
-    }
-
-    if has_non_rust_target {
-        report.limitations.push(
-            "public API checks use Rust syntax only; outside .rs files, Rust-like declarations may trigger review but other languages' APIs are not analyzed".to_owned(),
-        );
     }
 
     let all_candidates = symbols.into_iter().collect::<Vec<_>>();
