@@ -522,6 +522,56 @@ fn verified_cli_accepts_successful_range_read_evidence_for_the_exact_file() {
 }
 
 #[test]
+fn verified_cli_guides_rejected_replacements_without_disclosing_plan_data() {
+    let hint = "match unique text or use a patch with exact surrounding context";
+    for machine in [false, true] {
+        let fixture = TempWorkspace::new();
+        let path = fixture.path().join("private-target.txt");
+        let before = "PRIVATE_MATCH twice PRIVATE_MATCH";
+        fs::write(&path, before).unwrap();
+        let (address, server) = mock_server(vec![model_tool(
+            "replace_text",
+            json!({
+                "path":"private-target.txt",
+                "match_text":"PRIVATE_MATCH",
+                "replacement_text":"PRIVATE_REPLACEMENT"
+            }),
+        )]);
+        let mut args = verified_args(fixture.path(), "4", "expected.txt");
+        if machine {
+            args.push("--json".into());
+        }
+        let (code, output, error) = run(&args, "complete must_not_run\n", address);
+
+        assert_eq!(code, 1);
+        assert_eq!(server.join().unwrap().len(), 1);
+        assert_eq!(fs::read_to_string(path).unwrap(), before);
+        assert_eq!(fs::read_dir(fixture.path()).unwrap().count(), 1);
+        for private in [
+            "private-target.txt",
+            "PRIVATE_MATCH",
+            "PRIVATE_REPLACEMENT",
+            "must_not_run",
+        ] {
+            assert!(!output.contains(private) && !error.contains(private));
+        }
+        let report = if machine { &error } else { &output };
+        assert!(report.contains("Task outcome: failed"));
+        assert!(report.contains("workspace plan contained an invalid operation"));
+        assert!(report.contains("Actions: 1/4"));
+        assert!(!error.contains(hint));
+        if machine {
+            assert!(!output.contains(hint));
+            for line in output.lines() {
+                serde_json::from_str::<Value>(line).expect("only structured events on stdout");
+            }
+        } else {
+            assert_eq!(output.matches(hint).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn verified_cli_accepts_successful_replace_evidence_for_the_exact_file() {
     let fixture = TempWorkspace::new();
     let path = fixture.path().join("expected.txt");
@@ -666,6 +716,7 @@ fn verified_cli_does_not_treat_directory_creation_failure_as_file_evidence() {
 
     assert_eq!(code, 1, "{error}");
     assert!(output.contains("Verification: Unknown"));
+    assert!(!output.contains("match unique text"));
     assert!(output.contains("Stop reason: ActionFailed"));
     assert_eq!(server.join().unwrap().len(), 1);
 }
