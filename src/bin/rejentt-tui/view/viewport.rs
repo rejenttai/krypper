@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use ratatui::text::Text;
 use ratatui::widgets::{Paragraph, Wrap};
 
@@ -8,12 +10,20 @@ pub(crate) struct ReplyViewport {
     last_top: u16,
     height: u16,
     recorded_layout: Option<RecordedLayout>,
+    fold_ranges: Vec<Range<usize>>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct RecordedLayout {
     width: u16,
     folded_diffs: bool,
+    lines: Vec<SourceLine>,
+}
+
+struct SourceLine {
+    source: Range<usize>,
+    wrapped_rows: usize,
+    folded: bool,
 }
 
 impl ReplyViewport {
@@ -34,38 +44,71 @@ impl ReplyViewport {
         self.top()
     }
 
+    pub(crate) fn set_recorded_fold_ranges(&mut self, ranges: Vec<Range<usize>>) {
+        if self.recorded_layout.is_some() {
+            self.fold_ranges = ranges;
+        }
+    }
+
     pub(super) fn reflow_recorded(&mut self, text: &Text<'_>, width: u16, folded_diffs: bool) {
+        let visible_top = usize::from(self.top());
         let Some(layout) = self.recorded_layout.as_mut() else {
             return;
         };
-        let previous = *layout;
-        *layout = RecordedLayout {
-            width,
-            folded_diffs,
-        };
-        let Some(row) = self.reading_row.filter(|row| *row > 0) else {
-            return;
-        };
-        if previous.width == 0 || previous.width == width || previous.folded_diffs != folded_diffs {
+        if layout.width == width && layout.folded_diffs == folded_diffs {
             return;
         }
-
-        // The capture is bounded and immutable. Walk only as far as the
-        // selected text line, and only on a width change. Use the renderer's
-        // own wrapping rules so wide glyphs, styles and blank lines agree.
-        let mut old = usize::from(row);
-        let mut new = 0usize;
-        for line in &text.lines {
-            let paragraph = Paragraph::new(line.clone()).wrap(Wrap { trim: false });
-            let old_rows = paragraph.line_count(previous.width);
-            let new_rows = paragraph.line_count(width);
-            if old < old_rows {
-                new += old.min(new_rows.saturating_sub(1));
-                self.reading_row = Some(u16::try_from(new).unwrap_or(u16::MAX));
-                return;
+        // A folded line represents its source range, not the literal summary
+        // text. Preserve a reader's source position, never a stale screen row.
+        let anchor = self.reading_row.and_then(|_| {
+            let mut row = visible_top;
+            for line in &layout.lines {
+                if row < line.wrapped_rows {
+                    return Some((line.source.start, if line.folded { 0 } else { row }));
+                }
+                row -= line.wrapped_rows;
             }
-            old -= old_rows;
-            new += new_rows;
+            None
+        });
+        let mut next_source = 0;
+        let mut ranges = self.fold_ranges.iter().peekable();
+        layout.lines = text
+            .lines
+            .iter()
+            .map(|line| {
+                let folded = ranges
+                    .peek()
+                    .is_some_and(|range| range.start == next_source);
+                let source = if folded {
+                    ranges.next().expect("fold range at this line").clone()
+                } else {
+                    next_source..next_source + 1
+                };
+                next_source = source.end;
+                let wrapped_rows = Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width);
+                SourceLine {
+                    source,
+                    wrapped_rows,
+                    folded,
+                }
+            })
+            .collect();
+        layout.width = width;
+        layout.folded_diffs = folded_diffs;
+        if let Some((source, wrapped_row)) = anchor {
+            let mut row = 0usize;
+            for line in &layout.lines {
+                if line.source.contains(&source) {
+                    if !line.folded {
+                        row += wrapped_row.min(line.wrapped_rows.saturating_sub(1));
+                    }
+                    self.reading_row = Some(u16::try_from(row).unwrap_or(u16::MAX));
+                    break;
+                }
+                row += line.wrapped_rows;
+            }
         }
     }
 
@@ -119,5 +162,81 @@ impl ReplyViewport {
         let next = self.top().saturating_add(rows);
         self.reading_row = (next < self.last_top).then_some(next);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recorded_fold_keeps_the_following_source_line_and_maps_hidden_rows() {
+        let full = Text::raw("before\none\ntwo\nthree\nafter\ntail\nend");
+        let folded = Text::raw("before\n[Diff hidden]\nafter\ntail\nend");
+        let mut viewport = ReplyViewport::start_at_top();
+        viewport.reflow_recorded(&full, 16, false);
+        viewport.measure(7, 2);
+        for _ in 0..4 {
+            assert!(viewport.line_down());
+        }
+        viewport.set_recorded_fold_ranges(std::iter::once(1..4).collect());
+        viewport.reflow_recorded(&folded, 16, true);
+        assert_eq!(viewport.measure(5, 2), 2);
+
+        viewport.set_recorded_fold_ranges(Vec::new());
+        viewport.reflow_recorded(&full, 16, false);
+        assert_eq!(viewport.measure(7, 2), 4);
+
+        assert!(viewport.line_up());
+        viewport.set_recorded_fold_ranges(std::iter::once(1..4).collect());
+        viewport.reflow_recorded(&folded, 8, true);
+        assert_eq!(viewport.measure(6, 2), 1);
+    }
+
+    #[test]
+    fn fold_reflow_keeps_tail_mode_and_clamps_a_pinned_reader() {
+        let full = Text::raw("before\none\ntwo\nthree\nafter\ntail\nend");
+        let folded = Text::raw("before\nsaved summary\nafter\ntail\nend");
+        let ranges = || std::iter::once(1..4).collect();
+        let mut viewport = ReplyViewport::start_at_top();
+        viewport.reflow_recorded(&full, 16, false);
+        viewport.measure(7, 1);
+        for _ in 0..5 {
+            assert!(viewport.line_down());
+        }
+        viewport.set_recorded_fold_ranges(ranges());
+        viewport.reflow_recorded(&folded, 16, true);
+        assert_eq!(viewport.measure(5, 4), 1);
+        assert!(viewport.reading_row.is_some());
+        assert!(viewport.follow_tail());
+        viewport.set_recorded_fold_ranges(Vec::new());
+        viewport.reflow_recorded(&full, 16, false);
+        assert_eq!(viewport.measure(7, 2), 5);
+        assert!(viewport.reading_row.is_none());
+
+        let mut live = ReplyViewport::default();
+        live.measure(7, 2);
+        live.line_up();
+        live.set_recorded_fold_ranges(ranges());
+        live.reflow_recorded(&folded, 16, true);
+        assert_eq!(live.reading_row, Some(4));
+        assert!(live.fold_ranges.is_empty());
+    }
+    #[test]
+    fn unfolding_an_all_visible_capture_pins_the_actual_top() {
+        let full = Text::raw("before\none\ntwo\nthree\nafter\ntail\nend");
+        let folded = Text::raw("before\nsaved summary\nafter\ntail\nend");
+        let mut viewport = ReplyViewport::start_at_top();
+        viewport.reflow_recorded(&full, 16, false);
+        viewport.measure(7, 1);
+        for _ in 0..4 {
+            assert!(viewport.line_down());
+        }
+        viewport.set_recorded_fold_ranges(std::iter::once(1..4).collect());
+        viewport.reflow_recorded(&folded, 16, true);
+        assert_eq!(viewport.measure(5, 5), 0);
+        viewport.set_recorded_fold_ranges(Vec::new());
+        viewport.reflow_recorded(&full, 16, false);
+        assert_eq!(viewport.measure(7, 5), 0);
     }
 }
