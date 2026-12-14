@@ -3,6 +3,7 @@
 //! Negotiation describes what a frontend can consume. It does not authenticate
 //! an actor, grant access to a task, or create an approval or execution route.
 
+pub mod configured_models;
 pub mod provider_directory;
 
 use crate::streaming::{
