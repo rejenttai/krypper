@@ -269,7 +269,11 @@ where
         goal,
         remaining_actions,
     )
-    .map_err(|_| WorkspacePlanError::InvalidResponse);
+    .map_err(|_| WorkspacePlanError::InvalidResponse)
+    .and_then(|checked| {
+        super::check_correction_budget(&checked.plan, remaining_actions)?;
+        Ok(checked)
+    });
     let correction_result = match run_goal_turn_with_impact_checked_plan_and_gate(
         session,
         task_id,
@@ -437,7 +441,7 @@ where
         correction_turn_id,
         goal,
         remaining_actions,
-        plan,
+        super::bounded_correction(plan, remaining_actions),
         decision_source,
         None,
     ) {
