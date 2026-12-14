@@ -1,4 +1,6 @@
 use crate::harness::context::{MAX_REPOSITORY_CONTEXT_BYTES, MAX_REPOSITORY_CONTEXT_JSON_BYTES};
+use serde::de::{MapAccess, Visitor};
+use serde::Deserializer;
 use serde_json::Value;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -68,6 +70,50 @@ impl std::error::Error for RepositoryContextReadError {
     }
 }
 
+// Decode the three accounting fields before a generic map can merge them.
+// Additional metadata and nested values retain their normal JSON semantics.
+struct ContextObject;
+
+impl<'de> Visitor<'de> for ContextObject {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a repository context object")
+    }
+
+    fn visit_map<M: MapAccess<'de>>(self, mut fields: M) -> Result<Value, M::Error> {
+        let mut object = serde_json::Map::new();
+        while let Some(name) = fields.next_key::<String>()? {
+            if matches!(name.as_str(), "snippets" | "modules" | "bytes")
+                && object.contains_key(&name)
+            {
+                return Err(serde::de::Error::custom(
+                    "repeated context accounting field",
+                ));
+            }
+            object.insert(name, fields.next_value()?);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+fn decode_context(bytes: &[u8]) -> Result<Value, RepositoryContextReadError> {
+    // Keep syntax errors distinct from well-formed, non-object JSON.
+    if !bytes.trim_ascii_start().starts_with(b"{") {
+        serde_json::from_slice::<Value>(bytes)
+            .map_err(|_| RepositoryContextReadError::InvalidJson)?;
+        return Err(RepositoryContextReadError::ExpectedObject);
+    }
+    let mut decoder = serde_json::Deserializer::from_slice(bytes);
+    let context = decoder
+        .deserialize_map(ContextObject)
+        .map_err(|_| RepositoryContextReadError::InvalidJson)?;
+    decoder
+        .end()
+        .map_err(|_| RepositoryContextReadError::InvalidJson)?;
+    Ok(context)
+}
+
 pub(super) fn read_repository_context_json(
     path: &Path,
 ) -> Result<Value, RepositoryContextReadError> {
@@ -81,11 +127,7 @@ pub(super) fn read_repository_context_json(
         return Err(RepositoryContextReadError::FileTooLarge);
     }
 
-    let context: Value =
-        serde_json::from_slice(&bytes).map_err(|_| RepositoryContextReadError::InvalidJson)?;
-    if !context.is_object() {
-        return Err(RepositoryContextReadError::ExpectedObject);
-    }
+    let context = decode_context(&bytes)?;
     // Test presence before shape: a second declared slot would otherwise
     // survive in the forwarded object without being included in the count.
     let context_entries = match (context.get("snippets"), context.get("modules")) {
@@ -108,4 +150,32 @@ pub(super) fn read_repository_context_json(
         return Err(RepositoryContextReadError::ByteCountMismatch);
     }
     Ok(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde::de::value::{Error, MapDeserializer};
+
+    #[test]
+    fn accounting_fields_are_single_assignment() {
+        for name in ["snippets", "modules", "bytes"] {
+            let fields = MapDeserializer::<_, Error>::new([(name, 1u8), (name, 2u8)].into_iter());
+            assert!(ContextObject.visit_map(fields).is_err());
+        }
+    }
+
+    #[test]
+    fn ordinary_metadata_survives_the_object_boundary() {
+        let value = serde_json::json!({
+            "modules": [], "bytes": 2, "metadata": {"bytes": 12, "tags": ["local"]},
+            "truncated": false, "optional": null
+        });
+        let formatted = format!("  {}  ", serde_json::to_string_pretty(&value).unwrap());
+        assert_eq!(decode_context(formatted.as_bytes()).unwrap(), value);
+        assert!(matches!(
+            decode_context(b"[]"),
+            Err(RepositoryContextReadError::ExpectedObject)
+        ));
+    }
 }
