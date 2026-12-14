@@ -239,7 +239,29 @@ pub fn run_tui_session_turn(
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     validate_model_goal(goal)?;
-    let mut args = [
+    let args = session_turn_arguments(route, goal);
+    let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
+    let answer = std::cell::RefCell::new(None);
+    let exit_code = super::task::run_pinned_frontend_task(
+        &args,
+        events,
+        session,
+        &|flag| cancellation.bind(flag),
+        &|result| *answer.borrow_mut() = Some(clean_chat_answer(result)),
+    )?;
+    Ok(TuiSessionTurn {
+        exit_code,
+        final_answer: answer.into_inner(),
+    })
+}
+
+fn session_turn_arguments(
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+) -> [std::ffi::OsString; 14] {
+    // This sink carries bounded metadata. The host delivers the final reply
+    // separately, so raw provider deltas must never compete with the outcome.
+    [
         "--permission-mode",
         "ask",
         "--provider",
@@ -256,26 +278,6 @@ pub fn run_tui_session_turn(
         "--task-outcome-events",
     ]
     .map(std::ffi::OsString::from)
-    .to_vec();
-    if matches!(
-        provider,
-        ModelProvider::OpenAi | ModelProvider::Xai | ModelProvider::Anthropic
-    ) {
-        args.push("--stream-text-jsonl".into());
-    }
-    let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
-    let answer = std::cell::RefCell::new(None);
-    let exit_code = super::task::run_pinned_frontend_task(
-        &args,
-        events,
-        session,
-        &|flag| cancellation.bind(flag),
-        &|result| *answer.borrow_mut() = Some(clean_chat_answer(result)),
-    )?;
-    Ok(TuiSessionTurn {
-        exit_code,
-        final_answer: answer.into_inner(),
-    })
 }
 
 fn clean_chat_answer(result: &str) -> String {
@@ -330,6 +332,22 @@ fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_turns_use_metadata_events_even_for_stream_capable_routes() {
+        for provider in ["openai", "xai", "anthropic", "ollama"] {
+            let route = crate::frontend::session_model::SessionModelRoute {
+                provider: provider.to_owned(),
+                model: "fixture-model".to_owned(),
+            };
+            let args = session_turn_arguments(&route, "Fixture goal");
+            assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));
+            assert!(args.iter().any(|arg| arg == "--task-outcome-events"));
+            assert!(args.iter().any(|arg| arg == "--task-history-events"));
+            assert_eq!(args[3], provider);
+            assert_eq!(args[7], "Fixture goal");
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]

@@ -43,7 +43,6 @@ struct Frames {
     progress: mpsc::SyncSender<ReadProgress>,
     sent_started: bool,
     sent_activity: bool,
-    allow_model_text: bool,
     #[cfg(test)]
     release_path: Option<String>,
 }
@@ -55,7 +54,6 @@ impl Frames {
             progress,
             sent_started: false,
             sent_activity: false,
-            allow_model_text: false,
             #[cfg(test)]
             release_path: None,
         }
@@ -77,9 +75,7 @@ impl Write for Frames {
         if self.sent_started && self.sent_activity {
             return Ok(());
         }
-        let Some(prefix) =
-            decode(&self.bytes, self.allow_model_text).filter(|prefix| prefix.outcome.is_none())
-        else {
+        let Some(prefix) = decode(&self.bytes).filter(|prefix| prefix.outcome.is_none()) else {
             return Ok(());
         };
         if prefix.started && !self.sent_started {
@@ -168,7 +164,6 @@ impl LocalTask {
                 let goal = draft.to_owned();
                 RunningRead::spawn(move |progress, cancellation| {
                     let mut frames = Frames::new(progress);
-                    frames.allow_model_text = true;
                     let turn = match rejentt::cli::run_tui_session_turn(
                         &workspace,
                         &route,
@@ -356,7 +351,7 @@ struct Observed {
     outcome: Option<TaskInvocationOutcome>,
 }
 
-fn decode(frames: &[u8], allow_model_text: bool) -> Option<Observed> {
+fn decode(frames: &[u8]) -> Option<Observed> {
     let mut reader = JsonlEventReader::new(frames, RECORD_BUDGET);
     let mut observed = Observed {
         capture: EventCapture::live(),
@@ -386,7 +381,6 @@ fn decode(frames: &[u8], allow_model_text: bool) -> Option<Observed> {
             StreamEvent::TurnStarted { .. } => observed.started = true,
             StreamEvent::TaskLifecycleChanged { .. }
             | StreamEvent::ActivityPositionUpdated { .. } => {}
-            StreamEvent::TextDelta { .. } if allow_model_text => {}
             _ => return None,
         }
         observed.capture.apply(event).ok()?;
@@ -399,7 +393,7 @@ fn present(frames: &[u8], code: i32) -> Option<ReadResult> {
 }
 
 fn present_with_empty_result(frames: &[u8], code: i32, allow_empty: bool) -> Option<ReadResult> {
-    let observed = decode(frames, allow_empty)?;
+    let observed = decode(frames)?;
     let state = match (observed.outcome?, code) {
         (TaskInvocationOutcome::Succeeded, 0) => TaskState::Succeeded,
         (TaskInvocationOutcome::Failed, 1) => TaskState::Failed,
