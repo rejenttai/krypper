@@ -937,6 +937,32 @@ mod transport_configuration_tests {
     }
 
     #[test]
+    fn ambiguous_transport_timeouts_never_replay_the_request() {
+        use ureq::Timeout::*;
+        for timeout in [
+            SendRequest,
+            SendBody,
+            RecvResponse,
+            RecvBody,
+            PerRead,
+            PerWrite,
+            PerCall,
+            Global,
+        ] {
+            let mut attempts = 0;
+            let result: Result<(), _> = retry_pre_send(
+                || {
+                    attempts += 1;
+                    Err(ureq::Error::Timeout(timeout))
+                },
+                |_| panic!("unexpected retry after {timeout:?}"),
+            );
+            assert!(matches!(result, Err(ureq::Error::Timeout(kind)) if kind == timeout));
+            assert_eq!(attempts, 1);
+        }
+    }
+
+    #[test]
     fn stops_after_one_pre_send_retry() {
         let attempts = Cell::new(0);
 
