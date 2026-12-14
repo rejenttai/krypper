@@ -36,6 +36,13 @@ impl ReplyViewport {
     }
 
     pub(super) fn measure(&mut self, wrapped_rows: usize, height: u16) -> u16 {
+        if height == 0
+            && self.height != 0
+            && self.recorded_layout.is_some()
+            && self.reading_row.is_some()
+        {
+            self.reading_row = Some(self.top());
+        }
         self.height = height;
         // The fixture adapter caps text at 1024 bytes. Saturate defensively to
         // the offset range of Paragraph, and never subtract in the u16 domain.
@@ -51,7 +58,12 @@ impl ReplyViewport {
     }
 
     pub(super) fn reflow_recorded(&mut self, text: &Text<'_>, width: u16, folded_diffs: bool) {
-        let visible_top = usize::from(self.top());
+        // A hidden body has no visible row to clamp to; keep its last pin.
+        let visible_top = usize::from(if self.height == 0 {
+            self.reading_row.unwrap_or(0)
+        } else {
+            self.top()
+        });
         let Some(layout) = self.recorded_layout.as_mut() else {
             return;
         };
@@ -238,5 +250,23 @@ mod tests {
         viewport.set_recorded_fold_ranges(Vec::new());
         viewport.reflow_recorded(&full, 16, false);
         assert_eq!(viewport.measure(7, 5), 0);
+    }
+    #[test]
+    fn restoring_a_hidden_capture_preserves_the_last_visible_anchor() {
+        let full = Text::raw("before words\none\ntwo\nthree\nafter\ntail\nend");
+        for (previous_height, expected) in [(2, 5), (7, 0)] {
+            let mut viewport = ReplyViewport::start_at_top();
+            viewport.reflow_recorded(&full, 16, false);
+            viewport.measure(7, 2);
+            for _ in 0..4 {
+                assert!(viewport.line_down());
+            }
+            viewport.measure(7, previous_height);
+            viewport.measure(0, 0);
+            viewport.measure(0, 0);
+            viewport.reflow_recorded(&full, 8, false);
+            assert_eq!(viewport.measure(8, 2), expected);
+            assert!(viewport.reading_row.is_some());
+        }
     }
 }
