@@ -7,11 +7,13 @@ workspace-safety modules are the implemented Tools boundary. The model-backed
 decision-source boundary in `src/brain/` is implemented; broader **Core** and
 **Brain** layout remains proposed.
 
-The historical process-execution design is documented in
-[`docs/process-execution-safety.md`](docs/process-execution-safety.md). One narrow,
-explicitly authorized Linux offline Cargo profile is now implemented through
-Tools and TaskSession; see [its contract](docs/offline-cargo-profile.md). The CLI
-does not grant process authority, and generic process execution remains absent.
+Process access is enforced by registered Tools and TaskSession profiles. The
+Linux CLI also supports a separately confirmed Full Access direct-argv action,
+which runs with the host user's environment, filesystem and network, without a
+Rejentt sandbox, workspace boundary or egress restriction. Generic
+model-selected shell execution remains absent. See the
+[process-execution safety record](docs/process-execution-safety.md) and
+[profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
 
 ## Platform support
 
@@ -24,17 +26,22 @@ sandbox. macOS keeps that capability unavailable and returns
 `ProcessOutcome::SandboxUnavailable`; MCP stdio remains available through its
 POSIX process-group and nonblocking-pipe implementation.
 
-Windows is compile-checked only. Its workspace backend is a typed unavailable
-stub; `TaskSession::new_in_workspace` reports
+Windows workspace operations remain unavailable: its workspace backend is a
+typed stub, `TaskSession::new_in_workspace` reports
 `TaskSessionWorkspaceErrorKind::PlatformUnavailable`, and MCP stdio returns
-`McpLifecycleError::PlatformUnavailable` before a child process can be created.
-The Linux process sandbox and supervisor are not compiled there. Do not replace
-these failures with an unconfined implementation; native containment and process
-supervision require a separate reviewed port.
-The CI matrix runs the full test suite and documentation examples on Linux and
-macOS. Windows is compile-checked without running tests. The MSRV job runs the
-all-target test suite and documentation examples with the declared minimum
-version.
+`McpLifecycleError::PlatformUnavailable` before creating a child process. The
+Linux process sandbox and supervisor are not compiled there. Do not replace
+these outcomes with an unconfined implementation; native containment and
+process supervision require a separate reviewed port.
+
+The Verify workflow runs all-target tests and documentation examples on Linux
+and macOS. On Windows it compiles all Rust targets, runs the focused TUI tests,
+and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI
+bundle. It does not run the full all-target test suite, Clippy, or documentation
+tests on Windows. The MSRV workflow runs all-target tests and documentation
+examples on Ubuntu. The user-facing [platform support table](README.md#platform-support)
+and [local bundle guide](docs/local-cli-binary-smoke.md) describe their separate
+runtime and installation limits.
 
 ## Rust toolchain
 
