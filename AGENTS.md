@@ -2,6 +2,12 @@
 
 Consult [DEVELOPMENT.md](DEVELOPMENT.md), [CONTRIBUTING.md](CONTRIBUTING.md), and relevant technical contracts. Review current behavior rather than assuming proposed features are implemented.
 
+## Shared RejenttAI standards
+
+This repository adopts the shared [contributor principles](https://github.com/rejenttai/.github/blob/e5b05880724569bb161b069a91c0db4d53d49730/AGENTS.md), [repository standard](https://github.com/rejenttai/.github/blob/e5b05880724569bb161b069a91c0db4d53d49730/policies/REPOSITORY_STANDARD.md), and [delivery standard](https://github.com/rejenttai/.github/blob/e5b05880724569bb161b069a91c0db4d53d49730/policies/DELIVERY_STANDARD.md) at the approved immutable revision `e5b05880724569bb161b069a91c0db4d53d49730`. Read the applicable shared guidance before authorized work and follow repository-local instructions and existing delivery controls. Preserve stronger safety and access requirements; escalate material conflicts to the maintainer. A newer shared revision requires reviewed local adoption. This adoption does not activate governance automation, grant permissions, or add CI or approval gates.
+
+Use descriptive public-safe branch names and inspect outgoing commits, PR metadata and verification outputs before publication. Keep private work identifiers, internal repository references and restricted evidence out of public artifacts; retain internal mappings only in authorized private systems. Follow the shared delivery standard for handling accidental disclosures.
+
 ## Code review guidelines
 
 Apply to changed source, runtime, interfaces, tests, dependencies, documentation, build configuration and release artifacts.
