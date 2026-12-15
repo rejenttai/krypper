@@ -1210,28 +1210,27 @@ fn persist_provider_profile_epoch(path: &Path) -> Result<(), PrivateFileWriteErr
     )
 }
 
-// A file sync within the configuration directory does not commit that
-// directory's own entry. Retry the parent sync even when the directory is
-// already visible; a previous attempt may have failed after creating it.
+// A sync inside the settings directory does not commit its own entry.
+// Recursive creation can create more than one ancestor, and a failed attempt
+// can leave those directories visible. Sync the resolved chain on every retry
+// rather than treating an already visible directory as a durable boundary.
 pub(super) fn sync_provider_settings_entry(paths: &UserSettingsPaths) -> io::Result<()> {
     sync_provider_settings_entry_using(paths, sync_parent_directory)
 }
 
 fn sync_provider_settings_entry_using(
     paths: &UserSettingsPaths,
-    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+    mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
     let directory = paths
         .model
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings directory"))?;
-    let parent = directory.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "missing settings parent directory",
-        )
-    })?;
-    sync_directory(parent)
+    let directory = directory.canonicalize()?;
+    for parent in directory.ancestors().skip(1) {
+        sync_directory(parent)?;
+    }
+    Ok(())
 }
 
 pub(super) fn sync_provider_profile_directory(path: &Path) -> io::Result<()> {

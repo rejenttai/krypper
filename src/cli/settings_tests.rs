@@ -1881,9 +1881,9 @@ fn credential_browse_does_not_create_settings_or_recover_an_interrupted_write() 
 
 #[cfg(unix)]
 #[test]
-fn settings_directory_entry_sync_targets_the_config_root_and_retries_visible_directory() {
+fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failure() {
     let root = TempDir::new();
-    let config_root = root.path().join("xdg-config");
+    let config_root = root.path().join("fresh-home").join(".config");
     let directory = config_root.join("rejentt");
     let paths = UserSettingsPaths {
         model: directory.join("config.toml"),
@@ -1894,20 +1894,31 @@ fn settings_directory_entry_sync_targets_the_config_root_and_retries_visible_dir
         model_evidence_key: directory.join("model-evidence.key"),
         offline_process: directory.join("offline-process.json"),
     };
+    assert!(!config_root.parent().unwrap().exists());
     let lock = lock_provider_settings(&paths).unwrap();
+    let resolved = directory.canonicalize().unwrap();
+    let expected: Vec<_> = resolved.ancestors().skip(1).map(Path::to_owned).collect();
+    assert!(expected[0].ends_with(".config"));
+    assert!(expected[1].ends_with("fresh-home"));
+    let mut attempted = Vec::new();
     let error = sync_provider_settings_entry_using(&paths, |parent| {
-        assert_eq!(parent, config_root);
-        assert!(directory.is_dir());
-        Err(io::Error::other("synthetic settings root sync failure"))
+        attempted.push(parent.to_owned());
+        if parent == expected[1] {
+            return Err(io::Error::other("synthetic home sync failure"));
+        }
+        Ok(())
     })
     .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(attempted, expected[..2]);
 
+    attempted.clear();
     sync_provider_settings_entry_using(&paths, |parent| {
-        assert_eq!(parent, config_root);
-        sync_parent_directory(parent)
+        attempted.push(parent.to_owned());
+        Ok(())
     })
     .unwrap();
+    assert_eq!(attempted, expected);
     assert!(!paths.model.exists());
     assert!(!paths.credentials.exists());
     assert!(!paths.provider_profiles.exists());
