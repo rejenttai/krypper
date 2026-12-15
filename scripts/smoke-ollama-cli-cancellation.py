@@ -2,6 +2,10 @@
 """Exercise the standalone CLI against an isolated synthetic Ollama endpoint."""
 
 import argparse
+from contextlib import contextmanager
+import errno
+import os
+import pty
 import http.server
 import json
 from pathlib import Path
@@ -12,7 +16,20 @@ import threading
 import time
 
 
-def check(binary, body_started=False, *, healthy=False, machine=False):
+@contextmanager
+def terminal_streams(redirect):
+    master, slave = pty.openpty()
+    try:
+        yield master, [
+            subprocess.PIPE if name == redirect else slave
+            for name in ("stdin", "stdout", "stderr")
+        ]
+    finally:
+        os.close(slave)
+        os.close(master)
+
+
+def check(binary, body_started=False, *, healthy=False, machine=False, redirect=None):
     ready = threading.Event()
     disconnected = threading.Event()
     requests = []
@@ -50,14 +67,15 @@ def check(binary, body_started=False, *, healthy=False, machine=False):
         worker = threading.Thread(target=server.serve_forever)
         worker.start()
         try:
-            with tempfile.TemporaryDirectory() as temporary:
+            with tempfile.TemporaryDirectory() as temporary, terminal_streams(redirect) as terminal:
                 workspace = Path(temporary)
+                master, (stdin, stdout, stderr) = terminal
                 with subprocess.Popen(
                     [str(binary), "task", "--no-config", "--provider", "ollama",
                      "--model", "fixture", "--workspace", temporary, "--goal", "Return done.",
                      "--max-actions", "2"] +
                     (["--json", "--task-start-event", "--task-outcome-events"] if machine else []),
-                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                    stdin=stdin, stdout=stdout, stderr=stderr, text=True,
                     cwd=workspace, env={"HOME": temporary, "XDG_CONFIG_HOME": temporary},
                 ) as child:
                     try:
@@ -70,14 +88,34 @@ def check(binary, body_started=False, *, healthy=False, machine=False):
                         if child.poll() is None:
                             child.kill()
                             child.communicate(timeout=5)
+                    # These synthetic reports fit the PTY buffer; drain its
+                    # available bytes without treating the still-open slave as EOF.
+                    os.set_blocking(master, False)
+                    recorded = bytearray()
+                    while True:
+                        try:
+                            chunk = os.read(master, 8192)
+                        except BlockingIOError:
+                            break
+                        except OSError as error:
+                            if error.errno != errno.EIO:
+                                raise
+                            break
+                        if not chunk:
+                            break
+                        recorded.extend(chunk)
+                    out = (out or "") + recorded.decode()
                     assert requests == ["/api/chat"] and not any(workspace.iterdir())
                     if machine:
-                        events = [json.loads(line) for line in out.splitlines()]
+                        events = [json.loads(line) for line in out.splitlines() if line.startswith("{")]
                         assert [event["type"] for event in events] == ["turn_started"], events
                         assert child.returncode == -signal.SIGINT, (child.returncode, err)
                     elif healthy:
                         assert child.returncode == 0, (child.returncode, err)
                         assert "Task outcome: succeeded" in out, out
+                    elif redirect:
+                        assert child.returncode == -signal.SIGINT, (redirect, child.returncode, err)
+                        assert "Task outcome:" not in out
                     else:
                         assert child.returncode == 130, (child.returncode, err)
                         assert out.count("Task outcome: cancelled by caller") == 1, out
@@ -98,6 +136,8 @@ def main():
     check(binary, body_started=True)
     check(binary, healthy=True)
     check(binary, machine=True)
+    for stream in ("stdin", "stdout", "stderr"):
+        check(binary, redirect=stream)
     print("PASS: human cancellation during headers/body, healthy response, and unchanged machine interrupt")
 
 

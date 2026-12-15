@@ -324,6 +324,10 @@ where
         && host.pinned_session.is_none()
         && !host.workspace_reads_only
         && resolved.arguments.no_config
+        // Redirected streams can block on script-controlled pipes.
+        && std::io::IsTerminal::is_terminal(&io::stdin())
+        && std::io::IsTerminal::is_terminal(&io::stdout())
+        && std::io::IsTerminal::is_terminal(&io::stderr())
         // Scripted output can block on a pipe before a cancellation check.
         // Keep its original interrupt semantics rather than bypass cleanup.
         && !resolved.arguments.json
