@@ -13,16 +13,19 @@ use syn::{Attribute, Item, Meta, Path as RustPath, UseTree};
 pub(super) struct LayerBoundary {
     pub(super) name: &'static str,
     pub(super) forbidden_root_modules: &'static [&'static str],
+    pub(super) inspect_crate_root_aliases: bool,
 }
 
 pub(super) const BRAIN_BOUNDARY: LayerBoundary = LayerBoundary {
     name: "Brain",
     forbidden_root_modules: &["harness", "agent_loop", "streaming"],
+    inspect_crate_root_aliases: false,
 };
 
 pub(super) const HARNESS_BOUNDARY: LayerBoundary = LayerBoundary {
     name: "Harness",
     forbidden_root_modules: &["agent_loop"],
+    inspect_crate_root_aliases: true,
 };
 
 pub(super) fn scan_brain_layer_dependencies(root: &Path) -> Vec<String> {
@@ -34,17 +37,37 @@ pub(super) fn scan_harness_layer_dependencies(root: &Path) -> Vec<String> {
 }
 
 fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> {
-    let mut collection = LayerModuleCollection {
-        boundary,
-        visited: HashSet::new(),
-        sources: Vec::new(),
-        violations: Vec::new(),
-    };
     let root_file = if root.is_dir() {
         root.join("mod.rs")
     } else {
         root.to_path_buf()
     };
+    let mut collection = LayerModuleCollection {
+        boundary,
+        visited: HashSet::new(),
+        sources: Vec::new(),
+        violations: Vec::new(),
+        root_module_aliases: HashSet::new(),
+    };
+    if boundary.inspect_crate_root_aliases {
+        if let Some(crate_root) = root_file
+            .parent()
+            .and_then(Path::parent)
+            .map(|source_directory| source_directory.join("lib.rs"))
+        {
+            collection.root_module_aliases = scan_crate_root_module_aliases(
+                &crate_root,
+                boundary.forbidden_root_modules,
+                &mut collection.violations,
+            );
+        } else {
+            collection.violations.push(format!(
+                "{}: unable to locate crate root for production {} dependency scan",
+                root_file.display(),
+                boundary.name
+            ));
+        }
+    }
     let root_module_dir = module_directory(&root_file);
     collect_layer_module_files(
         &root_file,
@@ -63,6 +86,7 @@ fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> 
             &source.file_path.display().to_string(),
             source.alias_scopes,
             collection.boundary,
+            &collection.root_module_aliases,
         ));
     }
     collection.violations.sort();
@@ -74,6 +98,128 @@ struct LayerModuleCollection {
     visited: HashSet<LayerModuleVisitKey>,
     sources: Vec<LayerSource>,
     violations: Vec<String>,
+    root_module_aliases: HashSet<String>,
+}
+
+fn scan_crate_root_module_aliases(
+    crate_root: &Path,
+    forbidden_root_modules: &[&str],
+    violations: &mut Vec<String>,
+) -> HashSet<String> {
+    let source = match fs::read_to_string(crate_root) {
+        Ok(source) => source,
+        Err(error) => {
+            violations.push(format!(
+                "{}: unable to read crate root for module aliases: {error}",
+                crate_root.display()
+            ));
+            return HashSet::new();
+        }
+    };
+    let file = match syn::parse_file(&source) {
+        Ok(file) => file,
+        Err(_) => {
+            violations.push(format!(
+                "{}: unable to parse crate root for module aliases",
+                crate_root.display()
+            ));
+            return HashSet::new();
+        }
+    };
+
+    let root_uses = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Use(item) if !item_is_test_only(&item.attrs) => Some(&item.tree),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut aliases = HashSet::new();
+    loop {
+        let previous_count = aliases.len();
+        let existing_aliases = aliases.clone();
+        let mut discovered_aliases = HashSet::new();
+        for tree in &root_uses {
+            collect_forbidden_root_module_aliases(
+                tree,
+                &mut Vec::new(),
+                forbidden_root_modules,
+                &existing_aliases,
+                &mut discovered_aliases,
+            );
+        }
+        aliases.extend(discovered_aliases);
+        if aliases.len() == previous_count {
+            return aliases;
+        }
+    }
+}
+
+fn collect_forbidden_root_module_aliases(
+    tree: &UseTree,
+    prefix: &mut Vec<String>,
+    forbidden_root_modules: &[&str],
+    existing_aliases: &HashSet<String>,
+    aliases: &mut HashSet<String>,
+) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(ident_name(&path.ident));
+            collect_forbidden_root_module_aliases(
+                &path.tree,
+                prefix,
+                forbidden_root_modules,
+                existing_aliases,
+                aliases,
+            );
+            prefix.pop();
+        }
+        UseTree::Name(name) => {
+            prefix.push(ident_name(&name.ident));
+            if root_path_is_forbidden_module(prefix, forbidden_root_modules, existing_aliases) {
+                aliases.insert(ident_name(&name.ident));
+            }
+            prefix.pop();
+        }
+        UseTree::Rename(rename) => {
+            prefix.push(ident_name(&rename.ident));
+            let source = if ident_name(&rename.ident) == "self" {
+                &prefix[..prefix.len() - 1]
+            } else {
+                prefix.as_slice()
+            };
+            if root_path_is_forbidden_module(source, forbidden_root_modules, existing_aliases) {
+                aliases.insert(ident_name(&rename.rename));
+            }
+            prefix.pop();
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_forbidden_root_module_aliases(
+                    item,
+                    prefix,
+                    forbidden_root_modules,
+                    existing_aliases,
+                    aliases,
+                );
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
+}
+
+fn root_path_is_forbidden_module(
+    path: &[String],
+    forbidden_root_modules: &[&str],
+    aliases: &HashSet<String>,
+) -> bool {
+    let module = match path {
+        [root, module] if matches!(root.as_str(), "crate" | "$crate" | "self") => module,
+        [module] => module,
+        _ => return false,
+    };
+    forbidden_root_modules.contains(&module.as_str()) || aliases.contains(module)
 }
 
 fn collect_layer_module_files(
@@ -323,7 +469,7 @@ fn scan_layer_source(source: &str, origin: &str, boundary: LayerBoundary) -> Vec
         )];
     };
     let aliases = vec![LayerAliasScope::module(layer_import_aliases(&file.items))];
-    scan_layer_dependency_file(&file, origin, aliases, boundary)
+    scan_layer_dependency_file(&file, origin, aliases, boundary, &HashSet::new())
 }
 
 fn scan_layer_dependency_file(
@@ -331,25 +477,28 @@ fn scan_layer_dependency_file(
     origin: &str,
     alias_scopes: LayerAliasScopes,
     boundary: LayerBoundary,
+    root_module_aliases: &HashSet<String>,
 ) -> Vec<String> {
     let mut visitor = LayerDependencyVisitor {
         origin: origin.to_owned(),
         alias_scopes,
         boundary,
+        root_module_aliases,
         violations: Vec::new(),
     };
     visitor.visit_file(file);
     visitor.violations
 }
 
-struct LayerDependencyVisitor {
+struct LayerDependencyVisitor<'a> {
     origin: String,
     alias_scopes: LayerAliasScopes,
     boundary: LayerBoundary,
+    root_module_aliases: &'a HashSet<String>,
     violations: Vec<String>,
 }
 
-impl Visit<'_> for LayerDependencyVisitor {
+impl Visit<'_> for LayerDependencyVisitor<'_> {
     fn visit_item(&mut self, item: &Item) {
         if item_is_test_only(item_attrs(item)) {
             return;
@@ -365,6 +514,7 @@ impl Visit<'_> for LayerDependencyVisitor {
             &self.alias_scopes,
             &mut self.violations,
             self.boundary,
+            self.root_module_aliases,
         );
     }
 
@@ -378,6 +528,7 @@ impl Visit<'_> for LayerDependencyVisitor {
             &segments,
             &self.alias_scopes,
             self.boundary.forbidden_root_modules,
+            self.root_module_aliases,
         ) {
             self.violations.push(format!(
                 "{}: production {} path imports a forbidden application module",
@@ -393,6 +544,7 @@ impl Visit<'_> for LayerDependencyVisitor {
                 &mac.tokens,
                 &self.alias_scopes,
                 self.boundary.forbidden_root_modules,
+                self.root_module_aliases,
             )
         {
             self.violations.push(format!(
@@ -431,6 +583,7 @@ fn macro_references_forbidden_layer_alias(
     tokens: &TokenStream,
     alias_scopes: &LayerAliasScopes,
     forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<String>,
 ) -> bool {
     fn collect_paths(tokens: &TokenStream, paths: &mut Vec<(Vec<String>, bool)>) {
         let tokens = tokens.clone().into_iter().collect::<Vec<_>>();
@@ -475,9 +628,18 @@ fn macro_references_forbidden_layer_alias(
     let mut paths = Vec::new();
     collect_paths(tokens, &mut paths);
     paths.into_iter().any(|(path, is_glob)| {
-        path_resolves_to_forbidden_dependency(&path, alias_scopes, forbidden_root_modules)
-            || (is_glob
-                && path_resolves_to_forbidden_module(&path, alias_scopes, forbidden_root_modules))
+        path_resolves_to_forbidden_dependency(
+            &path,
+            alias_scopes,
+            forbidden_root_modules,
+            root_module_aliases,
+        ) || (is_glob
+            && path_resolves_to_forbidden_module(
+                &path,
+                alias_scopes,
+                forbidden_root_modules,
+                root_module_aliases,
+            ))
             || (is_glob && path_resolves_to_crate_root(&path, alias_scopes))
     })
 }
@@ -489,6 +651,7 @@ fn inspect_layer_use_tree(
     alias_scopes: &LayerAliasScopes,
     violations: &mut Vec<String>,
     boundary: LayerBoundary,
+    root_module_aliases: &HashSet<String>,
 ) {
     match tree {
         UseTree::Path(path) => {
@@ -500,6 +663,7 @@ fn inspect_layer_use_tree(
                 alias_scopes,
                 violations,
                 boundary,
+                root_module_aliases,
             );
             prefix.pop();
         }
@@ -509,6 +673,7 @@ fn inspect_layer_use_tree(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
+                root_module_aliases,
             ) {
                 violations.push(format!(
                     "{origin}: production {} import uses a forbidden application module",
@@ -523,6 +688,7 @@ fn inspect_layer_use_tree(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
+                root_module_aliases,
             ) {
                 violations.push(format!(
                     "{origin}: production {} import uses a forbidden application module",
@@ -536,10 +702,12 @@ fn inspect_layer_use_tree(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
+                root_module_aliases,
             ) || path_resolves_to_forbidden_module(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
+                root_module_aliases,
             ) || path_resolves_to_crate_root(prefix, alias_scopes)
             {
                 violations.push(format!(
@@ -550,7 +718,15 @@ fn inspect_layer_use_tree(
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                inspect_layer_use_tree(item, prefix, origin, alias_scopes, violations, boundary);
+                inspect_layer_use_tree(
+                    item,
+                    prefix,
+                    origin,
+                    alias_scopes,
+                    violations,
+                    boundary,
+                    root_module_aliases,
+                );
             }
         }
     }
@@ -617,14 +793,15 @@ fn path_contains_forbidden_dependency(
     segments: &[String],
     alias_scopes: &LayerAliasScopes,
     forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<String>,
 ) -> bool {
     if matches!(
         segments.first().map(String::as_str),
         Some("crate" | "$crate")
     ) {
-        return segments
-            .get(1)
-            .is_some_and(|segment| forbidden_root_modules.contains(&segment.as_str()));
+        return segments.get(1..2).is_some_and(|module| {
+            root_path_is_forbidden_module(module, forbidden_root_modules, root_module_aliases)
+        });
     }
     let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
     let mut index = match segments.first().map(String::as_str) {
@@ -643,9 +820,9 @@ fn path_contains_forbidden_dependency(
         index += 1;
     }
     module_depth == 0
-        && segments
-            .get(index)
-            .is_some_and(|segment| forbidden_root_modules.contains(&segment.as_str()))
+        && segments.get(index..index + 1).is_some_and(|module| {
+            root_path_is_forbidden_module(module, forbidden_root_modules, root_module_aliases)
+        })
 }
 
 fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
@@ -718,14 +895,21 @@ fn path_resolves_to_forbidden_dependency(
     segments: &[String],
     alias_scopes: &LayerAliasScopes,
     forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<String>,
 ) -> bool {
     fn resolve(
         segments: &[String],
         alias_scopes: &LayerAliasScopes,
         forbidden_root_modules: &[&str],
+        root_module_aliases: &HashSet<String>,
         seen: &mut HashSet<(usize, String)>,
     ) -> bool {
-        if path_contains_forbidden_dependency(segments, alias_scopes, forbidden_root_modules) {
+        if path_contains_forbidden_dependency(
+            segments,
+            alias_scopes,
+            forbidden_root_modules,
+            root_module_aliases,
+        ) {
             return true;
         }
         let Some((alias_index, scope_index)) = alias_binding_location(segments, alias_scopes)
@@ -747,6 +931,7 @@ fn path_resolves_to_forbidden_dependency(
                 &expanded,
                 alias_scopes,
                 forbidden_root_modules,
+                root_module_aliases,
                 &mut seen.clone(),
             )
         });
@@ -758,6 +943,7 @@ fn path_resolves_to_forbidden_dependency(
         segments,
         alias_scopes,
         forbidden_root_modules,
+        root_module_aliases,
         &mut HashSet::new(),
     )
 }
@@ -766,14 +952,21 @@ fn path_resolves_to_forbidden_module(
     segments: &[String],
     alias_scopes: &LayerAliasScopes,
     forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<String>,
 ) -> bool {
     fn resolve(
         segments: &[String],
         alias_scopes: &LayerAliasScopes,
         forbidden_root_modules: &[&str],
+        root_module_aliases: &HashSet<String>,
         seen: &mut HashSet<(usize, String)>,
     ) -> bool {
-        if path_contains_forbidden_dependency(segments, alias_scopes, forbidden_root_modules) {
+        if path_contains_forbidden_dependency(
+            segments,
+            alias_scopes,
+            forbidden_root_modules,
+            root_module_aliases,
+        ) {
             return true;
         }
         let Some((alias_index, scope_index)) = alias_binding_location(segments, alias_scopes)
@@ -795,6 +988,7 @@ fn path_resolves_to_forbidden_module(
                 &expanded,
                 alias_scopes,
                 forbidden_root_modules,
+                root_module_aliases,
                 &mut seen.clone(),
             )
         });
@@ -806,6 +1000,7 @@ fn path_resolves_to_forbidden_module(
         segments,
         alias_scopes,
         forbidden_root_modules,
+        root_module_aliases,
         &mut HashSet::new(),
     )
 }

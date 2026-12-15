@@ -86,6 +86,7 @@ fn harness_guard_fails_closed_on_conditional_path_modules() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src/harness");
     fs::create_dir_all(&source_directory).unwrap();
+    fs::write(temporary.path().join("src/lib.rs"), "pub mod agent_loop;").unwrap();
     let root = source_directory.join("mod.rs");
     fs::write(
         &root,
@@ -115,6 +116,7 @@ fn harness_guard_fails_closed_on_inline_path_modules() {
     let source_directory = temporary.path().join("src/harness");
     let default_module_directory = source_directory.join("inline");
     fs::create_dir_all(&default_module_directory).unwrap();
+    fs::write(temporary.path().join("src/lib.rs"), "pub mod agent_loop;").unwrap();
     let root = source_directory.join("mod.rs");
     fs::write(
         &root,
@@ -139,5 +141,32 @@ fn harness_guard_fails_closed_on_inline_path_modules() {
             .iter()
             .any(|violation| violation.contains("inline path")),
         "inline module paths must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_crate_root_aliases_to_agent_loop() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; pub use crate::agent_loop as turn_api;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "crate-root re-exports of agent_loop must be rejected: {violations:?}"
     );
 }
