@@ -310,6 +310,12 @@ impl std::error::Error for PrivateFileWriteError {
 trait CredentialFileWriter {
     fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError>;
     fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError>;
+    fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+        let parent = path.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "missing credential directory")
+        })?;
+        sync_parent_directory(parent)
+    }
 }
 
 struct PrivateCredentialFileWriter;
@@ -1139,18 +1145,20 @@ pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsR
     let _settings = lock_provider_settings(paths).map_err(SettingsResetError::Credentials)?;
     // Reset is the only cooperating writer that can remove an existing profile
     // identity. Invalidate old confirmations before any destructive effects.
-    advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch)?;
+    let epoch = advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch);
     // Attempt both vault removals before touching unrelated settings. A failure
     // in either vault must not leave the other vault unprocessed.
     let shared = remove_credentials(&paths.credentials).map_err(SettingsResetError::Credentials);
     let isolated = remove_credentials(&paths.nvidia_nim_credentials())
         .map_err(SettingsResetError::Credentials);
     if shared.is_err() {
-        return SettingsResetError::combine(shared, isolated);
+        return SettingsResetError::combine(epoch, SettingsResetError::combine(shared, isolated));
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
-    let cleanup = remove_noncredential_settings(paths);
+    // A failed marker write must not prevent credential removal. Without
+    // a fresh epoch, however, do not remove profiles and their defaults.
+    let cleanup = epoch.and_then(|()| remove_noncredential_settings(paths));
     SettingsResetError::combine(isolated, cleanup)
 }
 

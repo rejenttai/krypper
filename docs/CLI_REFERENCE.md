@@ -1156,8 +1156,12 @@ starting a new task.
 
 If setup reports that profiles were reset during confirmation, start the
 change again and verify the current profile before confirming. If setup
-reports that the change is visible but directory synchronization failed,
-retry the same command to confirm it was saved durably.
+reports that an activation change is visible but directory synchronization
+failed, retry the same enable or disable command to confirm durability.
+If adding a profile saved an enabled profile but failed to synchronize its
+directory, use `rejentt setup --enable-profile ID` to confirm durability without
+adding the profile again. Before using an older Rejentt binary to reset shared
+settings, cancel any setup confirmations still open in a newer binary.
 
 For manual configuration, create
 `provider-profiles.json` in the ordinary per-user configuration directory
@@ -1196,7 +1200,9 @@ followed.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the
-environment. Environment values override existing saved values. The profile
+environment. Environment values override existing saved values. Choose a fresh profile ID
+across all environments that will use it, not only the shell running setup.
+Set its key only for the approved endpoint after the profile is saved. The profile
 file stores only the fixed credential reference; it cannot define headers,
 authentication schemes, aliases, endpoint templates, or code.
 

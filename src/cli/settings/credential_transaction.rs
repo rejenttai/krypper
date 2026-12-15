@@ -82,7 +82,7 @@ pub(super) fn recover_credential_transaction(
     path: &Path,
     key_store: &dyn MasterKeyStore,
     open_file: impl FnOnce(&Path) -> io::Result<File>,
-    _writer: &dyn CredentialFileWriter,
+    writer: &dyn CredentialFileWriter,
 ) -> Result<(), CredentialStoreError> {
     let Some(journal) = read_credential_journal(path)? else {
         return Ok(());
@@ -95,6 +95,11 @@ pub(super) fn recover_credential_transaction(
         ExistingCredentialDocument::Missing | ExistingCredentialDocument::Legacy(_) => None,
     };
     verify_existing_document(path, &mut existing, key_store)?;
+    // Visibility alone does not make a prior rename or removal durable.
+    // Keep both keys and the journal if recovery still cannot sync it.
+    writer
+        .sync_document_directory(path)
+        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
     match journal.new_key_reference.as_deref() {
         Some(new_reference) if active_reference.as_deref() == Some(new_reference) => {
             if let Some(old_reference) = journal.old_key_reference.as_deref() {

@@ -2557,7 +2557,7 @@ def exercise_first_connection(binary, cli, local):
                         wait_for_draft(b"abcd", 6)
                     else:
                         os.write(master, b"y")
-                        screen.wait_for(master, b" Default saved for new chats. Not verified.", row=3)
+                        screen.wait_for(master, b" Chat and CLI default saved. Not verified.", row=3)
                         screen.wait_for(master, empty)
                 os.write(master, b"\x1b")
                 screen.feed(wait_for(master, b"\x1b[?1049l"))

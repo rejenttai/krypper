@@ -66,7 +66,7 @@ fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfi
     if protocol.has_api_key() {
         writeln!(
             output,
-            "Set {} only after saving. Do not paste a key here.",
+            "Use a fresh ID across all environments that will use this profile. Setup checks only this process and the shared store. Set {} only after saving, with a key for this endpoint. Do not paste a key here.",
             credential_name(&profile.id)
         )
         .map_err(|_| "cannot display key reference")?;

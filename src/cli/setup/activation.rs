@@ -183,6 +183,33 @@ mod tests {
     }
 
     #[test]
+    fn blocked_profile_reset_still_clears_saved_credentials() {
+        let directory = crate::test_support::TempDir::new();
+        let paths = crate::cli::setup::tests::settings_paths(&directory);
+        add_fixture(&paths);
+        let marker = paths
+            .provider_profiles
+            .with_file_name("provider-profiles.epoch");
+        std::fs::create_dir(&marker).unwrap();
+        for path in [&paths.credentials, &paths.nvidia_nim_credentials()] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            options.open(path).unwrap().write_all(b"{}").unwrap();
+        }
+        assert!(crate::cli::settings::remove_settings(&paths).is_err());
+        assert!(!paths.credentials.exists());
+        assert!(!paths.nvidia_nim_credentials().exists());
+        assert!(paths.provider_profiles.exists());
+        assert!(marker.is_dir());
+    }
+
+    #[test]
     fn unchanged_activation_requires_a_successful_directory_sync() {
         let directory = crate::test_support::TempDir::new();
         let paths = crate::cli::setup::tests::settings_paths(&directory);

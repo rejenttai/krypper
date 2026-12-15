@@ -4,7 +4,7 @@ use super::{
     UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
-use crate::cli::settings::load_credentials_for_browse;
+use crate::cli::settings::{load_credentials_for_browse, provider_profile_epoch};
 use std::io::{self, Read, Write};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -57,6 +57,10 @@ impl Change {
             paths.credentials.clone()
         };
         // No lock creation, recovery or writes before confirmation.
+        let epoch = match provider_profile_epoch(paths) {
+            Ok(epoch) => epoch,
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        };
         let mut store = match load_credentials_for_browse(&path) {
             Ok(value) => value.unwrap_or_else(CredentialStore::empty),
             Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
@@ -104,8 +108,22 @@ impl Change {
             return Ok(0);
         }
         // save_credentials rejects a stale key reference under its document lock.
-        let result =
-            lock_provider_settings(paths).and_then(|_guard| save_credentials(&path, &mut store));
+        let _guard = match lock_provider_settings(paths) {
+            Ok(guard) => guard,
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        };
+        match provider_profile_epoch(paths) {
+            Ok(current) if current == epoch => {}
+            Ok(_) => {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "settings were reset during confirmation; retry setup",
+                )
+            }
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        }
+        let result = save_credentials(&path, &mut store);
         if let Err(cause) = result {
             return usage_error(error, Some("setup"), &cause.to_string());
         }

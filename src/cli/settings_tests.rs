@@ -1095,6 +1095,59 @@ fn next_load_recovers_a_committed_file_after_sync_uncertainty() {
     assert_eq!(key_store.key_count(), 1);
 }
 
+#[test]
+fn credential_recovery_retains_keys_until_directory_sync_succeeds() {
+    struct UnavailableDirectorySync;
+    impl CredentialFileWriter for UnavailableDirectorySync {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_document(path, bytes)
+        }
+        fn sync_document_directory(&self, _path: &Path) -> io::Result<()> {
+            Err(io::Error::other("synthetic sync failure"))
+        }
+    }
+
+    let directory = TempDir::new();
+    let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let mut store = credentials_with_secret("first-fixture-token");
+    store.insert("ANTHROPIC_API_KEY", "untouched-fixture-token".to_owned());
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    store.remove("OPENAI_API_KEY");
+    assert!(save_credentials_using(
+        &path,
+        &mut store,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+    assert_eq!(keys.key_count(), 2);
+    let result =
+        recover_credential_transaction(&path, &keys, open_private_file, &UnavailableDirectorySync);
+    assert!(matches!(
+        result,
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(keys.key_count(), 2);
+    assert!(credential_journal_path(&path).exists());
+
+    let loaded = load_credentials_using(&path, &keys, open_private_file, &writer)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.get("ANTHROPIC_API_KEY"),
+        Some("untouched-fixture-token")
+    );
+    assert!(loaded.get("OPENAI_API_KEY").is_none());
+    assert_eq!(keys.key_count(), 1);
+    assert!(!credential_journal_path(&path).exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn saved_credentials_and_parent_directory_have_private_permissions() {

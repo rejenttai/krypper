@@ -9,8 +9,8 @@ use crate::brain::{
 };
 use crate::catalog_data::{embedded_model_index, ModelSpec};
 use crate::cli::settings::{
-    credential_file_or_journal_exists, valid_credential, ModelConfigurationWriteError,
-    PrivateFileWriteError,
+    credential_file_or_journal_exists, provider_profile_epoch, valid_credential,
+    ModelConfigurationWriteError, PrivateFileWriteError,
 };
 use std::collections::BTreeMap;
 use std::{fs, io};
@@ -68,6 +68,7 @@ pub struct FirstConnection {
     provider: &'static str,
     model: String,
     field: Option<&'static str>,
+    epoch: Option<uuid::Uuid>,
 }
 
 impl FirstConnection {
@@ -120,8 +121,10 @@ impl FirstConnection {
         {
             return Err(unsupported());
         }
+        let paths = user_settings_paths().ok_or_else(unavailable)?;
         let pending = Self {
-            paths: user_settings_paths().ok_or_else(unavailable)?,
+            epoch: provider_profile_epoch(&paths).map_err(|_| unavailable())?,
+            paths,
             provider: descriptor.selector,
             model: input::validate_model(provider, model).map_err(|_| unsupported())?,
             field: Some(field),
@@ -134,8 +137,10 @@ impl FirstConnection {
     /// downloading weights, or asserting the model is installed.
     pub fn prepare_ollama(model: &str) -> io::Result<Self> {
         crate::cli::tui_local_read::validate_tui_local_model_name(model)?;
+        let paths = user_settings_paths().ok_or_else(unavailable)?;
         let pending = Self {
-            paths: user_settings_paths().ok_or_else(unavailable)?,
+            epoch: provider_profile_epoch(&paths).map_err(|_| unavailable())?,
+            paths,
             provider: "ollama",
             model: model.to_owned(),
             field: None,
@@ -176,6 +181,9 @@ impl FirstConnection {
     pub fn confirm(self) -> io::Result<FirstConnectionSave> {
         self.check()?;
         let _lock = lock_provider_settings(&self.paths).map_err(|_| unavailable())?;
+        if provider_profile_epoch(&self.paths).map_err(|_| unavailable())? != self.epoch {
+            return Err(unavailable());
+        }
         self.check()?;
         model_save_outcome(save_model_configuration(
             &self.paths.model,
@@ -341,6 +349,18 @@ mod tests {
             );
             assert!(second.confirm().is_err());
             assert_eq!(fs::read_to_string(paths.model).unwrap(), contents);
+        });
+    }
+
+    #[test]
+    fn a_reset_requires_fresh_confirmation_for_an_initial_default() {
+        fixture(|paths| {
+            let pending = openai().unwrap();
+            crate::cli::settings::remove_settings(&paths).unwrap();
+            assert!(pending.confirm().is_err());
+            assert!(!paths.model.exists());
+            openai().unwrap().confirm().unwrap();
+            assert!(paths.model.exists());
         });
     }
 

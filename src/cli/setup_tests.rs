@@ -941,6 +941,44 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
 }
 
 #[test]
+fn dedicated_saved_key_requires_fresh_confirmation_after_reset() {
+    use saved_key::Change;
+    struct ResetOnRead<'a> {
+        paths: &'a UserSettingsPaths,
+        reply: &'a [u8],
+        reset: bool,
+    }
+    impl Read for ResetOnRead<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if !self.reset {
+                self.reset = true;
+                crate::cli::settings::remove_settings(self.paths).unwrap();
+            }
+            self.reply.read(buf)
+        }
+    }
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let mut input = ResetOnRead {
+        paths: &paths,
+        reply: b"y\n",
+        reset: false,
+    };
+    let mut error = Vec::new();
+    let code = Change::resolve("openai", false)
+        .unwrap()
+        .run(&paths, &mut input, &mut Vec::new(), &mut error, |_, _| {
+            Ok("synthetic-never-saved".to_owned())
+        })
+        .unwrap();
+    assert!(input.reset);
+    assert_ne!(code, 0);
+    assert!(String::from_utf8_lossy(&error).contains("reset during confirmation"));
+    assert!(!paths.credentials.exists());
+    assert!(!paths.model.exists());
+}
+
+#[test]
 fn dedicated_saved_key_rejects_locked_store_and_conflicting_rotation() {
     use crate::cli::credential_vault::{fail_next_retrieval_for, CredentialsEnvelope};
     let dir = crate::test_support::TempDir::new();

@@ -44,7 +44,7 @@ pub(super) struct Review {
 }
 
 const SAVE: &str = "Y: save default | Esc: cancel";
-const SCOPE: &str = "New chats only. Not verified.";
+const SCOPE: &str = "Default for chat & CLI tasks.";
 
 impl Review {
     fn fits(label: &str, (width, height): (u16, u16)) -> bool {
@@ -185,7 +185,7 @@ impl ModelMenu {
             return MenuEffect::Close;
         };
         MenuEffect::Notice(match review.pending.confirm() {
-            Ok(FirstConnectionSave::Saved) => "Default saved for new chats. Not verified.",
+            Ok(FirstConnectionSave::Saved) => "Chat and CLI default saved. Not verified.",
             Ok(FirstConnectionSave::CommittedWithoutSync) => {
                 "Default written; disk sync failed. Check rejentt setup --status."
             }
