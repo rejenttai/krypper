@@ -321,13 +321,21 @@ impl EventView {
         }
     }
 
-    fn presentation(&self, fold_diffs: bool) -> (&'static str, EventStatus, Text<'_>) {
+    fn presentation(
+        &self,
+        fold_diffs: bool,
+    ) -> (
+        &'static str,
+        EventStatus,
+        Text<'_>,
+        Vec<std::ops::Range<usize>>,
+    ) {
         match self {
             Self::Recorded(capture) => {
                 // Use recorded item boundaries before hiding any display rows.
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
-                let text = if fold_diffs {
-                    view::live_reply_text(
+                let (text, folded) = if fold_diffs {
+                    view::live_reply_text_with_fold_ranges(
                         capture.text(),
                         capture.reply_ranges(),
                         capture.normalized_tab_offsets(),
@@ -335,25 +343,32 @@ impl EventView {
                         true,
                     )
                 } else {
-                    view::recorded_reply_text(
-                        capture.text(),
-                        capture.normalized_tab_offsets(),
-                        false,
+                    (
+                        view::recorded_reply_text(
+                            capture.text(),
+                            capture.normalized_tab_offsets(),
+                            false,
+                        ),
+                        Vec::new(),
                     )
                 };
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-                let text = {
+                let (text, folded) = {
                     let _ = fold_diffs;
-                    view::recorded_reply_text(
-                        capture.text(),
-                        capture.normalized_tab_offsets(),
-                        false,
+                    (
+                        view::recorded_reply_text(
+                            capture.text(),
+                            capture.normalized_tab_offsets(),
+                            false,
+                        ),
+                        Vec::new(),
                     )
                 };
                 (
                     "Captured events (read-only)",
                     capture.recorded_status(),
                     text,
+                    folded,
                 )
             }
             #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -369,6 +384,7 @@ impl EventView {
                         source.reply_finished(),
                         fold_diffs,
                     ),
+                    Vec::new(),
                 )
             }
         }
@@ -692,7 +708,8 @@ fn view_events(
         }
         redraw |= events.update()?;
         if redraw {
-            let (heading, status, text) = events.presentation(fold_diffs);
+            let (heading, status, text, folded) = events.presentation(fold_diffs);
+            viewport.set_recorded_fold_ranges(folded);
             terminal.draw(|frame| {
                 view::render_events(frame, heading, status, text, &mut viewport, fold_diffs)
             })?;

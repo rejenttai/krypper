@@ -1152,3 +1152,65 @@ fn profile_activation_is_exact_reversible_and_does_not_rebind_credentials() {
     assert_eq!(fs::read(&paths.provider_profiles).unwrap(), before);
     assert!(!paths.credentials.exists() && !paths.model.exists());
 }
+
+#[test]
+fn profile_disable_preserves_a_confirmed_add_during_its_prompt() {
+    use crate::cli::provider_profiles::load_provider_profiles;
+
+    struct ConfirmAfter<F> {
+        other_setup: Option<F>,
+        response: &'static [u8],
+    }
+
+    impl<F: FnOnce()> std::io::Read for ConfirmAfter<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !buf.is_empty() {
+                if let Some(other_setup) = self.other_setup.take() {
+                    other_setup();
+                }
+            }
+            std::io::Read::read(&mut self.response, buf)
+        }
+    }
+
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let add = |id: &str| {
+        let form = format!("{id}\nopenai-responses\nhttps://{id}.invalid/responses\ny\n");
+        assert_eq!(
+            add_profile::run(
+                &paths,
+                &mut form.as_bytes(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .unwrap(),
+            0
+        );
+    };
+    add("fixture-one");
+    let mut input = ConfirmAfter {
+        other_setup: Some(|| add("fixture-two")),
+        response: b"y\n",
+    };
+
+    assert_eq!(
+        activation::run(
+            &paths,
+            "fixture-one".as_ref(),
+            false,
+            &mut input,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap(),
+        0
+    );
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    let states: Vec<_> = profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p.enabled))
+        .collect();
+    assert_eq!(states, [("fixture-one", false), ("fixture-two", true)]);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
+}
