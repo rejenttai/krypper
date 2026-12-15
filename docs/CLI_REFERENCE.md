@@ -958,6 +958,11 @@ for its local chat tool-call format.
 
 ### Guided per-user setup
 
+Run `rejentt setup --list-local-models ollama` or
+`rejentt setup --list-local-models lmstudio` to list IDs reported by a local
+runtime. The command does not change settings or select a model. A listed ID
+is not proof of model capabilities or successful inference.
+
 Run `rejentt setup` from any directory to choose a provider, search the offline
 model catalog, enter credentials, review the selection, and save a default
 model without a TUI.
