@@ -1038,9 +1038,9 @@ the current user's system credential vault: Secret Service on Linux, Keychain
 on macOS, or Windows Credential Manager. The file and its parent directory keep
 their private-permission checks. If the system vault is locked, missing, or
 unavailable, saved credentials fail closed without a plaintext fallback. A
-legacy plaintext file is migrated only after the user explicitly approves the
-prompt in `rejentt setup`; replacement is atomic, while old backups and
-filesystem snapshots are outside Rejentt's control. Credentials are never
+legacy plaintext file in the shared store is migrated only after the user
+explicitly approves the prompt in `rejentt setup`; replacement is atomic. Old
+backups and filesystem snapshots are outside Rejentt's control. Credentials are never
 written to the project workspace, printed, or logged.
 
 Rejentt uses the `com.rejentt.credential-vault` service for vault keys.
@@ -1083,11 +1083,14 @@ interactive `rejentt setup` instead. For a custom profile, change its
 
 If removing a key does not disconnect the provider, check for a matching
 environment variable. If a write was interrupted on Unix, unlock the vault
-and use the version that wrote the transaction. Run
+and use a Rejentt build that supports both `--recover-key` and the pending
+journal version, including v1 journals. Run
 `rejentt setup --recover-key openai` for the shared credential store (even if
 the interrupted change was for another provider), or
 `rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
 Confirm to retry recovery even if the journal unlink is already visible.
+Guided migration is unavailable for a plaintext NVIDIA NIM store. Recovery
+reports that condition without claiming successful cleanup.
 The command does not load model defaults, ask for
 a new key, or contact the provider. Do not downgrade if recovery fails.
 A normal read or successful `setup --status` does not confirm durable cleanup.
@@ -1096,10 +1099,19 @@ unsupported version; do not work around that error. Status reports unavailable o
 credential stores without attempting journal recovery.
 On shared-store failure, `setup --status --json` exits with code 2 and reports
 an `error` object with `code`, `store`, and `message`; it omits store paths
-and secret values. A search-only settings ancestor cannot establish completion
+and secret values. This also applies if the credential store becomes unavailable
+while status calculates readiness. On a non-Unix platform, retry recovery via
+`rejentt setup` in a terminal once the system vault is available, rather than
+using the Unix-only `--recover-key` command. A search-only settings ancestor cannot establish completion
 of an interrupted directory sync. Make that directory readable before retrying
 setup; do not delete transaction files to get around a durability error. Do not delete lock
 or pending files. A configured provider is not a verified connection.
+
+Before switching between Rejentt development builds that share a settings
+directory, finish or cancel pending setup confirmations. These checks coordinate
+with other setup processes using the same confirmation protocol; older builds
+do not necessarily invalidate a confirmation before changing settings.
+
 
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
 from a different file. Rejentt does not move existing settings directories.
