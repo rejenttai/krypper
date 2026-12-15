@@ -1081,7 +1081,8 @@ interactive `rejentt setup` instead. For a custom profile, change its
 
 If removing a key does not disconnect the provider, check for a matching
 environment variable. If a write was interrupted on Unix, unlock the vault
-and use the version that wrote the transaction. Run
+and use a Rejentt build that supports both `--recover-key` and the pending
+journal version, including v1 journals. Run
 `rejentt setup --recover-key openai` for the shared credential store (even if
 the interrupted change was for another provider), or
 `rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
