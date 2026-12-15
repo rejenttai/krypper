@@ -2,7 +2,8 @@ use super::status::write_status;
 use super::*;
 use crate::cli::settings::load_credentials;
 #[cfg(target_os = "linux")]
-use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
+use crate::test_support::TempDir;
+use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
 use std::fs;
 
 pub(super) fn settings_paths(directory: &crate::test_support::TempDir) -> UserSettingsPaths {
