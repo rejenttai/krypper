@@ -325,7 +325,7 @@ fn macro_tokens_contain_uninspected_invocation(tokens: &TokenStream) -> bool {
             return false;
         }
         macro_path_before_bang(&tokens, index)
-            .is_some_and(|path| !macro_is_inspected(&path, &HashSet::new()))
+            .is_none_or(|path| !macro_is_inspected(&path, &HashSet::new()))
     })
 }
 
@@ -351,12 +351,19 @@ fn macro_path_before_bang(tokens: &[TokenTree], bang_index: usize) -> Option<Rus
             break;
         }
     }
+    if start > 0 && token_is_dollar(tokens.get(start - 1)) {
+        return None;
+    }
     let path_tokens = tokens[start..bang_index].iter().cloned().collect();
     syn::parse2(path_tokens).ok()
 }
 
 fn token_is_colon(token: Option<&TokenTree>) -> bool {
     matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
+}
+
+fn token_is_dollar(token: Option<&TokenTree>) -> bool {
+    matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == '$')
 }
 
 fn macro_definition_scope_matches_invocation(
@@ -1627,6 +1634,43 @@ fn path_contains_forbidden_dependency(
         )
 }
 
+fn path_contains_forbidden_alias_descendant(
+    segments: &[String],
+    alias_scopes: &LayerAliasScopes,
+    root_module_aliases: &HashSet<Vec<String>>,
+) -> bool {
+    let root_route = if matches!(
+        segments.first().map(String::as_str),
+        Some("crate" | "$crate")
+    ) {
+        Some(&segments[1..])
+    } else {
+        let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
+        let mut index = match segments.first().map(String::as_str) {
+            Some("super") => 0,
+            Some("self") => 1,
+            _ => return false,
+        };
+        while segments
+            .get(index)
+            .is_some_and(|segment| segment == "super")
+        {
+            if module_depth == 0 {
+                return false;
+            }
+            module_depth -= 1;
+            index += 1;
+        }
+        (module_depth == 0).then_some(&segments[index..])
+    };
+
+    root_route.is_some_and(|route| {
+        root_module_aliases
+            .iter()
+            .any(|alias| alias.starts_with(route))
+    })
+}
+
 fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
     let mut aliases = LayerImportAliases::default();
     for item in items {
@@ -1773,6 +1817,10 @@ fn path_resolves_to_forbidden_module(
             segments,
             alias_scopes,
             forbidden_root_modules,
+            root_module_aliases,
+        ) || path_contains_forbidden_alias_descendant(
+            segments,
+            alias_scopes,
             root_module_aliases,
         ) {
             return true;
