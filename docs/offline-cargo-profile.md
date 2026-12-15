@@ -17,9 +17,10 @@ through the allowed interpreter; that code remains inside the same read-only,
 network-isolated sandbox with writes limited to private scratch space. Treat
 status inspection as processing untrusted repository metadata, not as proof
 that repository-controlled code never runs.
-Paths are returned as JSON strings; non-UTF-8 path bytes are represented with
-Unicode replacement characters. The operation does not return diffs, history,
-ignored paths, or submodule changes. Repositories whose Git metadata is outside
+Paths are returned as JSON strings only when they can be represented exactly as
+UTF-8. A non-UTF-8 path produces a typed non-success outcome and no status
+snapshot. The operation does not return diffs, history, ignored paths, or
+submodule changes. Repositories whose Git metadata is outside
 the selected workspace may not be inspectable under the fixed sandbox.
 The four
 filesystem Tools that mutate the workspace are `create_directory`,
