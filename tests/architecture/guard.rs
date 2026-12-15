@@ -3842,6 +3842,9 @@ fn attribute_is_inspected(
     module_depth: usize,
     crate_root_brain_exports: &HashSet<String>,
 ) -> bool {
+    if attribute.path().segments.len() != 1 {
+        return false;
+    }
     match path_label(attribute.path()).as_str() {
         "allow" | "cfg" | "doc" | "ignore" | "link" | "non_exhaustive" | "test" => true,
         "path" => match &attribute.meta {

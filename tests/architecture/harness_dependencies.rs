@@ -251,39 +251,45 @@ fn harness_guard_ignores_test_only_members_but_rejects_production_members() {
 
 #[test]
 fn harness_guard_checks_path_bearing_serde_attributes_on_items_fields_variants_and_cfg_attr() {
-    let source = r#"
-        #[serde(from = "crate::agent_loop::WireValue")]
-        struct Record {
-            #[serde(default = "crate::agent_loop::default_value")]
-            value: u8,
-            #[cfg_attr(feature = "custom", serde(deserialize_with = "crate::agent_loop::decode"))]
-            custom: u8,
-            #[cfg_attr(test, serde(default = "crate::agent_loop::test_default"))]
-            test_only: u8,
-        }
-        enum Event {
-            #[serde(serialize_with = "crate::agent_loop::encode")]
-            Value,
-        }
-        #[serde(default = "crate::contracts::default_value")]
-        struct Allowed { value: u8 }
-    "#;
+    let forbidden_cases = [
+        (
+            "#[serde(from = \"crate::agent_loop::WireValue\")] struct Record;",
+            "container `from`",
+        ),
+        (
+            "struct Record { #[serde(default = \"crate::agent_loop::default_value\")] value: u8 }",
+            "field `default`",
+        ),
+        (
+            "struct Record { #[cfg_attr(feature = \"custom\", serde(deserialize_with = \"crate::agent_loop::decode\"))] value: u8 }",
+            "feature-gated `deserialize_with`",
+        ),
+        (
+            "enum Event { #[serde(serialize_with = \"crate::agent_loop::encode\")] Value }",
+            "variant `serialize_with`",
+        ),
+    ];
 
-    let violations = scan_harness_layer_source(source, "harness_serde_paths.rs");
-    let path_violations = violations
-        .iter()
-        .filter(|violation| violation.contains("Serde attribute references a forbidden"))
-        .count();
+    for (source, description) in forbidden_cases {
+        let violations = scan_harness_layer_source(source, "harness_serde_paths.rs");
+        assert_eq!(
+            violations.len(),
+            1,
+            "{description} must produce exactly one independent diagnostic: {violations:?}"
+        );
+        assert!(violations[0].contains("Serde attribute references a forbidden"));
+    }
 
-    assert_eq!(
-        path_violations, 4,
-        "each forbidden Serde path should be found while the contracts path remains allowed: {violations:?}"
-    );
-    assert_eq!(
-        violations.len(),
-        4,
-        "allowed and test-only Serde paths should not create extra diagnostics: {violations:?}"
-    );
+    for source in [
+        "struct Record { #[cfg_attr(test, serde(default = \"crate::agent_loop::test_default\"))] value: u8 }",
+        "#[serde(default = \"crate::contracts::default_value\")] struct Allowed { value: u8 }",
+    ] {
+        let violations = scan_harness_layer_source(source, "harness_serde_paths.rs");
+        assert!(
+            violations.is_empty(),
+            "test-only and allowed Serde paths must not produce diagnostics: {violations:?}"
+        );
+    }
 }
 
 #[test]
@@ -360,6 +366,7 @@ fn harness_guard_resolves_public_aliases_through_private_bindings() {
                 use crate::agent_loop as hidden;
                 pub type Observation = hidden::WorkspaceObservation;
             }
+            pub use crate::api as facade;
         "#,
     )
     .unwrap();
@@ -385,6 +392,19 @@ fn harness_guard_resolves_public_aliases_through_private_bindings() {
 
     fs::write(
         harness_directory.join("mod.rs"),
+        "use crate::facade::Observation;",
+    )
+    .unwrap();
+    let facade_violations = scan_harness_layer_dependencies(&harness_directory);
+    assert!(
+        facade_violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "a public alias must preserve public type aliases resolved through private bindings: {facade_violations:?}"
+    );
+
+    fs::write(
+        harness_directory.join("mod.rs"),
         "use crate::api::hidden::WorkspaceObservation;",
     )
     .unwrap();
@@ -394,6 +414,175 @@ fn harness_guard_resolves_public_aliases_through_private_bindings() {
             .iter()
             .any(|violation| violation.contains("forbidden application module")),
         "private bindings must be used for internal resolution without being exposed to Harness: {private_binding_violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_does_not_project_private_descendants_through_public_module_aliases() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                use crate::agent_loop as hidden;
+            }
+            pub use crate::api as facade;
+            pub mod harness;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(harness_directory.join("mod.rs"), "use crate::facade::*;").unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .all(|violation| !violation.contains("glob import uses a forbidden")),
+        "a public facade must not expose a private descendant alias: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_type_aliases_against_the_complete_module_namespace() {
+    let cases = [
+        (
+            r#"
+                pub mod agent_loop;
+                pub mod api {
+                    pub type Forward = Hidden;
+                    type Hidden = crate::agent_loop::WorkspaceObservation;
+                }
+            "#,
+            "crate::api::Forward",
+        ),
+        (
+            r#"
+                pub mod agent_loop;
+                pub mod api {
+                    pub type Child = defs::Hidden;
+                    mod defs {
+                        pub type Hidden = crate::agent_loop::WorkspaceObservation;
+                    }
+                }
+            "#,
+            "crate::api::Child",
+        ),
+    ];
+
+    for (crate_root, import) in cases {
+        let temporary = tempfile::tempdir().unwrap();
+        let source_directory = temporary.path().join("src");
+        let harness_directory = source_directory.join("harness");
+        fs::create_dir_all(&harness_directory).unwrap();
+        fs::write(
+            source_directory.join("lib.rs"),
+            format!("{crate_root}\npub mod harness;"),
+        )
+        .unwrap();
+        fs::write(
+            source_directory.join("agent_loop.rs"),
+            "pub struct WorkspaceObservation;",
+        )
+        .unwrap();
+        fs::write(harness_directory.join("mod.rs"), format!("use {import};")).unwrap();
+
+        let violations = scan_harness_layer_dependencies(&harness_directory);
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("forbidden application module")),
+            "the complete module namespace must resolve `{import}`: {violations:?}"
+        );
+    }
+}
+
+#[test]
+fn harness_guard_fails_closed_on_qualified_builtin_attributes_in_cfg_attr() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(source_directory.join("agent_loop.rs"), "pub struct X;").unwrap();
+    fs::write(source_directory.join("api.rs"), "pub fn safe() {} ").unwrap();
+    fs::write(harness_directory.join("mod.rs"), "pub fn safe() {} ").unwrap();
+
+    for metadata in [
+        "opaque::allow",
+        "opaque::doc = \"safe\"",
+        "opaque::cfg_attr(unix, allow(dead_code))",
+    ] {
+        fs::write(
+            source_directory.join("lib.rs"),
+            format!(
+                "pub mod agent_loop; #[cfg_attr(unix, {metadata})] pub mod api; pub mod harness;"
+            ),
+        )
+        .unwrap();
+        let violations = scan_harness_layer_dependencies(&harness_directory);
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("uninspected crate-root item attribute")),
+            "qualified metadata `{metadata}` must not pass as built-in cfg_attr: {violations:?}"
+        );
+    }
+
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; #[cfg_attr(unix, allow(dead_code))] pub mod api; pub mod harness;",
+    )
+    .unwrap();
+    let builtin_violations = scan_harness_layer_dependencies(&harness_directory);
+    assert!(
+        builtin_violations
+            .iter()
+            .all(|violation| !violation.contains("uninspected crate-root item attribute")),
+        "unqualified built-in cfg_attr metadata must remain accepted: {builtin_violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_file_backed_modules_declared_in_blocks() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; pub mod harness;",
+    )
+    .unwrap();
+    fs::write(source_directory.join("agent_loop.rs"), "pub struct X;").unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "fn load() { #[path = \"child.rs\"] mod child; child::load(); }",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("child.rs"),
+        "use crate::agent_loop::X; pub fn load() { let _: Option<X> = None; }",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("block module")),
+        "a file-backed module declared in a block must be scanned or reported as unknown: {violations:?}"
     );
 }
 
