@@ -86,7 +86,13 @@ pub(super) enum CredentialStoreError {
     SecureRandomUnavailable,
     AuthenticationFailed(PathBuf),
     TransactionInterrupted(PathBuf),
+    RollbackInterrupted {
+        phase: &'static str,
+        initiating: &'static str,
+        rollback: &'static str,
+    },
     JournalWrite(PathBuf, PrivateFileWriteError),
+    DocumentWrite(PrivateFileWriteError),
     StaleStore(PathBuf),
 }
 
@@ -94,6 +100,7 @@ pub(super) enum CredentialStoreError {
 pub(super) enum SettingsIoAction {
     Inspect,
     Read,
+    Remove,
     SyncParent,
 }
 
@@ -102,6 +109,7 @@ impl SettingsIoAction {
         match self {
             Self::Inspect => "inspect",
             Self::Read => "read",
+            Self::Remove => "remove",
             Self::SyncParent => "synchronize the parent directory of the",
         }
     }
@@ -239,11 +247,16 @@ impl fmt::Display for CredentialStoreError {
                 "credential store '{}' failed authentication; saved credentials were not loaded",
                 path.display()
             ),
+            Self::RollbackInterrupted { phase, initiating, rollback } => write!(
+                formatter,
+                "credential storage has an interrupted update: {phase} failed ({initiating}); rollback failed ({rollback}); retry credential recovery when the system credential vault is available"
+            ),
             Self::TransactionInterrupted(path) | Self::JournalWrite(path, _) => write!(
                 formatter,
                 "credential storage at '{}' has an interrupted update; retry `rejentt setup` when the system credential vault is available",
                 path.display()
             ),
+            Self::DocumentWrite(cause) => write!(formatter, "credential document write failed: {cause}"),
             Self::StaleStore(path) => write!(
                 formatter,
                 "credential store '{}' changed during this operation; reload settings and retry",
@@ -256,7 +269,7 @@ impl fmt::Display for CredentialStoreError {
 impl std::error::Error for CredentialStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::JournalWrite(_, cause) => Some(cause),
+            Self::JournalWrite(_, cause) | Self::DocumentWrite(cause) => Some(cause),
             Self::Permissions(cause) => Some(cause),
             _ => None,
         }
@@ -321,6 +334,12 @@ impl std::error::Error for PrivateFileWriteError {
 trait CredentialFileWriter {
     fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError>;
     fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError>;
+    fn remove_document(&self, path: &Path) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        }
+    }
     fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
         let parent = path.parent().ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "missing credential directory")
@@ -514,19 +533,56 @@ pub(super) fn load_credentials(
     )
 }
 
-/// Interactive setup is a recovery retry, even when the journal unlink is
-/// already visible. Ordinary routing and read-only status do not do this.
+/// Guided setup can inspect an existing store without certifying
+/// durability. A pending transaction or lock-only state needs recovery.
 pub(super) fn load_credentials_for_setup(
+    paths: &UserSettingsPaths,
     path: &Path,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
-    load_credentials_for_setup_using(path, &*key_store, &PrivateCredentialFileWriter)
+    load_guided_credentials_using(
+        paths,
+        path,
+        &*key_store,
+        &PrivateCredentialFileWriter,
+        sync_provider_settings_entry,
+        sync_provider_profile_directory,
+    )
+}
+
+fn load_guided_credentials_using(
+    paths: &UserSettingsPaths,
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+    sync_ancestors: impl FnOnce(&UserSettingsPaths) -> io::Result<()>,
+    sync_isolated_parent: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    load_credentials_for_setup_using(path, key_store, writer, || {
+        // Inspection and recovery share the credential lock so a journal cannot
+        // appear between this check and the next operation.
+        if !credential_entry_exists(&credential_journal_path(path))?
+            && credential_entry_exists(path)?
+        {
+            return Ok(false);
+        }
+        sync_ancestors(paths).map_err(|cause| {
+            CredentialStoreError::io(SettingsIoAction::SyncParent, &paths.model, cause)
+        })?;
+        if path == paths.nvidia_nim_credentials() {
+            sync_isolated_parent(&paths.model).map_err(|cause| {
+                CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
+            })?;
+        }
+        Ok(true)
+    })
 }
 
 fn load_credentials_for_setup_using(
     path: &Path,
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
+    needs_recovery: impl FnOnce() -> Result<bool, CredentialStoreError>,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     if !cfg!(unix) {
         return load_credentials_using(path, key_store, open_private_file, writer);
@@ -535,7 +591,10 @@ fn load_credentials_for_setup_using(
         return Ok(None);
     }
     let _lock = CredentialFileLock::acquire(path)?;
-    recover_and_load_settings_credential(path, key_store, writer)
+    if needs_recovery()? {
+        recover_settings_credential(path, key_store, writer)?;
+    }
+    load_credentials_unlocked(path, key_store, open_private_file)
 }
 
 // Keep the inspected journal file open until confirmation is checked. Atomic
@@ -616,8 +675,8 @@ fn recover_confirmed_credentials_using(
     if !load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
         // A sync-only retry cannot infer a rollback from an absent journal.
         // Inspect only the document format, without loading any vault key.
-        if let Ok(ExistingCredentialDocument::Legacy(mut values)) =
-            inspect_existing_document(path, open_private_file)
+        if let ExistingCredentialDocument::Legacy(mut values) =
+            inspect_existing_document(path, open_private_file)?
         {
             zeroize_values(&mut values);
             outcome = CredentialRecoveryOutcome::LegacyMigrationRequired;
@@ -663,15 +722,6 @@ fn recover_settings_credential_transaction(
         open_private_file,
         writer,
     )
-}
-
-fn recover_and_load_settings_credential(
-    path: &Path,
-    key_store: &dyn MasterKeyStore,
-    writer: &dyn CredentialFileWriter,
-) -> Result<Option<CredentialStore>, CredentialStoreError> {
-    recover_settings_credential(path, key_store, writer)?;
-    load_credentials_unlocked(path, key_store, open_private_file)
 }
 
 // Removal can leave only the lock after unlinking the store and its journal.
@@ -975,7 +1025,7 @@ pub(super) fn save_credentials(
 pub(super) fn save_direct_credentials(
     path: &Path,
     credentials: &mut CredentialStore,
-    sync_parent_before_rotation: impl FnOnce() -> io::Result<()>,
+    sync_parent_before_mutation: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
     save_credentials_with_precommit(
@@ -985,7 +1035,7 @@ pub(super) fn save_direct_credentials(
         &PrivateCredentialFileWriter,
         CredentialWriteMode::Direct,
         || {
-            sync_parent_before_rotation().map_err(|cause| {
+            sync_parent_before_mutation().map_err(|cause| {
                 CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
             })
         },
@@ -1088,7 +1138,7 @@ fn save_credentials_with_precommit(
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
     mode: CredentialWriteMode,
-    before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
+    before_mutation: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<(), CredentialStoreError> {
     let _lock = CredentialFileLock::acquire(path)?;
     let allow_legacy_replacement = match mode {
@@ -1147,6 +1197,9 @@ fn save_credentials_with_precommit(
     };
 
     if credentials.is_empty() {
+        if matches!(mode, CredentialWriteMode::Direct) {
+            before_mutation()?;
+        }
         remove_credentials_unlocked(path, old_key_reference, key_store, writer)?;
         credentials.key_reference = None;
         return Ok(());
@@ -1167,16 +1220,20 @@ fn save_credentials_with_precommit(
         old_key_reference: old_key_reference.clone(),
         new_key_reference: Some(new_key_reference.clone()),
     };
-    before_rotation()?;
+    before_mutation()?;
     write_credential_journal(path, &journal, writer)?;
 
     if key_store
         .store(&new_key_reference, new_key.as_slice())
         .is_err()
     {
-        recover_credential_transaction(path, key_store, open_private_file, writer)
-            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-        return Err(CredentialStoreError::VaultUnavailable);
+        return Err(credential_error_after_rollback(
+            path,
+            key_store,
+            writer,
+            "vault key write",
+            CredentialStoreError::VaultUnavailable,
+        ));
     }
     let envelope = match credential_vault::encrypt(
         new_key.as_slice(),
@@ -1186,17 +1243,25 @@ fn save_credentials_with_precommit(
     ) {
         Ok(envelope) => envelope,
         Err(cause) => {
-            recover_credential_transaction(path, key_store, open_private_file, writer)
-                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-            return Err(map_vault_error(path, cause));
+            return Err(credential_error_after_rollback(
+                path,
+                key_store,
+                writer,
+                "credential encryption",
+                map_vault_error(path, cause),
+            ));
         }
     };
     let bytes = match credential_vault::serialize_envelope(&envelope) {
         Ok(bytes) => bytes,
         Err(cause) => {
-            recover_credential_transaction(path, key_store, open_private_file, writer)
-                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-            return Err(map_vault_error(path, cause));
+            return Err(credential_error_after_rollback(
+                path,
+                key_store,
+                writer,
+                "envelope serialization",
+                map_vault_error(path, cause),
+            ));
         }
     };
     match writer.write_document(path, &bytes) {
@@ -1205,7 +1270,16 @@ fn save_credentials_with_precommit(
             recover_credential_transaction(path, key_store, open_private_file, writer)
                 .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
         }
-        Err(PrivateFileWriteError::BeforeCommit { .. }) => {
+        Err(cause @ PrivateFileWriteError::BeforeCommit { .. }) => {
+            if matches!(mode, CredentialWriteMode::Direct) {
+                return Err(credential_error_after_rollback(
+                    path,
+                    key_store,
+                    writer,
+                    "credential document write",
+                    CredentialStoreError::DocumentWrite(cause),
+                ));
+            }
             recover_credential_transaction(path, key_store, open_private_file, writer)?;
             Err(CredentialStoreError::TransactionInterrupted(
                 path.to_owned(),
@@ -1217,6 +1291,55 @@ fn save_credentials_with_precommit(
                 path.to_owned(),
             ))
         }
+    }
+}
+
+// Keep detailed causes out of the new interrupted error: path and backend
+// details are not needed to distinguish these failure categories.
+fn credential_error_category(error: &CredentialStoreError) -> &'static str {
+    use CredentialStoreError::*;
+    match error {
+        Io { .. } => "filesystem I/O",
+        Permissions(_) | NotRegularFile(_) | MissingBrowseLock(_) => "private file inspection",
+        TooLarge(_)
+        | InvalidJson(_)
+        | InvalidValue(_)
+        | InvalidEnvelope(_)
+        | LegacyPlaintext(_)
+        | UnsupportedVersion(_) => "invalid or unsupported credential data",
+        MissingVaultKey(_) | VaultUnavailable => "credential vault unavailable",
+        SecureRandomUnavailable => "secure random source unavailable",
+        AuthenticationFailed(_) => "credential authentication",
+        JournalWrite(_, _) => "journal write",
+        DocumentWrite(_) => "document write",
+        TransactionInterrupted(_) | RollbackInterrupted { .. } => {
+            "interrupted credential transaction"
+        }
+        StaleStore(_) => "credential store changed",
+    }
+}
+
+fn credential_error_after_rollback(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+    phase: &'static str,
+    initiating: CredentialStoreError,
+) -> CredentialStoreError {
+    let mut interrupted_at = None;
+    match credential_transaction::recover_credential_transaction_reporting(
+        path,
+        key_store,
+        open_private_file,
+        writer,
+        |stage| interrupted_at = Some(stage),
+    ) {
+        Ok(_) => initiating,
+        Err(rollback_error) => CredentialStoreError::RollbackInterrupted {
+            phase,
+            initiating: credential_error_category(&initiating),
+            rollback: interrupted_at.unwrap_or_else(|| credential_error_category(&rollback_error)),
+        },
     }
 }
 
@@ -1243,7 +1366,11 @@ fn remove_credentials_using(
         ExistingCredentialDocument::Missing => Ok(()),
         ExistingCredentialDocument::Legacy(mut values) => {
             zeroize_values(&mut values);
-            remove_file_if_present(path, "credential store")
+            writer
+                .remove_document(path)
+                .map_err(|cause| CredentialStoreError::io(SettingsIoAction::Remove, path, cause))?;
+            writer
+                .sync_document_directory(path)
                 .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
         }
         ExistingCredentialDocument::Encrypted(envelope) => {
@@ -1260,20 +1387,7 @@ fn remove_credentials_using(
                 return Err(CredentialStoreError::InvalidValue(path.to_owned()));
             }
             zeroize_values(&mut values);
-            let journal = CredentialTransaction {
-                version: CREDENTIAL_TRANSACTION_VERSION,
-                old_key_reference: Some(old_key_reference),
-                new_key_reference: None,
-            };
-            write_credential_journal(path, &journal, writer)?;
-            if remove_file_if_present(path, "credential store").is_err() {
-                recover_credential_transaction(path, key_store, open_private_file, writer)?;
-                return Err(CredentialStoreError::TransactionInterrupted(
-                    path.to_owned(),
-                ));
-            }
-            recover_credential_transaction(path, key_store, open_private_file, writer)
-                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+            remove_credentials_unlocked(path, Some(old_key_reference), key_store, writer)
         }
     }
 }
@@ -1532,21 +1646,20 @@ fn remove_noncredential_files(paths: &UserSettingsPaths) -> Result<(), SettingsR
     remove_file_if_present(&paths.model, "model configuration").map_err(SettingsResetError::File)
 }
 
-pub(super) fn credential_file_or_journal_exists(path: &Path) -> Result<bool, CredentialStoreError> {
-    for candidate in [path.to_owned(), credential_journal_path(path)] {
-        match fs::symlink_metadata(&candidate) {
-            Ok(_) => return Ok(true),
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
-            Err(cause) => {
-                return Err(CredentialStoreError::io(
-                    SettingsIoAction::Inspect,
-                    &candidate,
-                    cause,
-                ));
-            }
-        }
+fn credential_entry_exists(path: &Path) -> Result<bool, CredentialStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(CredentialStoreError::io(
+            SettingsIoAction::Inspect,
+            path,
+            cause,
+        )),
     }
-    Ok(false)
+}
+
+pub(super) fn credential_file_or_journal_exists(path: &Path) -> Result<bool, CredentialStoreError> {
+    Ok(credential_entry_exists(path)? || credential_entry_exists(&credential_journal_path(path))?)
 }
 
 fn read_private_bytes(

@@ -5,16 +5,19 @@ use super::{
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
 use crate::cli::settings::{
-    credential_recovery_checkpoint, credential_setup_retry_exists, load_credentials_for_browse,
-    provider_profile_epoch, recover_confirmed_credentials, save_direct_credentials,
-    sync_provider_profile_directory, sync_provider_settings_entry, ConfirmedCredentialRecovery,
-    CredentialRecoveryOutcome, CredentialStoreError,
+    advance_provider_profile_epoch, credential_recovery_checkpoint, credential_setup_retry_exists,
+    load_credentials_for_browse, provider_profile_epoch, recover_confirmed_credentials,
+    save_direct_credentials, sync_provider_profile_directory, sync_provider_settings_entry,
+    ConfirmedCredentialRecovery, CredentialRecoveryOutcome, CredentialStoreError,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
 
 pub(super) const PLATFORM_UNAVAILABLE: &str =
     "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed";
+
+const ISOLATED_PLAINTEXT_GUIDANCE: &str =
+    "Plaintext NVIDIA NIM credentials remain. Guided migration is unavailable for the isolated store. Use NVIDIA_API_KEY from the environment, or use `rejentt setup --reset` if you intend to remove all saved settings.";
 
 const LEGACY_ROLLBACK_GUIDANCE: &str =
     "Interrupted migration rolled back. Run `rejentt setup` to approve migration before using the plaintext credential store.";
@@ -26,7 +29,6 @@ fn persist_key_change(
     mut sync_config_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
     let isolated = path == paths.nvidia_nim_credentials().as_path();
-    let removes_last_key = store.is_empty();
     save_direct_credentials(path, store, || {
         // Runs under the credential lock, after the isolated directory exists
         // and before either the journal or vault key can be stored.
@@ -35,19 +37,14 @@ fn persist_key_change(
         }
         Ok(())
     }).map_err(|cause| match cause {
-        CredentialStoreError::TransactionInterrupted(_) | CredentialStoreError::JournalWrite(_, _) => {
+        CredentialStoreError::TransactionInterrupted(_)
+        | CredentialStoreError::RollbackInterrupted { .. }
+        | CredentialStoreError::JournalWrite(_, _) => {
             let selector = if path == paths.nvidia_nim_credentials() { "nvidia_nim" } else { "openai" };
             format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
         }
         _ => cause.to_string(),
-    })?;
-    if isolated && removes_last_key {
-        // Last-key removal does not invoke the rotation hook.
-        sync_config_directory(&paths.model).map_err(|cause| {
-            format!("isolated credential change is visible, but the configuration directory could not be synchronized: {cause}")
-        })?;
-    }
-    Ok(())
+    })
 }
 
 // No store directory means there is nothing to sync and nothing to create.
@@ -226,6 +223,15 @@ impl Change {
             Ok(recovery) => recovery.outcome,
             Err(cause) => return usage_error(error, Some("setup"), &cause),
         };
+        if path == paths.nvidia_nim_credentials()
+            && matches!(
+                outcome,
+                CredentialRecoveryOutcome::LegacyMigrationRequired
+                    | CredentialRecoveryOutcome::LegacyMigrationRolledBack
+            )
+        {
+            return usage_error(error, Some("setup"), ISOLATED_PLAINTEXT_GUIDANCE);
+        }
         match outcome {
             CredentialRecoveryOutcome::LegacyMigrationRolledBack => {
                 writeln!(output, "{LEGACY_ROLLBACK_GUIDANCE}",)?
@@ -268,6 +274,13 @@ impl Change {
         };
         let mut store = match load_credentials_for_browse(&path) {
             Ok(value) => value.unwrap_or_else(CredentialStore::empty),
+            Err(CredentialStoreError::MissingBrowseLock(_)) => {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    &format!("the credential inspection lock is missing; run `rejentt setup --recover-key {}` before retrying the key change", self.selector),
+                );
+            }
             Err(CredentialStoreError::TransactionInterrupted(_)) => {
                 let checkpoint = match credential_recovery_checkpoint(&path) {
                     Ok(checkpoint) => checkpoint,
@@ -300,13 +313,27 @@ impl Change {
                     Ok(recovery) => {
                         if recovery.outcome == CredentialRecoveryOutcome::LegacyMigrationRolledBack
                         {
-                            return usage_error(error, Some("setup"), LEGACY_ROLLBACK_GUIDANCE);
+                            let guidance = if path == paths.nvidia_nim_credentials() {
+                                ISOLATED_PLAINTEXT_GUIDANCE
+                            } else {
+                                LEGACY_ROLLBACK_GUIDANCE
+                            };
+                            return usage_error(error, Some("setup"), guidance);
                         }
                         match recovery.reloaded_store {
                             Ok(value) => {
                                 recovered = true;
                                 writeln!(output, "Credential store recovery completed.")?;
                                 value.unwrap_or_else(CredentialStore::empty)
+                            }
+                            Err(CredentialStoreError::LegacyPlaintext(_))
+                                if path == paths.nvidia_nim_credentials() =>
+                            {
+                                return usage_error(
+                                    error,
+                                    Some("setup"),
+                                    ISOLATED_PLAINTEXT_GUIDANCE,
+                                );
                             }
                             Err(cause) => {
                                 return usage_error(
@@ -319,6 +346,11 @@ impl Change {
                     }
                     Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
                 }
+            }
+            Err(CredentialStoreError::LegacyPlaintext(_))
+                if path == paths.nvidia_nim_credentials() =>
+            {
+                return usage_error(error, Some("setup"), ISOLATED_PLAINTEXT_GUIDANCE);
             }
             Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
         };
@@ -396,6 +428,11 @@ impl Change {
                     cause.kind()
                 ),
             );
+        }
+        // Persist a new generation before changing credentials. It survives the
+        // last-key unlink, so an absent store cannot validate an older prompt.
+        if let Err(cause) = advance_provider_profile_epoch(paths) {
+            return usage_error(error, Some("setup"), &cause.to_string());
         }
         if let Err(cause) =
             persist_key_change(paths, &path, &mut store, sync_provider_profile_directory)
@@ -536,6 +573,63 @@ fn interrupted_isolated_remove_recovers_only_with_consent_and_without_model_setu
         std::fs::read(&paths.credentials).unwrap(),
         b"untouched shared store"
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_key_edit_guides_missing_locks_to_the_selected_store_without_model_defaults() {
+    use crate::cli::settings::{save_credentials, write_private_file};
+
+    for (selector, key_name) in [
+        ("openai", "OPENAI_API_KEY"),
+        ("nvidia_nim", NVIDIA_NIM_API_KEY),
+    ] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = super::tests::settings_paths(&directory);
+        let change = Change::resolve(selector, false).unwrap();
+        let path = change.store_path(&paths);
+        let lock = path.with_file_name("credentials.json.lock");
+        let journal = path.with_file_name("credentials.json.pending");
+        let mut store = CredentialStore::empty();
+        store.insert(key_name, "synthetic-restored-key".into());
+        save_credentials(&path, &mut store).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let document = std::fs::read(&path).unwrap();
+        let defaults = b"[[malformed default";
+        write_private_file(&paths.model, defaults, "fixture default").unwrap();
+
+        for remove in [false, true] {
+            let mut output = Vec::new();
+            let mut error = Vec::new();
+            let code = Change::resolve(selector, remove)
+                .unwrap()
+                .run(&paths, &mut io::empty(), &mut output, &mut error, |_, _| {
+                    panic!("key entry must not run without the inspection lock")
+                })
+                .unwrap();
+            assert_eq!(code, 2);
+            assert!(output.is_empty());
+            let guidance = String::from_utf8(error).unwrap();
+            assert!(guidance.contains(&format!("rejentt setup --recover-key {selector}")));
+            assert!(!guidance.contains("approve migration"));
+            assert!(!guidance.contains("synthetic-restored-key"));
+            assert!(!lock.exists() && !journal.exists());
+            assert_eq!(std::fs::read(&path).unwrap(), document);
+        }
+
+        let mut output = Vec::new();
+        let mut error = Vec::new();
+        assert_eq!(
+            change
+                .recover(&paths, &mut &b"y\n"[..], &mut output, &mut error)
+                .unwrap(),
+            0
+        );
+        assert!(error.is_empty());
+        assert!(lock.exists() && !journal.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), document);
+        assert_eq!(std::fs::read(&paths.model).unwrap(), defaults);
+    }
 }
 
 #[cfg(all(test, unix))]
@@ -736,6 +830,55 @@ fn recovery_only_reports_legacy_rollback_without_reloading_credentials() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn isolated_plaintext_recovery_does_not_suggest_guided_migration() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let original = br#"{"NVIDIA_API_KEY":"synthetic-plaintext"}"#;
+    write_private_file(&path, original, "fixture legacy document").unwrap();
+    let command = Change::resolve("nvidia_nim", false).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = command
+        .recover(&paths, &mut &b"y\n"[..], &mut out, &mut err)
+        .unwrap();
+    assert_eq!(code, 2);
+    let diagnostic = String::from_utf8(err).unwrap();
+    assert!(diagnostic.contains(ISOLATED_PLAINTEXT_GUIDANCE));
+    for bytes in [diagnostic.as_bytes(), out.as_slice()] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("approve migration"));
+        assert!(!text.contains("cleanup is durable"));
+        assert!(!text.contains("synthetic-plaintext"));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!paths.model.exists());
+    assert!(!paths.credentials.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recovery_does_not_report_an_unreadable_document_as_complete() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let original = b"synthetic invalid credential document";
+    write_private_file(&path, original, "fixture invalid document").unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = Change::resolve("nvidia_nim", false)
+        .unwrap()
+        .recover(&paths, &mut &b"y\n"[..], &mut out, &mut err)
+        .unwrap();
+    assert_eq!(code, 2);
+    assert!(!String::from_utf8_lossy(&out).contains("recovery completed"));
+    assert!(!String::from_utf8_lossy(&err).contains("synthetic invalid credential document"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!paths.model.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn direct_key_edits_report_legacy_rollback_and_stop_without_an_edit() {
     use crate::cli::settings::write_private_file;
     for remove in [false, true] {
@@ -824,4 +967,105 @@ fn direct_key_edits_report_recovery_before_noop_removal_or_hidden_input_error() 
         }
         assert!(!journal.exists() && !paths.credentials.exists() && !paths.model.exists());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn same_build_removal_invalidates_an_older_absent_store_prompt() {
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let save = Change::resolve("openai", false).unwrap();
+    let remove = Change::resolve("openai", true).unwrap();
+    let mut output = Vec::new();
+    let mut error = Vec::new();
+
+    let status = save
+        .run(&paths, &mut &b"y\n"[..], &mut output, &mut error, |_, _| {
+            assert!(provider_profile_epoch(&paths).unwrap().is_none());
+            assert_eq!(
+                save.run(
+                    &paths,
+                    &mut &b"y\n"[..],
+                    &mut io::sink(),
+                    &mut io::sink(),
+                    |_, _| { Ok("synthetic-second-session-key".into()) }
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                remove
+                    .run(
+                        &paths,
+                        &mut &b"y\n"[..],
+                        &mut io::sink(),
+                        &mut io::sink(),
+                        |_, _| { panic!("remove must not collect a new key") }
+                    )
+                    .unwrap(),
+                0
+            );
+            assert!(!paths.credentials.exists());
+            assert!(provider_profile_epoch(&paths).unwrap().is_some());
+            Ok("synthetic-stale-first-session-key".into())
+        })
+        .unwrap();
+
+    assert_eq!(status, 2);
+    assert!(String::from_utf8(error)
+        .unwrap()
+        .contains("settings changed during confirmation"));
+    assert!(!paths.credentials.exists());
+    assert!(!paths.model.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn last_isolated_removal_syncs_parent_under_lock_before_changing_the_store() {
+    use crate::cli::settings::save_credentials;
+
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let pending = path.with_file_name("credentials.json.pending");
+    let mut store = CredentialStore::empty();
+    store.insert(NVIDIA_NIM_API_KEY, "synthetic-retained-key".into());
+    save_credentials(&path, &mut store).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    store.remove(NVIDIA_NIM_API_KEY);
+    let mut calls = 0;
+    for fail in [true, false] {
+        let result = persist_key_change(&paths, &path, &mut store, |configuration| {
+            assert_eq!(configuration, paths.model);
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_file_name("credentials.json.lock"))
+                .unwrap();
+            assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!pending.exists());
+            calls += 1;
+            if fail {
+                Err(io::Error::other("synthetic parent sync failure"))
+            } else {
+                sync_provider_profile_directory(configuration)
+            }
+        });
+        if fail {
+            assert!(result
+                .unwrap_err()
+                .contains("synchronize the parent directory"));
+            let original = load_credentials_for_browse(&path).unwrap().unwrap();
+            assert_eq!(
+                original.get(NVIDIA_NIM_API_KEY),
+                Some("synthetic-retained-key")
+            );
+        } else {
+            result.unwrap();
+            assert!(!path.exists());
+        }
+        assert!(!pending.exists());
+    }
+    assert_eq!(calls, 2);
 }
