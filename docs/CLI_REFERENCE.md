@@ -1154,6 +1154,11 @@ and do not run setup while saving manual changes. After closing the editor,
 use `rejentt setup --status` to confirm the intended activation state before
 starting a new task.
 
+If setup reports that profiles were reset during confirmation, start the
+change again and verify the current profile before confirming. If setup
+reports that the change is visible but directory synchronization failed,
+retry the same command to confirm it was saved durably.
+
 For manual configuration, create
 `provider-profiles.json` in the ordinary per-user configuration directory
 (`$XDG_CONFIG_HOME/rejentt/` or `$HOME/.config/rejentt/`). This file is never

@@ -6,20 +6,32 @@ use super::{
 use crate::cli::provider_profiles::{
     load_provider_profiles, save_provider_profiles, ProviderProfile,
 };
+use crate::cli::settings::{provider_profile_epoch, sync_provider_profile_directory};
 use std::io::{self, Read, Write};
+use std::path::Path;
 
 fn commit(
     paths: &UserSettingsPaths,
     expected: &ProviderProfile,
+    expected_epoch: Option<uuid::Uuid>,
     enabled: bool,
+    sync: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
     let _lock = lock_provider_settings(paths).map_err(|e| e.to_string())?;
+    if provider_profile_epoch(paths).map_err(|e| e.to_string())? != expected_epoch {
+        return Err("profile settings were reset during confirmation; retry setup".into());
+    }
     let mut profiles =
         load_provider_profiles(&paths.provider_profiles).map_err(|e| e.to_string())?;
     let profile = profiles
         .iter_mut()
         .find(|p| **p == *expected)
         .ok_or_else(|| "profile changed during confirmation; retry setup".to_owned())?;
+    if profile.enabled == enabled {
+        return sync(&paths.provider_profiles).map_err(|e| {
+            format!("profile setting is visible, but could not sync its parent directory: {e}")
+        });
+    }
     profile.enabled = enabled;
     save_provider_profiles(&paths.provider_profiles, &profiles)
 }
@@ -32,9 +44,20 @@ pub(super) fn run(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<i32> {
-    let profiles = match load_provider_profiles(&paths.provider_profiles) {
-        Ok(profiles) => profiles,
-        Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+    let (profiles, epoch) = {
+        let _lock = match lock_provider_settings(paths) {
+            Ok(lock) => lock,
+            Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+        };
+        let profiles = match load_provider_profiles(&paths.provider_profiles) {
+            Ok(profiles) => profiles,
+            Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+        };
+        let epoch = match provider_profile_epoch(paths) {
+            Ok(epoch) => epoch,
+            Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+        };
+        (profiles, epoch)
     };
     let Some(profile) = profiles.iter().find(|p| Some(p.id.as_str()) == id.to_str()) else {
         return usage_error(
@@ -44,6 +67,15 @@ pub(super) fn run(
         );
     };
     if profile.enabled == enabled {
+        if let Err(e) = commit(
+            paths,
+            profile,
+            epoch,
+            enabled,
+            sync_provider_profile_directory,
+        ) {
+            return usage_error(error, Some("setup"), &e);
+        }
         writeln!(
             output,
             "Profile {} already {}.",
@@ -73,7 +105,13 @@ pub(super) fn run(
         writeln!(output, "Profile unchanged.")?;
         return Ok(0);
     }
-    match commit(paths, profile, enabled) {
+    match commit(
+        paths,
+        profile,
+        epoch,
+        enabled,
+        sync_provider_profile_directory,
+    ) {
         Ok(()) => {
             writeln!(
                 output,
@@ -84,5 +122,87 @@ pub(super) fn run(
             Ok(0)
         }
         Err(e) => usage_error(error, Some("setup"), &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::settings::advance_provider_profile_epoch;
+
+    fn add_fixture(paths: &UserSettingsPaths) -> ProviderProfile {
+        let form = b"fixture-epoch\nopenai-responses\nhttps://fixture-epoch.invalid/responses\ny\n";
+        assert_eq!(
+            crate::cli::setup::add_profile::run(
+                paths,
+                &mut &form[..],
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .unwrap(),
+            0
+        );
+        load_provider_profiles(&paths.provider_profiles)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn stale_confirmation_is_rejected_when_the_reset_epoch_changes() {
+        let directory = crate::test_support::TempDir::new();
+        let paths = crate::cli::setup::tests::settings_paths(&directory);
+        let expected = add_fixture(&paths);
+        let before = std::fs::read(&paths.provider_profiles).unwrap();
+        let epoch = provider_profile_epoch(&paths).unwrap();
+        assert!(epoch.is_none());
+        {
+            let _lock = lock_provider_settings(&paths).unwrap();
+            advance_provider_profile_epoch(&paths).unwrap();
+        }
+        assert!(commit(&paths, &expected, epoch, false, |_| Ok(())).is_err());
+        assert_eq!(std::fs::read(&paths.provider_profiles).unwrap(), before);
+        assert!(provider_profile_epoch(&paths).unwrap().is_some());
+    }
+
+    #[test]
+    fn reset_keeps_a_fresh_marker_for_future_confirmations() {
+        let directory = crate::test_support::TempDir::new();
+        let paths = crate::cli::setup::tests::settings_paths(&directory);
+        add_fixture(&paths);
+        let before = provider_profile_epoch(&paths).unwrap();
+        assert!(before.is_none());
+
+        crate::cli::settings::remove_settings(&paths).unwrap();
+        assert!(!paths.provider_profiles.exists());
+        let first = provider_profile_epoch(&paths).unwrap().unwrap();
+
+        crate::cli::settings::remove_settings(&paths).unwrap();
+        assert!(!paths.provider_profiles.exists());
+        let second = provider_profile_epoch(&paths).unwrap().unwrap();
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn unchanged_activation_requires_a_successful_directory_sync() {
+        let directory = crate::test_support::TempDir::new();
+        let paths = crate::cli::setup::tests::settings_paths(&directory);
+        let expected = add_fixture(&paths);
+        let epoch = provider_profile_epoch(&paths).unwrap();
+        let before = std::fs::read(&paths.provider_profiles).unwrap();
+
+        let error = commit(&paths, &expected, epoch, expected.enabled, |_| {
+            Err(io::Error::other("synthetic sync failure"))
+        })
+        .unwrap_err();
+        assert!(error.contains("visible") && error.contains("sync"));
+        let mut synced = false;
+        commit(&paths, &expected, epoch, expected.enabled, |path| {
+            assert_eq!(path, paths.provider_profiles);
+            synced = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(synced);
+        assert_eq!(std::fs::read(&paths.provider_profiles).unwrap(), before);
     }
 }

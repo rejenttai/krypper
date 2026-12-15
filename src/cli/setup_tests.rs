@@ -4,7 +4,7 @@ use super::*;
 use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
 use std::fs;
 
-fn settings_paths(directory: &crate::test_support::TempDir) -> UserSettingsPaths {
+pub(super) fn settings_paths(directory: &crate::test_support::TempDir) -> UserSettingsPaths {
     let config = directory.path().join("rejentt");
     UserSettingsPaths {
         model: config.join("config.toml"),

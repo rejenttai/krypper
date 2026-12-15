@@ -49,6 +49,7 @@ use zeroize::Zeroize;
 
 const CREDENTIALS_FILE: &str = "credentials.json";
 const CREDENTIAL_LOCK_FILE: &str = "credentials.json.lock";
+const PROVIDER_PROFILE_EPOCH_FILE: &str = "provider-profiles.epoch";
 const PROVIDER_PROFILES_FILE: &str = "provider-profiles.json";
 const MODEL_EVIDENCE_FILE: &str = "model-evidence.json";
 const MODEL_EVIDENCE_KEY_FILE: &str = "model-evidence.key";
@@ -1016,6 +1017,7 @@ fn remove_credentials(path: &Path) -> Result<(), CredentialStoreError> {
 
 #[derive(Debug)]
 pub(super) enum SettingsResetError {
+    ProfileEpoch(PrivateFileWriteError),
     Credentials(CredentialStoreError),
     File(SettingsFileRemovalError),
     RoutingState(super::task_routing_state::TaskRoutingStateError),
@@ -1037,6 +1039,7 @@ impl SettingsResetError {
 impl fmt::Display for SettingsResetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::ProfileEpoch(cause) => fmt::Display::fmt(cause, formatter),
             Self::Credentials(cause) => fmt::Display::fmt(cause, formatter),
             Self::File(cause) => fmt::Display::fmt(cause, formatter),
             Self::RoutingState(cause) => fmt::Display::fmt(cause, formatter),
@@ -1050,6 +1053,7 @@ impl fmt::Display for SettingsResetError {
 impl std::error::Error for SettingsResetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::ProfileEpoch(cause) => Some(cause),
             Self::Credentials(cause) => Some(cause),
             Self::File(cause) => Some(cause),
             Self::RoutingState(cause) => Some(cause),
@@ -1071,8 +1075,71 @@ pub(super) fn lock_provider_settings(
     )
 }
 
+// Read while holding the provider settings lock. Missing is the legacy epoch.
+pub(super) fn provider_profile_epoch(paths: &UserSettingsPaths) -> io::Result<Option<uuid::Uuid>> {
+    let path = paths
+        .provider_profiles
+        .with_file_name(PROVIDER_PROFILE_EPOCH_FILE);
+    let file = match open_private_file(&path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return match fs::symlink_metadata(&path) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                _ => Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid provider profile epoch",
+                )),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() != 36 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid provider profile epoch",
+        ));
+    }
+    ensure_private_permissions_with_source(&path, &metadata, "provider profile epoch")
+        .map_err(io::Error::other)?;
+    let mut bytes = Vec::new();
+    file.take(37).read_to_end(&mut bytes)?;
+    if bytes.len() != 36 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid provider profile epoch",
+        ));
+    }
+    uuid::Uuid::try_parse_ascii(&bytes)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+pub(super) fn advance_provider_profile_epoch(
+    paths: &UserSettingsPaths,
+) -> Result<(), PrivateFileWriteError> {
+    let path = paths
+        .provider_profiles
+        .with_file_name(PROVIDER_PROFILE_EPOCH_FILE);
+    persist_private_file(
+        &path,
+        uuid::Uuid::new_v4().to_string().as_bytes(),
+        "provider profile epoch",
+    )
+}
+
+pub(super) fn sync_provider_profile_directory(path: &Path) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing profile directory"))?;
+    sync_parent_directory(parent)
+}
+
 pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
     let _settings = lock_provider_settings(paths).map_err(SettingsResetError::Credentials)?;
+    // Reset is the only cooperating writer that can remove an existing profile
+    // identity. Invalidate old confirmations before any destructive effects.
+    advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch)?;
     // Attempt both vault removals before touching unrelated settings. A failure
     // in either vault must not leave the other vault unprocessed.
     let shared = remove_credentials(&paths.credentials).map_err(SettingsResetError::Credentials);
