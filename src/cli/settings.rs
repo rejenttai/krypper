@@ -1045,7 +1045,12 @@ impl SettingsResetError {
 impl fmt::Display for SettingsResetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ProfileEpoch(cause) => fmt::Display::fmt(cause, formatter),
+            Self::ProfileEpoch(cause) => {
+                write!(
+                    formatter,
+                    "reset stopped before deleting saved settings: {cause}"
+                )
+            }
             Self::Credentials(cause) => fmt::Display::fmt(cause, formatter),
             Self::File(cause) => fmt::Display::fmt(cause, formatter),
             Self::RoutingState(cause) => fmt::Display::fmt(cause, formatter),
@@ -1145,21 +1150,19 @@ pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsR
     let _settings = lock_provider_settings(paths).map_err(SettingsResetError::Credentials)?;
     // Reset is the only cooperating writer that can remove an existing profile
     // identity. Invalidate old confirmations before any destructive effects.
-    let epoch = advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch);
+    advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch)?;
     // Attempt both vault removals before touching unrelated settings. A failure
     // in either vault must not leave the other vault unprocessed.
     let shared = remove_credentials(&paths.credentials).map_err(SettingsResetError::Credentials);
     let isolated = remove_credentials(&paths.nvidia_nim_credentials())
         .map_err(SettingsResetError::Credentials);
     if shared.is_err() {
-        return SettingsResetError::combine(epoch, SettingsResetError::combine(shared, isolated));
+        return SettingsResetError::combine(shared, isolated);
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
-    // Report the marker failure, but clear routing settings as well as the
-    // vaults: a partial reset must not retain an enabled saved route.
     let cleanup = remove_noncredential_settings(paths);
-    SettingsResetError::combine(epoch, SettingsResetError::combine(isolated, cleanup))
+    SettingsResetError::combine(isolated, cleanup)
 }
 
 fn remove_noncredential_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {

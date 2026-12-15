@@ -1550,6 +1550,40 @@ fn nvidia_reset_reports_unusable_serialization_lock_without_changes() {
 }
 
 #[test]
+fn reset_stops_before_removing_settings_if_confirmation_generation_cannot_advance() {
+    let directory = TempDir::new();
+    let root = directory.path().join("rejentt");
+    let paths = UserSettingsPaths {
+        model: root.join("config.toml"),
+        credentials: root.join(CREDENTIALS_FILE),
+        permission_mode: root.join(PERMISSION_MODE_FILE),
+        provider_profiles: root.join(PROVIDER_PROFILES_FILE),
+        model_evidence: root.join(MODEL_EVIDENCE_FILE),
+        model_evidence_key: root.join(MODEL_EVIDENCE_KEY_FILE),
+        offline_process: root.join(OFFLINE_PROCESS_FILE),
+    };
+    save_credentials(
+        &paths.credentials,
+        &mut credentials_with_secret("synthetic-guarded-reset"),
+    )
+    .unwrap();
+    let isolated = paths.nvidia_nim_credentials();
+    let mut isolated_values = CredentialStore::empty();
+    isolated_values.insert(NVIDIA_NIM_API_KEY, "synthetic-isolated-reset".to_owned());
+    save_credentials(&isolated, &mut isolated_values).unwrap();
+    fs::write(&paths.model, b"synthetic-defaults").unwrap();
+    let marker = root.join(PROVIDER_PROFILE_EPOCH_FILE);
+    fs::create_dir(&marker).unwrap();
+
+    let error = remove_settings(&paths).unwrap_err();
+    assert!(matches!(error, SettingsResetError::ProfileEpoch(_)));
+    assert!(error.to_string().contains("reset stopped before deleting"));
+    assert!(load_credentials(&paths.credentials).unwrap().is_some());
+    assert!(load_credentials(&isolated).unwrap().is_some());
+    assert_eq!(fs::read(&paths.model).unwrap(), b"synthetic-defaults");
+}
+
+#[test]
 fn nvidia_reset_waits_for_the_first_credential_writer() {
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::thread;
