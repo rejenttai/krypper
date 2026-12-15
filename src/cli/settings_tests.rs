@@ -1574,9 +1574,10 @@ fn reset_stops_before_removing_settings_if_confirmation_generation_cannot_advanc
     fs::write(&paths.model, b"synthetic-defaults").unwrap();
     let marker = root.join(PROVIDER_PROFILE_EPOCH_FILE);
     fs::create_dir(&marker).unwrap();
+    fs::create_dir(root.join(PROVIDER_PROFILE_RECOVERY_EPOCH_FILE)).unwrap();
 
     let error = remove_settings(&paths).unwrap_err();
-    assert!(matches!(error, SettingsResetError::ProfileEpoch(_)));
+    assert!(matches!(error, SettingsResetError::Multiple(_, _)));
     assert!(error.to_string().contains("reset stopped before deleting"));
     assert!(load_credentials(&paths.credentials).unwrap().is_some());
     assert!(load_credentials(&isolated).unwrap().is_some());

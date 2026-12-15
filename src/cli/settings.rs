@@ -50,6 +50,7 @@ use zeroize::Zeroize;
 const CREDENTIALS_FILE: &str = "credentials.json";
 const CREDENTIAL_LOCK_FILE: &str = "credentials.json.lock";
 const PROVIDER_PROFILE_EPOCH_FILE: &str = "provider-profiles.epoch";
+const PROVIDER_PROFILE_RECOVERY_EPOCH_FILE: &str = "provider-profiles.recovery-epoch";
 const PROVIDER_PROFILES_FILE: &str = "provider-profiles.json";
 const MODEL_EVIDENCE_FILE: &str = "model-evidence.json";
 const MODEL_EVIDENCE_KEY_FILE: &str = "model-evidence.key";
@@ -1024,6 +1025,7 @@ fn remove_credentials(path: &Path) -> Result<(), CredentialStoreError> {
 #[derive(Debug)]
 pub(super) enum SettingsResetError {
     ProfileEpoch(PrivateFileWriteError),
+    UnfencedReset(PrivateFileWriteError),
     Credentials(CredentialStoreError),
     File(SettingsFileRemovalError),
     RoutingState(super::task_routing_state::TaskRoutingStateError),
@@ -1045,7 +1047,8 @@ impl SettingsResetError {
 impl fmt::Display for SettingsResetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::ProfileEpoch(cause) => {
+            Self::ProfileEpoch(cause) => fmt::Display::fmt(cause, formatter),
+            Self::UnfencedReset(cause) => {
                 write!(
                     formatter,
                     "reset stopped before deleting saved settings: {cause}"
@@ -1064,7 +1067,7 @@ impl fmt::Display for SettingsResetError {
 impl std::error::Error for SettingsResetError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::ProfileEpoch(cause) => Some(cause),
+            Self::ProfileEpoch(cause) | Self::UnfencedReset(cause) => Some(cause),
             Self::Credentials(cause) => Some(cause),
             Self::File(cause) => Some(cause),
             Self::RoutingState(cause) => Some(cause),
@@ -1088,13 +1091,28 @@ pub(super) fn lock_provider_settings(
 
 // Read while holding the provider settings lock. Missing is the legacy epoch.
 pub(super) fn provider_profile_epoch(paths: &UserSettingsPaths) -> io::Result<Option<uuid::Uuid>> {
-    let path = paths
+    let recovery = provider_profile_recovery_epoch_path(paths);
+    if let Some(epoch) = read_provider_profile_epoch(&recovery)? {
+        return Ok(Some(epoch));
+    }
+    read_provider_profile_epoch(
+        &paths
+            .provider_profiles
+            .with_file_name(PROVIDER_PROFILE_EPOCH_FILE),
+    )
+}
+
+fn provider_profile_recovery_epoch_path(paths: &UserSettingsPaths) -> std::path::PathBuf {
+    paths
         .provider_profiles
-        .with_file_name(PROVIDER_PROFILE_EPOCH_FILE);
-    let file = match open_private_file(&path) {
+        .with_file_name(PROVIDER_PROFILE_RECOVERY_EPOCH_FILE)
+}
+
+fn read_provider_profile_epoch(path: &Path) -> io::Result<Option<uuid::Uuid>> {
+    let file = match open_private_file(path) {
         Ok(file) => file,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            return match fs::symlink_metadata(&path) {
+            return match fs::symlink_metadata(path) {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 _ => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -1111,7 +1129,7 @@ pub(super) fn provider_profile_epoch(paths: &UserSettingsPaths) -> io::Result<Op
             "invalid provider profile epoch",
         ));
     }
-    ensure_private_permissions_with_source(&path, &metadata, "provider profile epoch")
+    ensure_private_permissions_with_source(path, &metadata, "provider profile epoch")
         .map_err(io::Error::other)?;
     let mut bytes = Vec::new();
     file.take(37).read_to_end(&mut bytes)?;
@@ -1129,11 +1147,20 @@ pub(super) fn provider_profile_epoch(paths: &UserSettingsPaths) -> io::Result<Op
 pub(super) fn advance_provider_profile_epoch(
     paths: &UserSettingsPaths,
 ) -> Result<(), PrivateFileWriteError> {
-    let path = paths
-        .provider_profiles
-        .with_file_name(PROVIDER_PROFILE_EPOCH_FILE);
+    let recovery = provider_profile_recovery_epoch_path(paths);
+    // Once committed, the recovery marker is authoritative for every later update.
+    let path = match fs::symlink_metadata(&recovery) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => paths
+            .provider_profiles
+            .with_file_name(PROVIDER_PROFILE_EPOCH_FILE),
+        _ => recovery,
+    };
+    persist_provider_profile_epoch(&path)
+}
+
+fn persist_provider_profile_epoch(path: &Path) -> Result<(), PrivateFileWriteError> {
     persist_private_file(
-        &path,
+        path,
         uuid::Uuid::new_v4().to_string().as_bytes(),
         "provider profile epoch",
     )
@@ -1150,19 +1177,28 @@ pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsR
     let _settings = lock_provider_settings(paths).map_err(SettingsResetError::Credentials)?;
     // Reset is the only cooperating writer that can remove an existing profile
     // identity. Invalidate old confirmations before any destructive effects.
-    advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch)?;
+    let epoch = advance_provider_profile_epoch(paths).map_err(SettingsResetError::ProfileEpoch);
+    if epoch.is_err() {
+        // Keep the recovery generation separate from a blocked primary marker.
+        // Do not remove saved settings unless one generation has been committed.
+        let recovery = persist_provider_profile_epoch(&provider_profile_recovery_epoch_path(paths))
+            .map_err(SettingsResetError::UnfencedReset);
+        if recovery.is_err() {
+            return SettingsResetError::combine(recovery, epoch);
+        }
+    }
     // Attempt both vault removals before touching unrelated settings. A failure
     // in either vault must not leave the other vault unprocessed.
     let shared = remove_credentials(&paths.credentials).map_err(SettingsResetError::Credentials);
     let isolated = remove_credentials(&paths.nvidia_nim_credentials())
         .map_err(SettingsResetError::Credentials);
     if shared.is_err() {
-        return SettingsResetError::combine(shared, isolated);
+        return SettingsResetError::combine(epoch, SettingsResetError::combine(shared, isolated));
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
     let cleanup = remove_noncredential_settings(paths);
-    SettingsResetError::combine(isolated, cleanup)
+    SettingsResetError::combine(epoch, SettingsResetError::combine(isolated, cleanup))
 }
 
 fn remove_noncredential_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {

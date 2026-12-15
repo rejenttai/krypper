@@ -1129,10 +1129,12 @@ the shared provider credentials in the ordinary Rejentt settings directory.
 On Unix, use `rejentt setup --remove-key nvidia_nim` for just this saved key. Only use
 `rejentt setup --reset` to remove both stores and all other settings.
 Reset invalidates pending setup confirmations before attempting key removal in
-both stores and deleting unrelated settings. If Rejentt cannot acquire its private
-setup/reset lock or persist the new confirmation generation, reset stops before
-deleting settings or credentials. Resolve the reported error before retrying; do
-not remove or replace a lock while another Rejentt setup or reset is running.
+both stores and deleting unrelated settings. If the primary confirmation marker
+cannot be updated, reset reports that error and cleans up only after saving a
+recovery marker. Without the lock or a saved confirmation marker, reset stops
+before deleting settings or credentials. Resolve the reported error before
+retrying; do not remove setup/reset markers or locks while another Rejentt
+setup or reset is running.
 This route uses non-streaming compatible chat decisions by default. For the
 single model that can opt in to streaming with `REJENTT_NVIDIA_STREAM`, see
 [Task activity and event JSONL](#task-activity-and-event-jsonl). Directory entries

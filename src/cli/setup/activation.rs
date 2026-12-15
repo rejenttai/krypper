@@ -187,6 +187,8 @@ mod tests {
         let directory = crate::test_support::TempDir::new();
         let paths = crate::cli::setup::tests::settings_paths(&directory);
         add_fixture(&paths);
+        let prior = provider_profile_epoch(&paths).unwrap();
+        assert!(prior.is_some());
         std::fs::write(&paths.model, b"synthetic-fixture").unwrap();
         let marker = paths
             .provider_profiles
@@ -210,6 +212,14 @@ mod tests {
         assert!(!paths.provider_profiles.exists());
         assert!(!paths.model.exists());
         assert!(marker.is_dir());
+        let recovered = provider_profile_epoch(&paths).unwrap();
+        assert!(recovered.is_some());
+        assert_ne!(recovered, prior);
+        {
+            let _lock = lock_provider_settings(&paths).unwrap();
+            advance_provider_profile_epoch(&paths).unwrap();
+        }
+        assert_ne!(provider_profile_epoch(&paths).unwrap(), recovered);
     }
 
     #[test]
