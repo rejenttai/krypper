@@ -16,6 +16,9 @@ use std::path::Path;
 pub(super) const PLATFORM_UNAVAILABLE: &str =
     "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed";
 
+const LEGACY_ROLLBACK_GUIDANCE: &str =
+    "Interrupted migration rolled back. Run `rejentt setup` to approve migration before using the plaintext credential store.";
+
 fn persist_key_change(
     paths: &UserSettingsPaths,
     path: &Path,
@@ -208,14 +211,15 @@ impl Change {
             Err(cause) => return usage_error(error, Some("setup"), &cause),
         };
         match outcome {
-            CredentialRecoveryOutcome::LegacyMigrationRolledBack => writeln!(
-                output,
-                "Interrupted migration rolled back. Run `rejentt setup` to approve migration before using the plaintext credential store.",
-            )?,
-            CredentialRecoveryOutcome::NoPending | CredentialRecoveryOutcome::Completed => writeln!(
-                output,
-                "Credential store recovery completed. No new key or model default was saved."
-            )?,
+            CredentialRecoveryOutcome::LegacyMigrationRolledBack => {
+                writeln!(output, "{LEGACY_ROLLBACK_GUIDANCE}",)?
+            }
+            CredentialRecoveryOutcome::NoPending | CredentialRecoveryOutcome::Completed => {
+                writeln!(
+                    output,
+                    "Credential store recovery completed. No new key or model default was saved."
+                )?
+            }
         }
         Ok(0)
     }
@@ -270,6 +274,9 @@ impl Change {
                     true,
                     sync_provider_profile_directory,
                 ) {
+                    Ok((CredentialRecoveryOutcome::LegacyMigrationRolledBack, _)) => {
+                        return usage_error(error, Some("setup"), LEGACY_ROLLBACK_GUIDANCE);
+                    }
                     Ok((_, value)) => {
                         recovered = true;
                         value.unwrap_or_else(CredentialStore::empty)
@@ -642,6 +649,50 @@ fn recovery_only_reports_legacy_rollback_without_reloading_credentials() {
             assert!(out.contains("Interrupted migration rolled back."));
             assert!(out.contains("Run `rejentt setup` to approve migration"));
         }
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
+        assert!(!paths.model.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_key_edits_report_legacy_rollback_and_stop_without_an_edit() {
+    use crate::cli::settings::write_private_file;
+    for remove in [false, true] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = super::tests::settings_paths(&directory);
+        let journal = paths.credentials.with_file_name("credentials.json.pending");
+        let original = br#"{"OPENAI_API_KEY":"synthetic-plaintext"}"#;
+        write_private_file(&paths.credentials, original, "fixture legacy document").unwrap();
+        write_private_file(
+            &paths.credentials.with_file_name("credentials.json.lock"),
+            b"",
+            "fixture lock",
+        )
+        .unwrap();
+        write_private_file(
+            &journal,
+            br#"{"version":2,"old_key_reference":null,"new_key_reference":"11111111-1111-4111-8111-111111111111"}"#,
+            "fixture journal",
+        )
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = Change::resolve("openai", remove)
+            .unwrap()
+            .run(&paths, &mut &b"y\n"[..], &mut out, &mut err, |_, _| {
+                panic!("recovery must not prompt for a new key")
+            })
+            .unwrap();
+        assert_eq!(code, 2);
+        let diagnostic = String::from_utf8(err).unwrap();
+        assert!(
+            diagnostic.contains(LEGACY_ROLLBACK_GUIDANCE),
+            "{diagnostic}"
+        );
+        assert!(!diagnostic.contains("retry recovery"));
+        assert!(!diagnostic.contains("synthetic-plaintext"));
+        assert!(!String::from_utf8_lossy(&out).contains("synthetic-plaintext"));
         assert!(!journal.exists());
         assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
         assert!(!paths.model.exists());

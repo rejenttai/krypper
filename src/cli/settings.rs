@@ -628,7 +628,9 @@ pub(super) fn recover_confirmed_credentials(
     writer
         .sync_document_directory(path)
         .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-    let store = if load_store {
+    // A rolled-back migration intentionally leaves the plaintext document in
+    // place. Report recovery without reopening that document for a key edit.
+    let store = if load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
         load_credentials_unlocked(path, &*key_store, open_private_file)?
     } else {
         None

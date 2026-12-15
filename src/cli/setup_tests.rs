@@ -1080,6 +1080,9 @@ fn setup_does_not_accept_a_key_as_an_argument_or_echo_it() {
 #[test]
 fn interactive_profile_requires_explicit_scope_and_preserves_existing_routes() {
     use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let _lock = lock_environment();
+    let _restore_endpoint =
+        RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ENDPOINT_API_KEY");
     let directory = crate::test_support::TempDir::new();
     let paths = settings_paths(&directory);
     let run = |form: &str| {
@@ -1165,6 +1168,9 @@ fn interactive_profile_never_rebinds_orphaned_keys_or_model_defaults() {
 #[test]
 fn profile_activation_is_exact_reversible_and_does_not_rebind_credentials() {
     use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let _lock = lock_environment();
+    let _restore_one = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ONE_API_KEY");
+    let _restore_two = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY");
     let directory = crate::test_support::TempDir::new();
     let paths = settings_paths(&directory);
     for id in ["fixture-one", "fixture-two"] {
@@ -1234,6 +1240,9 @@ fn profile_activation_is_exact_reversible_and_does_not_rebind_credentials() {
 #[test]
 fn profile_disable_preserves_a_confirmed_add_during_its_prompt() {
     use crate::cli::provider_profiles::load_provider_profiles;
+    let _lock = lock_environment();
+    let _restore_one = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ONE_API_KEY");
+    let _restore_two = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY");
 
     struct ConfirmAfter<F> {
         other_setup: Option<F>,
