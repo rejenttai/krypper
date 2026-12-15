@@ -451,37 +451,78 @@ fn compatible_chat_unsuccessful_terminal_responses_never_dispatch_valid_looking_
 
 #[test]
 fn compatible_chat_errors_never_echo_keys_or_response_bodies() {
-    for (provider, key) in [
-        (OpenAiCompatibleProvider::Cloudflare, "local-cf-error-token"),
-        (OpenAiCompatibleProvider::Groq, "local-groq-error-key"),
-        (
-            OpenAiCompatibleProvider::OpenRouter,
-            "local-openrouter-error-key",
-        ),
-        (
-            OpenAiCompatibleProvider::DeepSeek,
-            "local-deepseek-error-key",
-        ),
-        (OpenAiCompatibleProvider::Zai, "local-zai-error-key"),
-        (mistral_provider(), "local-mistral-error-key"),
+    use crate::agent_loop::WorkspaceObservation;
+    use OpenAiCompatibleProvider::*;
+    const KEY: &str = "synthetic-compatible-key";
+    const PRIVATE: &str = "private-response-marker";
+    for provider in [
+        Cloudflare,
+        CloudflareAiGateway,
+        Groq,
+        OpenRouter,
+        DeepSeek,
+        Zai,
+        mistral_provider(),
+        NvidiaNim,
     ] {
-        let (address, server) = mock_server(vec![MockResponse {
-            status: 401,
-            body: json!({"error":{"message":key}}).to_string(),
-        }]);
-        let endpoint = format!("http://{address}/v1/chat/completions");
-        let mut source =
-            OpenAiCompatibleDecisionSource::with_endpoint("test-model", provider, key, 1, endpoint);
-        let action = source.choose_action("Test a failed request", &[]);
-        let requests = server.join().expect("join compatible provider error mock");
-        let recorded = String::from_utf8_lossy(&requests[0]);
-        assert!(recorded.contains(key));
-        assert!(!request_body(&requests[0]).to_string().contains(key));
-        let WorkspaceAction::Unsupported { action } = action else {
-            panic!("provider error should fail as an unsupported bounded action");
-        };
-        assert!(action.contains("401"));
-        assert!(!action.contains(key));
-        assert!(!action.contains("error\":{\"message"));
+        for (status, classification) in [
+            (401, "provider_rejected"),
+            (403, "provider_rejected"),
+            (408, "provider_unavailable"),
+            (429, "provider_rate_limited"),
+            (504, "provider_unavailable"),
+        ] {
+            // An HTTP error must win even over an otherwise valid tool call.
+            let mut body: Value = serde_json::from_str(&compatible_chat_response(vec![
+                compatible_chat_function_call(
+                    "create_file",
+                    json!({"path":"unexpected.txt","contents":PRIVATE}),
+                ),
+            ]))
+            .unwrap();
+            body["error"] = json!({"message":format!("{KEY} {PRIVATE}")});
+            let (address, stop, server) = mock_server_recording_until_stopped(MockResponse {
+                status,
+                body: body.to_string(),
+            });
+            let workspace = TempDir::new();
+            let goal = "Handle a failed provider request";
+            let (mut session, task_id, turn_id) = running_turn_in_workspace(workspace.path(), goal);
+            let mut source = OpenAiCompatibleDecisionSource::with_endpoint(
+                "test-model",
+                provider,
+                KEY,
+                2,
+                format!("http://{address}/v1/chat/completions"),
+            );
+            let result =
+                run_goal_turn_with_budget(&mut session, task_id, turn_id, goal, 2, &mut source);
+            stop.send(()).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert_eq!(
+                request_header(&requests[0], "authorization"),
+                Some(format!("Bearer {KEY}"))
+            );
+            let request = request_body(&requests[0]);
+            assert_eq!(request["stream"], false);
+            assert!(!request.to_string().contains(KEY));
+            let result = result.unwrap();
+            assert_eq!(result.stop_reason(), GoalTurnStopReason::ActionFailed);
+            assert_failed_turn(&result, &session, task_id, turn_id);
+            let [WorkspaceObservation::ActionFailed { action, .. }] = result.observations() else {
+                panic!("expected one bounded failure")
+            };
+            assert_eq!(
+                action,
+                &WorkspaceAction::Unsupported {
+                    action: format!("decision_failure:{classification}:{status}")
+                }
+            );
+            let evidence = format!("{:?} {:?}", result.observations(), result.outcome());
+            assert!(!evidence.contains(KEY));
+            assert!(!evidence.contains(PRIVATE));
+            assert!(fs::read_dir(workspace.path()).unwrap().next().is_none());
+        }
     }
 }

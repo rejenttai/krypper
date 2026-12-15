@@ -705,6 +705,38 @@ fn decision_source_registry_builds_profiles_for_every_existing_protocol_family()
 }
 
 #[test]
+fn source_registry_rejects_plain_http_for_credential_bearing_profiles() {
+    use super::{
+        DecisionProtocol, ProviderDecisionSourceRegistry, ProviderDecisionSourceRegistryError,
+        ProviderSourceConfig, ProviderSourceCredentials,
+    };
+
+    let registry = ProviderDecisionSourceRegistry::with_builtins();
+    let socket = "127.0.0.1:11434".parse().unwrap();
+    for protocol in [
+        DecisionProtocol::CompatibleChat,
+        DecisionProtocol::Responses,
+        DecisionProtocol::AnthropicMessages,
+        DecisionProtocol::GeminiGenerateContent,
+    ] {
+        let config = ProviderSourceConfig::for_profile(
+            protocol,
+            "http://127.0.0.1:8080/v1".into(),
+            "test-model".into(),
+            1,
+            socket,
+            ProviderSourceCredentials::HostedApiKey("synthetic-key".into()),
+        );
+        assert!(matches!(
+            registry.create(config),
+            Err(ProviderDecisionSourceRegistryError::BuildFailed(
+                "authenticated provider profile endpoint must use HTTPS"
+            ))
+        ));
+    }
+}
+
+#[test]
 fn decision_source_registry_rejects_credentials_for_a_different_provider() {
     use super::{
         ModelProvider, OpenAiCompatibleCredentials, OpenAiCompatibleProvider,
@@ -1656,7 +1688,21 @@ fn deepseek_stream_flag_leaves_defaults_other_models_and_profiles_nonstreaming()
     ] {
         let _enable =
             enabled.then(|| RestoreEnvironmentVariable::set("REJENTT_DEEPSEEK_STREAM", "true"));
-        let (endpoint, server) = serve_local_sse(&response);
+        use crate::http_tls::test_fixtures::{
+            fixture_response, serve_https, trust_loopback_fixture,
+        };
+        let _trust = profile.then(trust_loopback_fixture);
+        let (endpoint, http_server, https_server) = if profile {
+            let (address, server) = serve_https(vec![fixture_response(
+                200,
+                "Content-Type: text/event-stream\r\n",
+                &response,
+            )]);
+            (format!("https://{address}"), None, Some(server))
+        } else {
+            let (endpoint, server) = serve_local_sse(&response);
+            (endpoint, Some(server), None)
+        };
         let mut source = if profile {
             super::OpenAiCompatibleDecisionSource::with_profile_endpoint(
                 model,
@@ -1682,7 +1728,11 @@ fn deepseek_stream_flag_leaves_defaults_other_models_and_profiles_nonstreaming()
                 result: "done".to_owned()
             }
         );
-        let request = server.join().unwrap();
+        let request = match (http_server, https_server) {
+            (Some(server), None) => server.join().unwrap(),
+            (None, Some(server)) => server.join().unwrap().remove(0),
+            _ => unreachable!(),
+        };
         let end = request
             .windows(4)
             .position(|part| part == b"\r\n\r\n")
