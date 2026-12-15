@@ -4,13 +4,14 @@ Describe the user-visible change and the current product behavior it addresses.
 
 ## Related issues
 
-List related issues. Do not mark a broad tracking issue complete when this PR delivers only one slice.
+List public issues only, when applicable. Do not mark a broad tracking issue complete when this PR delivers only one slice. Keep private work references and mappings outside public artifacts.
 
 ## Verification
 
 - [ ] `cargo fmt --all -- --check`
 - [ ] Relevant tests and checks are listed below with their results.
 - [ ] Exact-head GitHub checks have completed.
+- [ ] Branch/ref names, commit messages, PR metadata and published verification evidence are public-safe; no private identifiers or restricted content are disclosed.
 
 Commands run and results:
 
