@@ -1145,13 +1145,15 @@ See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/
 
 ### Trusted provider profiles
 
-Run `rejentt setup --add-profile` in a terminal. Enter a new profile ID,
+On Unix, run `rejentt setup --add-profile` in a terminal. Enter a new profile ID,
 the exact protocol and a trusted endpoint **without secrets**. Check the
 destination before confirming. The ID doubles as the label. For hosted
 protocols, set the displayed profile-specific environment variable after
 saving. Existing IDs cannot be replaced. A saved default pointing at that ID
-or an existing corresponding key blocks a new hosted binding. No connection
-test runs, and no key or default is written. Select the profile and model
+or a corresponding key visible to the setup process or held in the shared
+store blocks a new hosted binding. Setup cannot see keys held only in other
+task environments: choose an ID that is unused across those environments.
+No connection test runs, and no key or default is written. Select the profile and model
 explicitly as described below.
 
 Use `rejentt setup --status` to see profile IDs, protocols and activation
@@ -1175,8 +1177,9 @@ If setup reports that profiles were reset during confirmation, start the
 change again and verify the current profile before confirming. If setup
 reports that an activation change is visible but directory synchronization
 failed on Unix, retry the same enable or disable command to confirm durability.
-On Windows, the reported activation state is visible state, not a
-guarantee of directory durability after an interruption.
+Guided add, enable, and disable are unavailable on Windows because durable
+replacement of the profile store is not verified there. These commands stop
+before prompting or writing. Reading and selecting existing profiles is unchanged.
 If adding a profile saved an enabled profile but failed to synchronize its
 directory, use `rejentt setup --enable-profile ID` to confirm durability without
 adding the profile again. Before using an older Rejentt binary to reset shared

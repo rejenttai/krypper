@@ -79,6 +79,39 @@ def check_help(cli, tui, work):
     print("Extracted CLI and TUI help verified without an interactive terminal")
 
 
+def check_durable_setup_unavailable(binary, work):
+    home = work / "saved-key-home"
+    workspace = work / "saved-key-workspace"
+    home.mkdir()
+    workspace.mkdir()
+    env = {name: os.environ[name] for name in ("SystemRoot", "WINDIR") if name in os.environ}
+    env.update(
+        HOME=str(home), USERPROFILE=str(home), APPDATA=str(home), LOCALAPPDATA=str(home),
+        XDG_CONFIG_HOME=str(home), TEMP=str(work), TMP=str(work), TMPDIR=str(work),
+    )
+    for args, detail in (
+        (("--save-key", "openai"), "credential-store"),
+        (("--remove-key", "openai"), "credential-store"),
+        (("--add-profile",), "profile-store"),
+        (("--enable-profile", "smoke"), "profile-store"),
+        (("--disable-profile", "smoke"), "profile-store"),
+    ):
+        result = subprocess.run(
+            [str(binary), "setup", *args],
+            cwd=workspace, env=env, stdin=subprocess.DEVNULL,
+            capture_output=True, timeout=10, text=True, encoding="utf-8",
+        )
+        if (
+            result.returncode != 2
+            or result.stdout
+            or f"{detail} durability cannot be verified" not in result.stderr
+            or any(home.iterdir())
+            or any(workspace.iterdir())
+        ):
+            raise RuntimeError(f"extracted CLI did not stop {args[0]} before user input or writes")
+    print("Extracted Windows CLI rejects unverified key and profile changes before prompting or writing")
+
+
 def check_workspace_unavailable(binary, work):
     workspace = work / "task"
     home = work / "task-home"
@@ -283,6 +316,8 @@ def main():
         print(f"ZIP VERSION matches extracted CLI and TUI: {cli_version}")
         print(f"ZIP source checkout verified: {revision}")
         check_help(cli, tui, work)
+        if os.name == "nt":
+            check_durable_setup_unavailable(cli, work)
         subprocess.run(
             [sys.executable, str(ROOT / "scripts/smoke-installed-prefix.py"),
              str(cli), str(tui), str(extracted / "VERSION"),

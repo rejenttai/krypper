@@ -106,6 +106,18 @@ pub(super) fn run(
     if mode == SetupMode::Status {
         return show_status(output, status_json);
     }
+    if !cfg!(unix) {
+        let unavailable = match mode {
+            SetupMode::SavedKey(_) => Some(saved_key::PLATFORM_UNAVAILABLE),
+            SetupMode::AddProfile | SetupMode::Activation(_) => Some(
+                "guided provider profile changes are unavailable on this platform because profile-store durability cannot be verified; no settings changed",
+            ),
+            _ => None,
+        };
+        if let Some(reason) = unavailable {
+            return usage_error(error, Some("setup"), reason);
+        }
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return usage_error(
             error,

@@ -4,8 +4,31 @@ use super::{
     UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
-use crate::cli::settings::{load_credentials_for_browse, provider_profile_epoch};
+use crate::cli::settings::{
+    load_credentials_for_browse, provider_profile_epoch, sync_provider_profile_directory,
+};
 use std::io::{self, Read, Write};
+use std::path::Path;
+
+pub(super) const PLATFORM_UNAVAILABLE: &str =
+    "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed";
+
+fn persist_key_change(
+    paths: &UserSettingsPaths,
+    path: &Path,
+    store: &mut CredentialStore,
+    sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), String> {
+    save_credentials(path, store).map_err(|cause| cause.to_string())?;
+    if path == paths.nvidia_nim_credentials().as_path() {
+        // The vault syncs its own directory, not that directory's entry in config.
+        // Retry this on every direct change so a failed first sync is not skipped.
+        sync_config_directory(&paths.model).map_err(|cause| {
+            format!("isolated credential change is visible, but the configuration directory could not be synchronized: {cause}")
+        })?;
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct Change {
@@ -54,11 +77,7 @@ impl Change {
         // A direct change can replace the whole vault, even when adding one key.
         // Do not start it where a durable handoff to the new vault is unverified.
         if !cfg!(unix) {
-            return usage_error(
-                error,
-                Some("setup"),
-                "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed",
-            );
+            return usage_error(error, Some("setup"), PLATFORM_UNAVAILABLE);
         }
         let path = if self.name == NVIDIA_NIM_API_KEY {
             paths.nvidia_nim_credentials()
@@ -132,9 +151,10 @@ impl Change {
             }
             Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
         }
-        let result = save_credentials(&path, &mut store);
-        if let Err(cause) = result {
-            return usage_error(error, Some("setup"), &cause.to_string());
+        if let Err(cause) =
+            persist_key_change(paths, &path, &mut store, sync_provider_profile_directory)
+        {
+            return usage_error(error, Some("setup"), &cause);
         }
         if self.remove {
             writeln!(output, "Saved key removed. Without an environment key, this provider needs setup before use.")?;
@@ -143,4 +163,37 @@ impl Change {
         }
         Ok(0)
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn isolated_key_sync_failure_is_reported_without_changing_model_defaults() {
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    std::fs::create_dir_all(paths.model.parent().unwrap()).unwrap();
+    std::fs::write(&paths.model, b"unchanged model").unwrap();
+    let isolated = paths.nvidia_nim_credentials();
+    assert!(!isolated.parent().unwrap().exists());
+    let mut store = CredentialStore::empty();
+    store.insert(NVIDIA_NIM_API_KEY, "synthetic-isolated-key".into());
+
+    let error = persist_key_change(&paths, &isolated, &mut store, |config_file| {
+        assert_eq!(config_file, paths.model.as_path());
+        assert!(isolated.is_file());
+        Err(io::Error::other("synthetic config sync failure"))
+    })
+    .unwrap_err();
+    assert!(error.contains("visible") && error.contains("could not be synchronized"));
+    assert!(!error.contains("synthetic-isolated-key"));
+    assert_eq!(std::fs::read(&paths.model).unwrap(), b"unchanged model");
+    assert!(!paths.credentials.exists());
+
+    let mut retried_sync = false;
+    persist_key_change(&paths, &isolated, &mut store, |config_file| {
+        assert_eq!(config_file, paths.model);
+        retried_sync = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(retried_sync);
 }
