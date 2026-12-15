@@ -24,7 +24,7 @@ use super::checkpoint_files::validate_checkpoint_output_path;
 use super::config::ModelDefaults;
 use super::fallback_runtime::{CliFallbackRuntime, CliFallbackRuntimeConfig, TaskDecisionSource};
 use super::help::{contains_help_before_terminator, usage_error, write_task_help};
-use super::model_selection::configured_model_defaults;
+use super::model_selection::{configured_model_defaults, ProviderSelection};
 use super::settings::user_settings_paths;
 use super::task_routing_state::{
     enabled_fallback_policy, has_task_routing_state, remove_task_routing_state,
@@ -35,7 +35,7 @@ use selection::{
 #[path = "verified_task.rs"]
 mod verified_task;
 use crate::agent_loop::WorkspaceAction;
-use crate::brain::{ModelDecisionSource, OLLAMA_ADDRESS};
+use crate::brain::{ModelDecisionSource, ModelProvider, OLLAMA_ADDRESS};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
 use crate::tools::permission_policy::PermissionMode;
@@ -318,6 +318,35 @@ where
             .as_ref()
             .and_then(|defaults| defaults.fallback_budget_micro_usd)
             .is_some();
+    // Only standalone, explicitly selected local Ollama has a bounded
+    // cancellable decision wait. Pinned hosts own their cancellation bindings.
+    let local_interrupt_enabled = host.use_config
+        && host.pinned_session.is_none()
+        && !host.workspace_reads_only
+        && resolved.arguments.no_config
+        // Redirected streams can block on script-controlled pipes.
+        && std::io::IsTerminal::is_terminal(&io::stdin())
+        && std::io::IsTerminal::is_terminal(&io::stdout())
+        && std::io::IsTerminal::is_terminal(&io::stderr())
+        // Scripted output can block on a pipe before a cancellation check.
+        // Keep its original interrupt semantics rather than bypass cleanup.
+        && !resolved.arguments.json
+        && !resolved.arguments.activity_jsonl
+        && !resolved.arguments.stream_events_jsonl
+        && !resolved.arguments.stream_text_jsonl
+        && !resolved.arguments.task_start_event
+        && !resolved.arguments.task_outcome_events
+        && !resolved.arguments.task_history_events
+        && !resolved.arguments.model_usage_jsonl
+        && !resolved.arguments.task_model_usage_events
+        && matches!(
+            resolved.arguments.provider,
+            Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
+        )
+        && model_endpoint.ip().is_loopback()
+        && model_source.is_some()
+        && !verified
+        && resolved.automatic_resolution.is_none();
     if let Some(message) = stream_text_preflight_error(
         stream_text_jsonl,
         verified,
@@ -444,10 +473,13 @@ where
     let _task_cancellation_signal = if full_access_confirmed
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
+        || local_interrupt_enabled
     {
         let Some(cancellation) = task_cancellation.as_ref().cloned() else {
             return Err(io::Error::other("task cancellation state was unavailable"));
         };
+        // Only the existing bounded fallback path owns the forced-exit mode.
+        // Local interruption must leave any supervised host cleanup in charge.
         let registration = if bounded_fallback_enabled {
             TaskCancellationSignal::register_with_conditional_shutdown(cancellation)
         } else {
