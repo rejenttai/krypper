@@ -9,8 +9,9 @@ use crate::brain::{
 };
 use crate::catalog_data::{embedded_model_index, ModelSpec};
 use crate::cli::settings::{
-    credential_file_or_journal_exists, provider_profile_epoch, try_lock_provider_settings,
-    valid_credential, ModelConfigurationWriteError, PrivateFileWriteError,
+    credential_file_or_journal_exists, provider_profile_epoch, sync_provider_settings_entry,
+    try_lock_provider_settings, valid_credential, ModelConfigurationWriteError,
+    PrivateFileWriteError,
 };
 use std::collections::BTreeMap;
 use std::{fs, io};
@@ -181,6 +182,13 @@ impl FirstConnection {
     /// Save the reviewed preference only on a fresh, explicit confirmation.
     /// Existing settings must be managed through normal interactive setup.
     pub fn confirm(&self) -> io::Result<FirstConnectionSave> {
+        self.confirm_with_settings_sync(sync_provider_settings_entry)
+    }
+
+    fn confirm_with_settings_sync(
+        &self,
+        sync_settings: impl FnOnce(&UserSettingsPaths) -> io::Result<()>,
+    ) -> io::Result<FirstConnectionSave> {
         self.check()?;
         let Some(_lock) = try_lock_provider_settings(&self.paths).map_err(|_| unavailable())?
         else {
@@ -190,6 +198,9 @@ impl FirstConnection {
             return Err(unavailable());
         }
         self.check()?;
+        sync_settings(&self.paths).map_err(|_| {
+            io::Error::other("Could not synchronize settings directories; no default was written")
+        })?;
         model_save_outcome(save_model_configuration(
             &self.paths.model,
             self.provider,
@@ -383,6 +394,38 @@ mod tests {
             crate::cli::settings::remove_settings(&paths).unwrap();
             assert!(pending.confirm().is_err());
             assert!(!paths.model.exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn first_default_requires_nested_settings_sync_before_publication() {
+        fixture(|paths| {
+            let config_root = paths
+                .model
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("fresh-home")
+                .join(".config");
+            let _home = Env::set("XDG_CONFIG_HOME", &config_root);
+            assert!(!config_root.exists());
+            let pending = FirstConnection::prepare_ollama("org/local:small").unwrap();
+            let paths = user_settings_paths().unwrap();
+            let error = pending
+                .confirm_with_settings_sync(|paths| {
+                    assert!(config_root.is_dir());
+                    assert!(!paths.model.exists());
+                    assert!(try_lock_provider_settings(paths).unwrap().is_none());
+                    Err(io::Error::other("synthetic settings ancestor sync failure"))
+                })
+                .unwrap_err();
+            assert!(error.to_string().contains("no default was written"));
+            assert!(!paths.model.exists());
+            assert!(!paths.credentials.exists());
+            assert_eq!(pending.confirm().unwrap(), FirstConnectionSave::Saved);
+            assert!(paths.model.is_file());
         });
     }
 
