@@ -149,10 +149,11 @@ versions 1 through 3 on restore. Its bounded record contains task descriptions/s
 events and history, turn outcomes, metadata-only activity summaries, and canonical workspace path
 plus device/inode identity. It excludes workspace action inputs and observations. Serialization
 stops at the 1 MiB encoded-output bound. Restore validates the workspace binding and reconstructs
-state without repeating a workspace action. CLI resume requires the checkpoint to contain exactly one task, and that task must be running.
-It creates a fresh running turn; the next model prompt and retrieval context are built again from that
-turn's inputs. Consequently, observation compaction and repository excerpts are not persisted across
-resumes.
+state without repeating a workspace action. CLI resume requires exactly one task in the checkpoint,
+and that task must be running. It creates a fresh running turn and builds the next model prompt from
+that turn's inputs. Observation compaction and repository excerpts do not persist across resumes.
+CLI resume neither collects repository excerpts nor accepts `--repository-context-json` with
+`--resume`. A host that opts into repository retrieval must explicitly collect fresh excerpts.
 
 ## Measured retrieval and remaining gaps
 
