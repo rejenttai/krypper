@@ -188,8 +188,14 @@ fn compatible_profile_decision_source_preserves_the_provider_call_id() {
         }]
     })
     .to_string();
-    let (address, server) = mock_server(vec![ok(response)]);
-    let endpoint = format!("http://{address}/v1/chat/completions");
+    use crate::http_tls::test_fixtures::{fixture_response, serve_https, trust_loopback_fixture};
+    let _trust = trust_loopback_fixture();
+    let (address, server) = serve_https(vec![fixture_response(
+        200,
+        "Content-Type: application/json\r\n",
+        &response,
+    )]);
+    let endpoint = format!("https://{address}/v1/chat/completions");
     let mut source = OpenAiCompatibleDecisionSource::with_profile_endpoint(
         "test-model",
         "key".to_owned(),
