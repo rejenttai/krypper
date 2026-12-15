@@ -1062,6 +1062,8 @@ flags ignore the saved model/provider pair but can still use saved credentials.
 `REJENTT_CONFIG` overrides the model defaults read by `task`; `rejentt setup`
 always writes to the ordinary per-user configuration directory.
 
+### Rotate or remove one key
+
 On Unix, use `rejentt setup --save-key openai` to enter or replace a built-in
 provider's dedicated key at a hidden terminal prompt, or
 `rejentt setup --remove-key openai` to forget only that saved key. These direct
@@ -1157,7 +1159,53 @@ See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/
 
 ### Trusted provider profiles
 
-To connect an endpoint that uses one of Rejentt's existing protocols, create
+On Unix, run `rejentt setup --add-profile` in a terminal. Enter a new profile ID,
+the exact protocol and a trusted endpoint **without secrets**. Check the
+destination before confirming. The ID doubles as the label. For hosted
+protocols, set the displayed profile-specific environment variable after
+saving. Existing IDs cannot be replaced. A saved default pointing at that ID
+or a corresponding key visible to the setup process or held in the shared
+store blocks a new hosted binding. Setup cannot see keys held only in other
+task environments: choose an ID that is unused across those environments.
+No connection test runs, and no key or default is written. Select the profile and model
+explicitly as described below.
+
+Use `rejentt setup --status` to see profile IDs, protocols and activation
+flags. A pending shared credential-store journal makes status exit before
+showing the profiles. Status is read-only; follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun it.
+An enabled profile is not proof of a working credential or model.
+For separate accounts use distinct IDs and environment keys; explicitly
+select one with `--provider ID --model MODEL`. To suspend a route, run
+`rejentt setup --disable-profile ID` and confirm. For future selections
+that profile is unavailable even if its key is present. This is not
+credential revocation: existing tasks, keys and defaults remain unchanged.
+Run `rejentt setup --enable-profile ID`, re-enter the exact trusted endpoint
+and confirm to restore it. Neither command sends a test request.
+
+Use the setup commands above for routine profile changes. They coordinate
+with other setup commands, but external editors do not take the setup lock.
+If you edit a profile file by hand, finish all running setup commands first,
+and do not run setup while saving manual changes. After closing the editor,
+use `rejentt setup --status` to confirm the intended activation state before
+starting a new task. If it reports an interrupted shared credential store,
+even a valid profile edit cannot be checked by status yet. Follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun status.
+
+If setup reports that profiles were reset during confirmation, start the
+change again and verify the current profile before confirming. If setup
+reports that an activation change is visible but directory synchronization
+failed on Unix, retry the same enable or disable command to confirm durability.
+Guided add, enable, and disable are unavailable on Windows because durable
+replacement of the profile store is not verified there. These commands stop
+before prompting or writing. Existing profiles remain inspectable. On Windows,
+as on other platforms, selecting an API-key profile requires HTTPS.
+If adding a profile saved an enabled profile but failed to synchronize its
+directory, use `rejentt setup --enable-profile ID` to confirm durability without
+adding the profile again. Before using an older Rejentt binary to reset shared
+settings, cancel any setup confirmations still open in a newer binary.
+
+For manual configuration, create
 `provider-profiles.json` in the ordinary per-user configuration directory
 (`$XDG_CONFIG_HOME/rejentt/` or `$HOME/.config/rejentt/`). This file is never
 read from `REJENTT_CONFIG` or the task workspace. On Unix, keep it private with
@@ -1209,8 +1257,10 @@ custom profile; use `--provider` or the per-user model configuration. Either
 choice is the user's explicit opt-in to send task data to that profile.
 `--no-config` ignores saved model defaults and saved credentials;
 an explicit `--provider my-worker` still loads its per-user profile and can use
-the profile's environment variable. Profile editing is file-based in this
-phase; interactive setup management is planned for the later CLI/TUI phase.
+the profile's environment variable. To undo the addition, first select a
+different saved default if it points to this profile. Then remove only this
+profile's entry from the private file and unset its environment variable.
+Do not use a full reset for one profile.
 
 The JSON schema is versioned and strict. It supports at most 16 profiles and
 64 KiB, rejects unknown fields and built-in selector conflicts, and fails

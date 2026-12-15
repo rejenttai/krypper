@@ -1085,6 +1085,31 @@ mod text_stream_tests {
         crate::test_support::TempDir,
     ) {
         let workspace = crate::test_support::TempDir::with_prefix("rejentt-cli-text-stream-");
+        drive_in_workspace(
+            model_source,
+            stream_text_jsonl,
+            checkpoint_out,
+            continue_after_text,
+            task_outcome_events,
+            outputs,
+            workspace,
+        )
+    }
+
+    fn drive_in_workspace(
+        model_source: ModelDecisionSource,
+        stream_text_jsonl: bool,
+        checkpoint_out: Option<&Path>,
+        continue_after_text: bool,
+        task_outcome_events: bool,
+        outputs: TestTaskOutput<'_>,
+        workspace: crate::test_support::TempDir,
+    ) -> (
+        io::Result<TaskTurnRun>,
+        TaskSession,
+        uuid::Uuid,
+        crate::test_support::TempDir,
+    ) {
         let mut session = TaskSession::new_in_workspace(workspace.path()).expect("bind workspace");
         let (task_id, turn_id) = {
             let task = session.create_task("render the provider preview");

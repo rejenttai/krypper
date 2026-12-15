@@ -2,7 +2,8 @@ use super::status::write_status;
 use super::*;
 use crate::cli::settings::load_credentials;
 #[cfg(target_os = "linux")]
-use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
+use crate::test_support::TempDir;
+use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
 use std::fs;
 
 pub(super) fn settings_paths(directory: &crate::test_support::TempDir) -> UserSettingsPaths {
@@ -981,10 +982,16 @@ fn dedicated_saved_key_requires_fresh_confirmation_after_settings_change() {
                 if self.reset {
                     crate::cli::settings::remove_settings(self.paths).unwrap();
                 } else {
-                    // Exercise the same lock and generation change as a
-                    // confirmed profile mutation without importing that UI here.
-                    let _guard = lock_provider_settings(self.paths).unwrap();
-                    crate::cli::settings::advance_provider_profile_epoch(self.paths).unwrap();
+                    assert_eq!(
+                        add_profile::run(
+                            self.paths,
+                            &mut &b"fixture-stale-confirmation\nollama-chat\nhttp://127.0.0.1:11434\ny\n"[..],
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                        )
+                        .unwrap(),
+                        0
+                    );
                 }
             }
             self.reply.read(buf)
@@ -1011,7 +1018,7 @@ fn dedicated_saved_key_requires_fresh_confirmation_after_settings_change() {
         assert!(String::from_utf8_lossy(&error).contains("settings changed during confirmation"));
         assert!(!paths.credentials.exists());
         assert!(!paths.model.exists());
-        assert!(!paths.provider_profiles.exists());
+        assert_eq!(paths.provider_profiles.exists(), !reset);
     }
 }
 
@@ -1160,4 +1167,229 @@ fn guided_setup_retries_only_the_selected_credential_store() {
             0o400
         );
     }
+}
+
+#[test]
+fn interactive_profile_requires_explicit_scope_and_preserves_existing_routes() {
+    use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let _lock = lock_environment();
+    let _restore_endpoint =
+        RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ENDPOINT_API_KEY");
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let run = |form: &str| {
+        add_profile::run(
+            &paths,
+            &mut form.as_bytes(),
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap()
+    };
+    let base =
+        "fixture-endpoint\nopenai-compatible-chat\nhttps://example.invalid/v1/chat/completions\n";
+    assert_eq!(run(&format!("{base}n\n")), 0);
+    assert!(!paths.model.parent().unwrap().exists());
+    for invalid in [
+        "http://example.invalid/chat",
+        "http://127.0.0.1:8080/v1/chat/completions",
+        "https://user@example.invalid/chat",
+        "https://example.invalid?key=secret",
+        "https://example.invalid/#token",
+        "https://example.invalid:0/chat",
+    ] {
+        assert_ne!(
+            run(&format!(
+                "fixture-endpoint\nopenai-compatible-chat\n{invalid}\ny\n"
+            )),
+            0
+        );
+        assert!(!paths.provider_profiles.exists());
+    }
+    assert_eq!(run(&format!("{base}y\n")), 0);
+    let saved = fs::read(&paths.provider_profiles).unwrap();
+    assert_ne!(
+        run("fixture-endpoint\nopenai-responses\nhttps://second.invalid/responses\ny\n"),
+        0
+    );
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), saved);
+    assert_eq!(
+        run("fixture-local\nollama-chat\nhttp://127.0.0.1:11434\ny\n"),
+        0
+    );
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    let selected = selected_profile(&profiles, "fixture-endpoint", "model").unwrap();
+    let key = selected.credential_name();
+    let (_, endpoint, _) = selected.into_target();
+    assert_eq!(endpoint, "https://example.invalid/v1/chat/completions");
+    assert_eq!(
+        key.as_deref(),
+        Some("REJENTT_PROVIDER_FIXTURE_ENDPOINT_API_KEY")
+    );
+    let selected = selected_profile(&profiles, "fixture-local", "model").unwrap();
+    let key = selected.credential_name();
+    let (_, endpoint, _) = selected.into_target();
+    assert_eq!(endpoint, "http://127.0.0.1:11434/api/chat");
+    assert_eq!(key, None);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn interactive_profile_never_rebinds_orphaned_keys_or_model_defaults() {
+    let _lock = lock_environment();
+    let directory = TempDir::new();
+    let paths = settings_paths(&directory);
+    let attempt = || {
+        add_profile::run(&paths,&mut &b"fixture-unbound\nopenai-responses\nhttps://example.invalid/v1/responses\ny\n"[..],&mut Vec::new(),&mut Vec::new()).unwrap()
+    };
+    let key = "REJENTT_PROVIDER_FIXTURE_UNBOUND_API_KEY";
+    let _restore = RestoreEnvironmentVariable::remove(key);
+    {
+        let _env = RestoreEnvironmentVariable::set(key, "synthetic");
+        assert_ne!(attempt(), 0);
+        assert!(!paths.provider_profiles.exists());
+    }
+    let config = b"provider = \"fixture-unbound\"\nmodel = \"unchanged\"\n";
+    fs::write(&paths.model, config).unwrap();
+    assert_ne!(attempt(), 0);
+    assert!(!paths.provider_profiles.exists());
+    assert_eq!(fs::read(&paths.model).unwrap(), config);
+}
+
+#[test]
+fn profile_activation_is_exact_reversible_and_does_not_rebind_credentials() {
+    use crate::cli::provider_profiles::{load_provider_profiles, selected_profile};
+    let _lock = lock_environment();
+    let _restore_one = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ONE_API_KEY");
+    let _restore_two = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY");
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    for id in ["fixture-one", "fixture-two"] {
+        let form = format!("{id}\nopenai-responses\nhttps://{id}.invalid/responses\ny\n");
+        assert_eq!(
+            add_profile::run(
+                &paths,
+                &mut form.as_bytes(),
+                &mut Vec::new(),
+                &mut Vec::new()
+            )
+            .unwrap(),
+            0
+        );
+    }
+    let before = fs::read(&paths.provider_profiles).unwrap();
+    let run = |id: &str, enable, form: &str| {
+        let mut output = Vec::new();
+        let result = activation::run(
+            &paths,
+            id.as_ref(),
+            enable,
+            &mut form.as_bytes(),
+            &mut output,
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert!(!String::from_utf8(output).unwrap().contains(".invalid"));
+        result
+    };
+    assert_ne!(run("fixture-missing", false, "yes\n"), 0);
+    assert_eq!(run("fixture-one", false, "n\n"), 0);
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), before);
+    assert_eq!(run("fixture-one", false, "y\n"), 0);
+    let disabled = fs::read(&paths.provider_profiles).unwrap();
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    assert!(selected_profile(&profiles, "fixture-one", "m").is_err());
+    assert_eq!(
+        selected_profile(&profiles, "fixture-two", "m")
+            .unwrap()
+            .credential_name()
+            .as_deref(),
+        Some("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY")
+    );
+    assert_ne!(
+        run(
+            "fixture-one",
+            true,
+            "https://fixture-two.invalid/responses\ny\n"
+        ),
+        0
+    );
+    assert_eq!(run("fixture-one", false, ""), 0);
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), disabled);
+    assert_eq!(
+        run(
+            "fixture-one",
+            true,
+            "https://fixture-one.invalid/responses\ny\n"
+        ),
+        0
+    );
+    assert_eq!(fs::read(&paths.provider_profiles).unwrap(), before);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
+}
+
+#[test]
+fn profile_disable_preserves_a_confirmed_add_during_its_prompt() {
+    use crate::cli::provider_profiles::load_provider_profiles;
+    let _lock = lock_environment();
+    let _restore_one = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_ONE_API_KEY");
+    let _restore_two = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_FIXTURE_TWO_API_KEY");
+
+    struct ConfirmAfter<F> {
+        other_setup: Option<F>,
+        response: &'static [u8],
+    }
+
+    impl<F: FnOnce()> std::io::Read for ConfirmAfter<F> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !buf.is_empty() {
+                if let Some(other_setup) = self.other_setup.take() {
+                    other_setup();
+                }
+            }
+            std::io::Read::read(&mut self.response, buf)
+        }
+    }
+
+    let directory = crate::test_support::TempDir::new();
+    let paths = settings_paths(&directory);
+    let add = |id: &str| {
+        let form = format!("{id}\nopenai-responses\nhttps://{id}.invalid/responses\ny\n");
+        assert_eq!(
+            add_profile::run(
+                &paths,
+                &mut form.as_bytes(),
+                &mut Vec::new(),
+                &mut Vec::new(),
+            )
+            .unwrap(),
+            0
+        );
+    };
+    add("fixture-one");
+    let mut input = ConfirmAfter {
+        other_setup: Some(|| add("fixture-two")),
+        response: b"y\n",
+    };
+
+    assert_eq!(
+        activation::run(
+            &paths,
+            "fixture-one".as_ref(),
+            false,
+            &mut input,
+            &mut Vec::new(),
+            &mut Vec::new(),
+        )
+        .unwrap(),
+        0
+    );
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    let states: Vec<_> = profiles
+        .iter()
+        .map(|p| (p.id.as_str(), p.enabled))
+        .collect();
+    assert_eq!(states, [("fixture-one", false), ("fixture-two", true)]);
+    assert!(!paths.credentials.exists() && !paths.model.exists());
 }

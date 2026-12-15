@@ -308,6 +308,8 @@ pub(super) fn parse_usd_micro(value: &str) -> Option<u64> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SetupMode {
     Configure,
+    AddProfile,
+    Activation(bool),
     Status,
     Reset,
     SavedKey(super::saved_key::Change),

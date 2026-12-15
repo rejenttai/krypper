@@ -58,6 +58,14 @@ jobs:
       - name: Test Rust targets
         if: runner.os != 'Windows'
         run: cargo test --all-targets --locked
+      - name: Test connected provider profile settings on Windows
+        if: runner.os == 'Windows'
+        timeout-minutes: 5
+        run: >-
+          cargo test --locked --lib --
+          cli::setup::tests::interactive_profile_requires_explicit_scope_and_preserves_existing_routes
+          cli::setup::tests::profile_activation_is_exact_reversible_and_does_not_rebind_credentials
+          cli::setup::tests::profile_disable_preserves_a_confirmed_add_during_its_prompt
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Preserve the default Linux CLI before enabling the TUI
