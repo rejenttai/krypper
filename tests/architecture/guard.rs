@@ -411,11 +411,12 @@ fn resolve_module(
         } else {
             file_path.parent()?
         };
+        let file_path = base.join(value.value());
+        // A file selected by `#[path]` resolves children beside itself.
+        let module_dir = file_path.parent()?.to_path_buf();
         return Some(ResolvedModule {
-            file_path: base.join(value.value()),
-            // Rust treats a file selected by `#[path]` like a `mod.rs` file.
-            // Its child modules therefore resolve beside that selected file.
-            module_dir: base.to_path_buf(),
+            file_path,
+            module_dir,
         });
     }
     let name = ident_name(&module.ident);
@@ -3750,27 +3751,31 @@ fn root_path_starts_with_brain(segments: &[String]) -> bool {
 }
 
 fn impl_item_is_test_only(item: &syn::ImplItem) -> bool {
-    let attributes = match item {
+    item_is_test_only(impl_item_attrs(item))
+}
+
+fn impl_item_attrs(item: &syn::ImplItem) -> &[Attribute] {
+    match item {
         syn::ImplItem::Const(item) => &item.attrs,
         syn::ImplItem::Fn(item) => &item.attrs,
         syn::ImplItem::Type(item) => &item.attrs,
         syn::ImplItem::Macro(item) => &item.attrs,
-        syn::ImplItem::Verbatim(_) => return false,
-        _ => return false,
-    };
-    item_is_test_only(attributes)
+        _ => &[],
+    }
 }
 
 fn trait_item_is_test_only(item: &syn::TraitItem) -> bool {
-    let attributes = match item {
+    item_is_test_only(trait_item_attrs(item))
+}
+
+fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
+    match item {
         syn::TraitItem::Const(item) => &item.attrs,
         syn::TraitItem::Fn(item) => &item.attrs,
         syn::TraitItem::Type(item) => &item.attrs,
         syn::TraitItem::Macro(item) => &item.attrs,
-        syn::TraitItem::Verbatim(_) => return false,
-        _ => return false,
-    };
-    item_is_test_only(attributes)
+        _ => &[],
+    }
 }
 
 const PRELUDE_MACROS: &[&str] = &[
@@ -4130,16 +4135,16 @@ fn inspected_macro_imports(
     inspected_macro_imports_with_glob_policy(items, file_path, violations, true)
 }
 
-pub(super) fn inspected_macro_imports_for_dependency_scan(
-    items: &[Item],
+pub(super) fn inspected_macro_imports_for_dependency_scan<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
     file_path: &Path,
     violations: &mut Vec<String>,
 ) -> HashSet<String> {
     inspected_macro_imports_with_glob_policy(items, file_path, violations, false)
 }
 
-fn inspected_macro_imports_with_glob_policy(
-    items: &[Item],
+fn inspected_macro_imports_with_glob_policy<'a>(
+    items: impl IntoIterator<Item = &'a Item>,
     file_path: &Path,
     violations: &mut Vec<String>,
     fail_closed_on_glob: bool,
