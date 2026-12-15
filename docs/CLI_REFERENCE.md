@@ -1188,7 +1188,8 @@ reports that an activation change is visible but directory synchronization
 failed on Unix, retry the same enable or disable command to confirm durability.
 Guided add, enable, and disable are unavailable on Windows because durable
 replacement of the profile store is not verified there. These commands stop
-before prompting or writing. Reading and selecting existing profiles is unchanged.
+before prompting or writing. Existing profiles remain inspectable. On Windows,
+as on other platforms, selecting an API-key profile requires HTTPS.
 If adding a profile saved an enabled profile but failed to synchronize its
 directory, use `rejentt setup --enable-profile ID` to confirm durability without
 adding the profile again. Before using an older Rejentt binary to reset shared

@@ -7,8 +7,8 @@ use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRe
 use crate::cli::settings::{
     credential_recovery_checkpoint, credential_setup_retry_exists, load_credentials_for_browse,
     provider_profile_epoch, recover_confirmed_credentials, save_direct_credentials,
-    sync_provider_profile_directory, sync_provider_settings_entry, CredentialRecoveryOutcome,
-    CredentialStoreError,
+    sync_provider_profile_directory, sync_provider_settings_entry, ConfirmedCredentialRecovery,
+    CredentialRecoveryOutcome, CredentialStoreError,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -147,8 +147,18 @@ impl Change {
         path: &Path,
         checkpoint: crate::cli::settings::CredentialRecoveryCheckpoint,
         load_store: bool,
+        sync_settings_ancestors: impl FnOnce(&UserSettingsPaths) -> io::Result<()>,
         sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> Result<(CredentialRecoveryOutcome, Option<CredentialStore>), String> {
+    ) -> Result<ConfirmedCredentialRecovery, String> {
+        // The caller holds the provider settings lock and has established
+        // that a store or recovery lock exists. Sync before retiring a journal
+        // so an ancestor-sync failure keeps the pending transaction retryable.
+        sync_settings_ancestors(paths).map_err(|cause| {
+            format!(
+                "could not synchronize the settings directory entry: {}; retry recovery",
+                cause.kind()
+            )
+        })?;
         let recovery =
             recover_confirmed_credentials(path, checkpoint, load_store).map_err(|cause| {
                 format!("{cause}; retry recovery if the pending change is different")
@@ -213,9 +223,10 @@ impl Change {
             &path,
             checkpoint,
             false,
+            sync_provider_settings_entry,
             sync_provider_profile_directory,
         ) {
-            Ok((outcome, _)) => outcome,
+            Ok(recovery) => recovery.outcome,
             Err(cause) => return usage_error(error, Some("setup"), &cause),
         };
         match outcome {
@@ -286,14 +297,27 @@ impl Change {
                     &path,
                     checkpoint,
                     true,
+                    sync_provider_settings_entry,
                     sync_provider_profile_directory,
                 ) {
-                    Ok((CredentialRecoveryOutcome::LegacyMigrationRolledBack, _)) => {
-                        return usage_error(error, Some("setup"), LEGACY_ROLLBACK_GUIDANCE);
-                    }
-                    Ok((_, value)) => {
-                        recovered = true;
-                        value.unwrap_or_else(CredentialStore::empty)
+                    Ok(recovery) => {
+                        if recovery.outcome == CredentialRecoveryOutcome::LegacyMigrationRolledBack
+                        {
+                            return usage_error(error, Some("setup"), LEGACY_ROLLBACK_GUIDANCE);
+                        }
+                        match recovery.reloaded_store {
+                            Ok(value) => {
+                                recovered = true;
+                                value.unwrap_or_else(CredentialStore::empty)
+                            }
+                            Err(cause) => {
+                                return usage_error(
+                                    error,
+                                    Some("setup"),
+                                    &format!("Credential store recovery completed, but reloading credentials failed: {cause}. No key edit was made. Resolve the reload error before retrying the key edit."),
+                                );
+                            }
+                        }
                     }
                     Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
                 }
@@ -626,23 +650,44 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
     )
     .unwrap();
     let _guard = lock_provider_settings(&paths).unwrap();
+    let interrupted = Change::finish_recovery(
+        &paths,
+        &path,
+        credential_recovery_checkpoint(&path).unwrap(),
+        false,
+        |_| Err(io::Error::other("fixture settings ancestor sync failure")),
+        |_| panic!("must stop before the isolated parent sync"),
+    );
+    assert!(interrupted
+        .err()
+        .unwrap()
+        .contains("settings directory entry"));
+    assert!(journal.exists());
+
     let mut attempts = 0;
     for fail in [true, false] {
         let checkpoint = credential_recovery_checkpoint(&path).unwrap();
-        let result = Change::finish_recovery(&paths, &path, checkpoint, false, |configuration| {
-            assert_eq!(configuration, paths.model);
-            assert!(!journal.exists());
-            attempts += 1;
-            if fail {
-                Err(io::Error::other("fixture parent sync failure"))
-            } else {
-                sync_provider_profile_directory(configuration)
-            }
-        });
+        let result = Change::finish_recovery(
+            &paths,
+            &path,
+            checkpoint,
+            false,
+            sync_provider_settings_entry,
+            |configuration| {
+                assert_eq!(configuration, paths.model);
+                assert!(!journal.exists());
+                attempts += 1;
+                if fail {
+                    Err(io::Error::other("fixture parent sync failure"))
+                } else {
+                    sync_provider_profile_directory(configuration)
+                }
+            },
+        );
         if fail {
             assert!(result.err().unwrap().contains("configuration directory"));
         } else {
-            assert!(result.unwrap().1.is_none());
+            assert!(result.unwrap().reloaded_store.unwrap().is_none());
         }
     }
     assert_eq!(attempts, 2);

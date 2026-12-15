@@ -2408,3 +2408,70 @@ fn settings_recovery_syncs_only_until_the_credential_result_is_durable() {
     assert_eq!(reset.calls.get(), 2);
     assert!(!journal.exists() && !path.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn completed_recovery_remains_reportable_when_the_vault_locks_on_reload() {
+    struct LockOnReload {
+        inner: TestKeyStore,
+        reads: Mutex<usize>,
+    }
+
+    impl MasterKeyStore for LockOnReload {
+        fn store(&self, reference: &str, key: &[u8]) -> Result<(), VaultError> {
+            self.inner.store(reference, key)
+        }
+
+        fn retrieve(&self, reference: &str) -> Result<SecretBytes, VaultError> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            if *reads == 2 {
+                Err(VaultError::Unavailable)
+            } else {
+                self.inner.retrieve(reference)
+            }
+        }
+
+        fn delete(&self, reference: &str) -> Result<(), VaultError> {
+            self.inner.delete(reference)
+        }
+    }
+
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let keys = LockOnReload {
+        inner: TestKeyStore::default(),
+        reads: Mutex::new(0),
+    };
+    let mut store = credentials_with_secret("synthetic-key");
+    save_credentials_using(
+        &path,
+        &mut store,
+        &keys.inner,
+        &PrivateCredentialFileWriter,
+        false,
+    )
+    .unwrap();
+    let journal = credential_journal_path(&path);
+    let transaction = CredentialTransaction {
+        version: CREDENTIAL_TRANSACTION_VERSION,
+        old_key_reference: None,
+        new_key_reference: store.key_reference.clone(),
+    };
+    write_credential_journal(&path, &transaction, &PrivateCredentialFileWriter).unwrap();
+    let before = fs::read(&path).unwrap();
+    let checkpoint = credential_recovery_checkpoint(&path).unwrap();
+    let recovery = recover_confirmed_credentials_using(&path, checkpoint, true, &keys).unwrap();
+    assert!(matches!(
+        recovery.outcome,
+        CredentialRecoveryOutcome::Completed
+    ));
+    assert!(matches!(
+        recovery.reloaded_store,
+        Err(CredentialStoreError::VaultUnavailable)
+    ));
+    assert_eq!(*keys.reads.lock().unwrap(), 2);
+    assert_eq!(keys.inner.key_count(), 1);
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
+}

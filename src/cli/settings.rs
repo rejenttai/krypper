@@ -610,18 +610,32 @@ fn same_recovery_journal(
     }
 }
 
+pub(super) struct ConfirmedCredentialRecovery {
+    pub(super) outcome: CredentialRecoveryOutcome,
+    pub(super) reloaded_store: Result<Option<CredentialStore>, CredentialStoreError>,
+}
+
 pub(super) fn recover_confirmed_credentials(
     path: &Path,
     expected: CredentialRecoveryCheckpoint,
     load_store: bool,
-) -> Result<(CredentialRecoveryOutcome, Option<CredentialStore>), CredentialStoreError> {
+) -> Result<ConfirmedCredentialRecovery, CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
+    recover_confirmed_credentials_using(path, expected, load_store, &*key_store)
+}
+
+fn recover_confirmed_credentials_using(
+    path: &Path,
+    expected: CredentialRecoveryCheckpoint,
+    load_store: bool,
+    key_store: &dyn MasterKeyStore,
+) -> Result<ConfirmedCredentialRecovery, CredentialStoreError> {
     let writer = &PrivateCredentialFileWriter;
     let _lock = CredentialFileLock::acquire(path)?;
     if !same_recovery_journal(path, expected)? {
         return Err(CredentialStoreError::StaleStore(path.to_owned()));
     }
-    let mut outcome = recover_settings_credential(path, &*key_store, writer)?;
+    let mut outcome = recover_settings_credential(path, key_store, writer)?;
     if !load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
         // A sync-only retry cannot infer a rollback from an absent journal.
         // Inspect only the document format, without loading any vault key.
@@ -634,12 +648,16 @@ pub(super) fn recover_confirmed_credentials(
     }
     // A rolled-back migration intentionally leaves the plaintext document in
     // place. Report recovery without reopening that document for a key edit.
-    let store = if load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
-        load_credentials_unlocked(path, &*key_store, open_private_file)?
-    } else {
-        None
-    };
-    Ok((outcome, store))
+    let reloaded_store =
+        if load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
+            load_credentials_unlocked(path, key_store, open_private_file)
+        } else {
+            Ok(None)
+        };
+    Ok(ConfirmedCredentialRecovery {
+        outcome,
+        reloaded_store,
+    })
 }
 
 fn recover_settings_credential(
