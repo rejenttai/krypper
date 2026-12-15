@@ -7,16 +7,32 @@ use super::super::provider_profiles::{
 use super::super::settings::{save_credentials, CredentialStore};
 use super::super::task::run_task_with_options;
 use super::{
-    mock_server, read_request, redirecting_mock_server, request_header, request_json, task_args,
-    MockResponse, RestoreEnvironmentVariable, TempDir,
+    read_request, request_header, request_json, task_args, MockResponse,
+    RestoreEnvironmentVariable, TempDir,
 };
 use crate::agent_loop::WorkspaceAction;
+use crate::http_tls::test_fixtures::{fixture_response, serve_https, trust_loopback_fixture};
 use crate::test_support::lock_environment;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Cursor;
 use std::net::SocketAddr;
+
+fn https_mock(responses: Vec<MockResponse>) -> (SocketAddr, std::thread::JoinHandle<Vec<Vec<u8>>>) {
+    serve_https(
+        responses
+            .into_iter()
+            .map(|response| {
+                fixture_response(
+                    response.status,
+                    "Content-Type: application/json\r\n",
+                    &response.body,
+                )
+            })
+            .collect(),
+    )
+}
 
 fn profile_tool_response(name: &str, arguments: Value) -> String {
     json!({
@@ -45,7 +61,8 @@ fn task_cli_uses_per_user_profiles_env_precedence_and_no_config_selection() {
     let _restore_api_key = RestoreEnvironmentVariable::remove("REJENTT_PROVIDER_MOCK_API_KEY");
     let _restore_config = RestoreEnvironmentVariable::remove("REJENTT_CONFIG");
 
-    let (endpoint, server) = mock_server(vec![
+    let _trust = trust_loopback_fixture();
+    let (endpoint, server) = https_mock(vec![
         MockResponse {
             status: 200,
             body: profile_tool_response("complete_task", json!({"result":"profile complete"})),
@@ -63,7 +80,7 @@ fn task_cli_uses_per_user_profiles_env_precedence_and_no_config_selection() {
             label: "Mock compatible server".to_owned(),
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
-            endpoint: format!("http://{endpoint}/v1/chat/completions"),
+            endpoint: format!("https://{endpoint}/v1/chat/completions"),
             credential_ref: Some("profile:mock:api-key".to_owned()),
         },
     )
@@ -281,7 +298,8 @@ fn replacing_a_profile_does_not_change_an_in_flight_source_snapshot() {
         "REJENTT_PROVIDER_SNAPSHOT_API_KEY",
         "snapshot-key-before-reload",
     );
-    let (endpoint, server) = mock_server(vec![MockResponse {
+    let _trust = trust_loopback_fixture();
+    let (endpoint, server) = https_mock(vec![MockResponse {
         status: 200,
         body: profile_tool_response("complete_task", json!({"result":"snapshot complete"})),
     }]);
@@ -291,7 +309,7 @@ fn replacing_a_profile_does_not_change_an_in_flight_source_snapshot() {
         label: "Snapshot test".to_owned(),
         enabled: true,
         protocol: ProfileProtocol::OpenAiCompatibleChat,
-        endpoint: format!("http://{endpoint}/v1/chat/completions"),
+        endpoint: format!("https://{endpoint}/v1/chat/completions"),
         credential_ref: Some("profile:snapshot:api-key".to_owned()),
     };
     add_profile(&profile_path, profile.clone()).expect("save initial profile");
@@ -344,7 +362,14 @@ fn profile_credentials_are_not_forwarded_across_a_redirect() {
         RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", &config_home_value);
     let _restore_api_key =
         RestoreEnvironmentVariable::set("REJENTT_PROVIDER_REDIRECT_API_KEY", "redirect-key");
-    let (endpoint_address, redirect_target, server) = redirecting_mock_server();
+    let _trust = trust_loopback_fixture();
+    let redirect_target = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    redirect_target.set_nonblocking(true).unwrap();
+    let location = format!(
+        "Location: https://{}/capture\r\n",
+        redirect_target.local_addr().unwrap()
+    );
+    let (endpoint_address, server) = serve_https(vec![fixture_response(302, &location, "")]);
     let profile_path = config_home.path().join("rejentt/provider-profiles.json");
     add_profile(
         &profile_path,
@@ -353,7 +378,7 @@ fn profile_credentials_are_not_forwarded_across_a_redirect() {
             label: "Redirect test".to_owned(),
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
-            endpoint: format!("http://{endpoint_address}/v1/chat/completions"),
+            endpoint: format!("https://{endpoint_address}/v1/chat/completions"),
             credential_ref: Some("profile:redirect:api-key".to_owned()),
         },
     )
@@ -369,7 +394,9 @@ fn profile_credentials_are_not_forwarded_across_a_redirect() {
     .expect("profile creates a source");
     source.choose_action("do not leak the credential", &[]);
 
-    let first_request = server.join().expect("join redirect source server");
+    let mut requests = server.join().expect("join redirect source server");
+    assert_eq!(requests.len(), 1);
+    let first_request = requests.remove(0);
     assert_eq!(
         request_header(&first_request, "Authorization").as_deref(),
         Some("Bearer redirect-key")

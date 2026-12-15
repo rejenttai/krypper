@@ -88,3 +88,22 @@ fn rejected_endpoint_produces_no_request_and_no_credential() {
         Err(error) => panic!("unexpected mock server error: {error}"),
     }
 }
+
+#[test]
+fn authenticated_custom_profile_transport_rejects_loopback_http_before_sending() {
+    use crate::brain::{
+        model_agent, post_profile_with_bearer, validate_profile_endpoint, ModelError,
+    };
+
+    let endpoint = "http://127.0.0.1:1/v1/chat/completions";
+    assert!(validate_profile_endpoint(endpoint, false).is_ok());
+    assert!(matches!(
+        validate_profile_endpoint(endpoint, true),
+        Err(ModelError::InvalidEndpoint)
+    ));
+    assert!(matches!(
+        post_profile_with_bearer(&model_agent(), endpoint, "synthetic-key", b"{}"),
+        Err(ModelError::InvalidEndpoint)
+    ));
+    assert!(validate_profile_endpoint("HTTPS://127.0.0.1:8080/v1", true).is_ok());
+}
