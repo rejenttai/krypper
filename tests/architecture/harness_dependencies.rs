@@ -108,3 +108,36 @@ fn harness_guard_fails_closed_on_conditional_path_modules() {
         "conditional module paths must fail closed: {violations:?}"
     );
 }
+
+#[test]
+fn harness_guard_fails_closed_on_inline_path_modules() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src/harness");
+    let default_module_directory = source_directory.join("inline");
+    fs::create_dir_all(&default_module_directory).unwrap();
+    let root = source_directory.join("mod.rs");
+    fs::write(
+        &root,
+        r#"#[path = "inline_alternate.rs"] mod inline { mod child; }"#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("inline_alternate.rs"),
+        "pub fn safe() {}",
+    )
+    .unwrap();
+    fs::write(
+        default_module_directory.join("child.rs"),
+        "pub fn safe() {}",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&root);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("inline path")),
+        "inline module paths must fail closed: {violations:?}"
+    );
+}

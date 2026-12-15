@@ -1,5 +1,6 @@
 use super::{
-    ident_name, item_attrs, item_is_test_only, module_directory, path_is_ident, resolve_module,
+    ident_name, item_attrs, item_is_test_only, module_directory, module_has_path_attribute,
+    path_is_ident, resolve_module,
 };
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::HashSet;
@@ -151,9 +152,17 @@ fn collect_layer_module_items(
         let Item::Mod(module) = item else {
             continue;
         };
-        if module.attrs.iter().any(attribute_has_conditional_path) {
+        let has_conditional_path = module.attrs.iter().any(attribute_has_conditional_path);
+        let has_unresolved_inline_path =
+            module.content.is_some() && module_has_path_attribute(&module.attrs);
+        if has_conditional_path || has_unresolved_inline_path {
+            let path_kind = if has_conditional_path {
+                "conditional path"
+            } else {
+                "inline path"
+            };
             collection.violations.push(format!(
-                "{}: unable to inspect conditional path for production {} module `{}`",
+                "{}: unable to inspect {path_kind} for production {} module `{}`",
                 context.file_path.display(),
                 collection.boundary.name,
                 module.ident
