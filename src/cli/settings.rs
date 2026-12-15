@@ -92,6 +92,7 @@ pub(super) enum CredentialStoreError {
         rollback: &'static str,
     },
     JournalWrite(PathBuf, PrivateFileWriteError),
+    DocumentWrite(PrivateFileWriteError),
     StaleStore(PathBuf),
 }
 
@@ -253,6 +254,7 @@ impl fmt::Display for CredentialStoreError {
                 "credential storage at '{}' has an interrupted update; retry `rejentt setup` when the system credential vault is available",
                 path.display()
             ),
+            Self::DocumentWrite(cause) => write!(formatter, "credential document write failed: {cause}"),
             Self::StaleStore(path) => write!(
                 formatter,
                 "credential store '{}' changed during this operation; reload settings and retry",
@@ -265,7 +267,7 @@ impl fmt::Display for CredentialStoreError {
 impl std::error::Error for CredentialStoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::JournalWrite(_, cause) => Some(cause),
+            Self::JournalWrite(_, cause) | Self::DocumentWrite(cause) => Some(cause),
             Self::Permissions(cause) => Some(cause),
             _ => None,
         }
@@ -526,16 +528,28 @@ pub(super) fn load_credentials(
 /// Interactive setup is a recovery retry, even when the journal unlink is
 /// already visible. Ordinary routing and read-only status do not do this.
 pub(super) fn load_credentials_for_setup(
+    paths: &UserSettingsPaths,
     path: &Path,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
-    load_credentials_for_setup_using(path, &*key_store, &PrivateCredentialFileWriter)
+    load_credentials_for_setup_using(path, &*key_store, &PrivateCredentialFileWriter, || {
+        if path == paths.nvidia_nim_credentials() {
+            sync_provider_settings_entry(paths).map_err(|cause| {
+                CredentialStoreError::io(SettingsIoAction::SyncParent, &paths.model, cause)
+            })?;
+            sync_provider_profile_directory(&paths.model).map_err(|cause| {
+                CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
+            })?;
+        }
+        Ok(())
+    })
 }
 
 fn load_credentials_for_setup_using(
     path: &Path,
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
+    before_recovery: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     if !cfg!(unix) {
         return load_credentials_using(path, key_store, open_private_file, writer);
@@ -544,6 +558,7 @@ fn load_credentials_for_setup_using(
         return Ok(None);
     }
     let _lock = CredentialFileLock::acquire(path)?;
+    before_recovery()?;
     recover_and_load_settings_credential(path, key_store, writer)
 }
 
@@ -984,7 +999,7 @@ pub(super) fn save_credentials(
 pub(super) fn save_direct_credentials(
     path: &Path,
     credentials: &mut CredentialStore,
-    sync_parent_before_rotation: impl FnOnce() -> io::Result<()>,
+    sync_parent_before_mutation: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
     save_credentials_with_precommit(
@@ -994,7 +1009,7 @@ pub(super) fn save_direct_credentials(
         &PrivateCredentialFileWriter,
         CredentialWriteMode::Direct,
         || {
-            sync_parent_before_rotation().map_err(|cause| {
+            sync_parent_before_mutation().map_err(|cause| {
                 CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
             })
         },
@@ -1097,7 +1112,7 @@ fn save_credentials_with_precommit(
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
     mode: CredentialWriteMode,
-    before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
+    before_mutation: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<(), CredentialStoreError> {
     let _lock = CredentialFileLock::acquire(path)?;
     let allow_legacy_replacement = match mode {
@@ -1156,6 +1171,9 @@ fn save_credentials_with_precommit(
     };
 
     if credentials.is_empty() {
+        if matches!(mode, CredentialWriteMode::Direct) {
+            before_mutation()?;
+        }
         remove_credentials_unlocked(path, old_key_reference, key_store, writer)?;
         credentials.key_reference = None;
         return Ok(());
@@ -1176,7 +1194,7 @@ fn save_credentials_with_precommit(
         old_key_reference: old_key_reference.clone(),
         new_key_reference: Some(new_key_reference.clone()),
     };
-    before_rotation()?;
+    before_mutation()?;
     write_credential_journal(path, &journal, writer)?;
 
     if key_store
@@ -1226,7 +1244,16 @@ fn save_credentials_with_precommit(
             recover_credential_transaction(path, key_store, open_private_file, writer)
                 .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
         }
-        Err(PrivateFileWriteError::BeforeCommit { .. }) => {
+        Err(cause @ PrivateFileWriteError::BeforeCommit { .. }) => {
+            if matches!(mode, CredentialWriteMode::Direct) {
+                return Err(credential_save_error_after_rollback(
+                    path,
+                    key_store,
+                    writer,
+                    "credential document write",
+                    CredentialStoreError::DocumentWrite(cause),
+                ));
+            }
             recover_credential_transaction(path, key_store, open_private_file, writer)?;
             Err(CredentialStoreError::TransactionInterrupted(
                 path.to_owned(),
@@ -1258,6 +1285,7 @@ fn credential_error_category(error: &CredentialStoreError) -> &'static str {
         SecureRandomUnavailable => "secure random source unavailable",
         AuthenticationFailed(_) => "credential authentication",
         JournalWrite(_, _) => "journal write",
+        DocumentWrite(_) => "document write",
         TransactionInterrupted(_) | SaveRollbackInterrupted { .. } => {
             "interrupted credential transaction"
         }

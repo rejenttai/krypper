@@ -5,10 +5,10 @@ use super::{
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
 use crate::cli::settings::{
-    credential_recovery_checkpoint, credential_setup_retry_exists, load_credentials_for_browse,
-    provider_profile_epoch, recover_confirmed_credentials, save_direct_credentials,
-    sync_provider_profile_directory, sync_provider_settings_entry, ConfirmedCredentialRecovery,
-    CredentialRecoveryOutcome, CredentialStoreError,
+    advance_provider_profile_epoch, credential_recovery_checkpoint, credential_setup_retry_exists,
+    load_credentials_for_browse, provider_profile_epoch, recover_confirmed_credentials,
+    save_direct_credentials, sync_provider_profile_directory, sync_provider_settings_entry,
+    ConfirmedCredentialRecovery, CredentialRecoveryOutcome, CredentialStoreError,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -29,7 +29,6 @@ fn persist_key_change(
     mut sync_config_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
     let isolated = path == paths.nvidia_nim_credentials().as_path();
-    let removes_last_key = store.is_empty();
     save_direct_credentials(path, store, || {
         // Runs under the credential lock, after the isolated directory exists
         // and before either the journal or vault key can be stored.
@@ -45,14 +44,7 @@ fn persist_key_change(
             format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
         }
         _ => cause.to_string(),
-    })?;
-    if isolated && removes_last_key {
-        // Last-key removal does not invoke the rotation hook.
-        sync_config_directory(&paths.model).map_err(|cause| {
-            format!("isolated credential change is visible, but the configuration directory could not be synchronized: {cause}")
-        })?;
-    }
-    Ok(())
+    })
 }
 
 // No store directory means there is nothing to sync and nothing to create.
@@ -436,6 +428,11 @@ impl Change {
                     cause.kind()
                 ),
             );
+        }
+        // Persist a new generation before changing credentials. It survives the
+        // last-key unlink, so an absent store cannot validate an older prompt.
+        if let Err(cause) = advance_provider_profile_epoch(paths) {
+            return usage_error(error, Some("setup"), &cause.to_string());
         }
         if let Err(cause) =
             persist_key_change(paths, &path, &mut store, sync_provider_profile_directory)
@@ -970,4 +967,105 @@ fn direct_key_edits_report_recovery_before_noop_removal_or_hidden_input_error() 
         }
         assert!(!journal.exists() && !paths.credentials.exists() && !paths.model.exists());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn same_build_removal_invalidates_an_older_absent_store_prompt() {
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let save = Change::resolve("openai", false).unwrap();
+    let remove = Change::resolve("openai", true).unwrap();
+    let mut output = Vec::new();
+    let mut error = Vec::new();
+
+    let status = save
+        .run(&paths, &mut &b"y\n"[..], &mut output, &mut error, |_, _| {
+            assert!(provider_profile_epoch(&paths).unwrap().is_none());
+            assert_eq!(
+                save.run(
+                    &paths,
+                    &mut &b"y\n"[..],
+                    &mut io::sink(),
+                    &mut io::sink(),
+                    |_, _| { Ok("synthetic-second-session-key".into()) }
+                )
+                .unwrap(),
+                0
+            );
+            assert_eq!(
+                remove
+                    .run(
+                        &paths,
+                        &mut &b"y\n"[..],
+                        &mut io::sink(),
+                        &mut io::sink(),
+                        |_, _| { panic!("remove must not collect a new key") }
+                    )
+                    .unwrap(),
+                0
+            );
+            assert!(!paths.credentials.exists());
+            assert!(provider_profile_epoch(&paths).unwrap().is_some());
+            Ok("synthetic-stale-first-session-key".into())
+        })
+        .unwrap();
+
+    assert_eq!(status, 2);
+    assert!(String::from_utf8(error)
+        .unwrap()
+        .contains("settings changed during confirmation"));
+    assert!(!paths.credentials.exists());
+    assert!(!paths.model.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn last_isolated_removal_syncs_parent_under_lock_before_changing_the_store() {
+    use crate::cli::settings::save_credentials;
+
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let pending = path.with_file_name("credentials.json.pending");
+    let mut store = CredentialStore::empty();
+    store.insert(NVIDIA_NIM_API_KEY, "synthetic-retained-key".into());
+    save_credentials(&path, &mut store).unwrap();
+    let before = std::fs::read(&path).unwrap();
+    store.remove(NVIDIA_NIM_API_KEY);
+    let mut calls = 0;
+    for fail in [true, false] {
+        let result = persist_key_change(&paths, &path, &mut store, |configuration| {
+            assert_eq!(configuration, paths.model);
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.with_file_name("credentials.json.lock"))
+                .unwrap();
+            assert!(fs2::FileExt::try_lock_exclusive(&lock).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+            assert!(!pending.exists());
+            calls += 1;
+            if fail {
+                Err(io::Error::other("synthetic parent sync failure"))
+            } else {
+                sync_provider_profile_directory(configuration)
+            }
+        });
+        if fail {
+            assert!(result
+                .unwrap_err()
+                .contains("synchronize the parent directory"));
+            let original = load_credentials_for_browse(&path).unwrap().unwrap();
+            assert_eq!(
+                original.get(NVIDIA_NIM_API_KEY),
+                Some("synthetic-retained-key")
+            );
+        } else {
+            result.unwrap();
+            assert!(!path.exists());
+        }
+        assert!(!pending.exists());
+    }
+    assert_eq!(calls, 2);
 }

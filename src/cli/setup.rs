@@ -24,8 +24,9 @@ use status::show_status;
 use super::config::{load_model_defaults, RoutingMode};
 use super::help::{usage_error, write_setup_help};
 use super::settings::{
-    credential_file_or_journal_exists, ensure_shared_credentials_unchanged,
-    load_credentials_for_setup, load_legacy_credentials, lock_provider_settings, save_credentials,
+    advance_provider_profile_epoch, credential_file_or_journal_exists,
+    ensure_shared_credentials_unchanged, load_credentials_for_setup, load_legacy_credentials,
+    lock_provider_settings, provider_profile_epoch, save_credentials,
     save_credentials_after_approved_migration, save_model_configuration,
     save_nvidia_with_approved_migration, user_settings_paths, CredentialStore,
     CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
@@ -161,6 +162,10 @@ fn configure_with_credentials(
     ) -> Result<(), input::SetupInputError>,
 ) -> io::Result<i32> {
     let mut migration_approved = false;
+    let epoch = match provider_profile_epoch(paths) {
+        Ok(epoch) => epoch,
+        Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+    };
     let existing_defaults =
         match load_model_defaults(&paths.model).map_err(|cause| cause.to_string()) {
             Ok(defaults) => defaults,
@@ -173,7 +178,7 @@ fn configure_with_credentials(
         Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
     };
     let initial_shared = if shared_needs_read {
-        load_credentials_for_setup(&paths.credentials)
+        load_credentials_for_setup(paths, &paths.credentials)
     } else {
         Ok(None)
     };
@@ -243,7 +248,7 @@ fn configure_with_credentials(
         .iter()
         .any(|field| field.name == NVIDIA_NIM_API_KEY);
     if !nvidia_nim && !shared_needs_read {
-        match load_credentials_for_setup(&paths.credentials) {
+        match load_credentials_for_setup(paths, &paths.credentials) {
             Ok(None) => {}
             Ok(Some(_)) | Err(CredentialStoreError::LegacyPlaintext(_)) => {
                 return usage_error(
@@ -257,7 +262,7 @@ fn configure_with_credentials(
     }
     let isolated_path = paths.nvidia_nim_credentials();
     let mut isolated = if nvidia_nim {
-        match load_credentials_for_setup(&isolated_path) {
+        match load_credentials_for_setup(paths, &isolated_path) {
             Ok(store) => store,
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }
@@ -337,6 +342,20 @@ fn configure_with_credentials(
             }
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }
+    }
+    match provider_profile_epoch(paths) {
+        Ok(current) if current == epoch => {}
+        Ok(_) => {
+            return usage_error(
+                error,
+                Some("setup"),
+                "settings changed during confirmation; retry setup",
+            )
+        }
+        Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+    }
+    if let Err(cause) = advance_provider_profile_epoch(paths) {
+        return usage_error(error, Some("setup"), &cause.to_string());
     }
     let save_result = match (migration_approved, nvidia_nim) {
         (true, true) => save_nvidia_with_approved_migration(paths, &mut credentials, &mut isolated),

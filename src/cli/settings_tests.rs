@@ -1202,13 +1202,13 @@ fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
         let before = fs::read(&path).unwrap();
         let retry = FailRemovalSync(std::cell::Cell::new(1));
         assert!(matches!(
-            load_credentials_for_setup_using(&path, &keys, &retry),
+            load_credentials_for_setup_using(&path, &keys, &retry, || Ok(())),
             Err(CredentialStoreError::TransactionInterrupted(_))
         ));
         assert_eq!(retry.0.get(), 2);
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(
-            load_credentials_for_setup_using(&path, &keys, &writer)
+            load_credentials_for_setup_using(&path, &keys, &writer, || Ok(()))
                 .unwrap()
                 .unwrap()
                 .get("OPENAI_API_KEY"),
@@ -1220,7 +1220,7 @@ fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
         let absent = directory.path().join("absent").join(CREDENTIALS_FILE);
         let never_used = FailRemovalSync(std::cell::Cell::new(1));
         assert!(
-            load_credentials_for_setup_using(&absent, &keys, &never_used)
+            load_credentials_for_setup_using(&absent, &keys, &never_used, || Ok(()))
                 .unwrap()
                 .is_none()
         );
@@ -1228,13 +1228,15 @@ fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
         assert!(!absent.parent().unwrap().exists());
         drop(CredentialFileLock::acquire(&absent).unwrap());
         assert!(matches!(
-            load_credentials_for_setup_using(&absent, &keys, &never_used),
+            load_credentials_for_setup_using(&absent, &keys, &never_used, || Ok(())),
             Err(CredentialStoreError::TransactionInterrupted(_))
         ));
         assert_eq!(never_used.0.get(), 2);
-        assert!(load_credentials_for_setup_using(&absent, &keys, &writer)
-            .unwrap()
-            .is_none());
+        assert!(
+            load_credentials_for_setup_using(&absent, &keys, &writer, || Ok(()))
+                .unwrap()
+                .is_none()
+        );
         assert!(!absent.exists());
     }
     assert_eq!(keys.key_count(), 1);
@@ -2610,4 +2612,139 @@ fn completed_recovery_remains_reportable_when_the_vault_locks_on_reload() {
     assert_eq!(keys.inner.key_count(), 1);
     assert!(!journal.exists());
     assert_eq!(fs::read(&path).unwrap(), before);
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_replacement_failure_distinguishes_successful_and_failed_rollback() {
+    struct FailWrite {
+        fail_rollback_sync: bool,
+    }
+
+    impl CredentialFileWriter for FailWrite {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            Err(PrivateFileWriteError::before(
+                "synthetic precommit write failure",
+            ))
+        }
+
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            if self.fail_rollback_sync {
+                Err(io::Error::other("synthetic rollback detail"))
+            } else {
+                PrivateCredentialFileWriter.sync_document_directory(path)
+            }
+        }
+    }
+
+    let root = TempDir::new();
+    for remove in [false, true] {
+        for fail_rollback_sync in [false, true] {
+            let path = root
+                .path()
+                .join(format!("{remove}-{fail_rollback_sync}"))
+                .join(CREDENTIALS_FILE);
+            let keys = TestKeyStore::default();
+            let mut store = credentials_with_secret("synthetic-old");
+            if remove {
+                store.insert("ANTHROPIC_API_KEY", "synthetic-retained".into());
+            }
+            save_credentials_using(
+                &path,
+                &mut store,
+                &keys,
+                &PrivateCredentialFileWriter,
+                false,
+            )
+            .unwrap();
+            let document = fs::read(&path).unwrap();
+            if remove {
+                store.remove("OPENAI_API_KEY");
+            } else {
+                store.insert("OPENAI_API_KEY", "synthetic-new".into());
+            }
+            let error = save_credentials_with_precommit(
+                &path,
+                &mut store,
+                &keys,
+                &FailWrite { fail_rollback_sync },
+                CredentialWriteMode::Direct,
+                || Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(fs::read(&path).unwrap(), document);
+            assert_eq!(credential_journal_path(&path).exists(), fail_rollback_sync);
+            if fail_rollback_sync {
+                assert!(matches!(
+                    error,
+                    CredentialStoreError::SaveRollbackInterrupted {
+                        phase: "credential document write",
+                        initiating: "document write",
+                        rollback: "document directory sync",
+                    }
+                ));
+                for form in [error.to_string(), format!("{error:?}")] {
+                    assert!(!form.contains("synthetic"));
+                    assert!(!form.contains(path.to_str().unwrap()));
+                }
+            } else {
+                assert!(matches!(error, CredentialStoreError::DocumentWrite(_)));
+                assert!(error
+                    .to_string()
+                    .contains("synthetic precommit write failure"));
+                assert!(!error.to_string().contains("retry"));
+                assert_eq!(keys.key_count(), 1);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn guided_recovery_failure_leaves_the_pending_store_for_retry() {
+    let root = TempDir::new();
+    let path = root.path().join("nvidia-nim").join(CREDENTIALS_FILE);
+    let keys = TestKeyStore::default();
+    let mut store = CredentialStore::empty();
+    store.insert(NVIDIA_NIM_API_KEY, "synthetic-key".into());
+    let _ = save_credentials_using(
+        &path,
+        &mut store,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false,
+    );
+    let pending = credential_journal_path(&path);
+    let original_journal = fs::read(&pending).unwrap();
+    let original_document = fs::read(&path).unwrap();
+    let result =
+        load_credentials_for_setup_using(&path, &keys, &PrivateCredentialFileWriter, || {
+            let lock = open_private_file(&path.with_file_name(CREDENTIAL_LOCK_FILE)).unwrap();
+            assert!(FileExt::try_lock_exclusive(&lock).is_err());
+            Err(CredentialStoreError::io(
+                SettingsIoAction::SyncParent,
+                &path,
+                io::Error::other("synthetic ancestor sync failure"),
+            ))
+        });
+    assert!(matches!(
+        result,
+        Err(CredentialStoreError::Io {
+            action: SettingsIoAction::SyncParent,
+            ..
+        })
+    ));
+    assert_eq!(fs::read(&pending).unwrap(), original_journal);
+    assert_eq!(fs::read(&path).unwrap(), original_document);
+    assert_eq!(keys.key_count(), 1);
+    let recovered =
+        load_credentials_for_setup_using(&path, &keys, &PrivateCredentialFileWriter, || Ok(()))
+            .unwrap()
+            .unwrap();
+    assert_eq!(recovered.get(NVIDIA_NIM_API_KEY), Some("synthetic-key"));
+    assert!(!pending.exists());
 }
