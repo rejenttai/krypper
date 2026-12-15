@@ -2126,8 +2126,8 @@ fn confirmed_recovery_does_not_apply_a_different_pending_transaction() {
     let journal_path = credential_journal_path(&path);
     let other = fs::read(&journal_path).unwrap();
     assert!(matches!(
-        recover_confirmed_credentials(&path, approved),
-        Err(CredentialStoreError::TransactionInterrupted(_))
+        recover_confirmed_credentials(&path, approved, false),
+        Err(CredentialStoreError::StaleStore(_))
     ));
     assert_eq!(fs::read(&journal_path).unwrap(), other);
     assert!(!path.exists());
@@ -2193,5 +2193,69 @@ fn last_key_removal_and_reset_write_the_durable_journal_version() {
                 .is_none()
         );
         assert_eq!(keys.key_count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_confirmation_rejects_a_replaced_identical_journal() {
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let pending = credential_journal_path(&path);
+    let bytes = br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#;
+    write_private_file(&pending, bytes, "fixture journal").unwrap();
+    let expected = credential_recovery_checkpoint(&path).unwrap();
+    write_private_file(&pending, bytes, "replacement fixture journal").unwrap();
+    assert!(matches!(
+        recover_confirmed_credentials(&path, expected, false),
+        Err(CredentialStoreError::StaleStore(_))
+    ));
+    assert_eq!(fs::read(pending).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_key_write_does_not_recover_a_later_pending_change() {
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let mut store = credentials_with_secret("synthetic-confirmed");
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    let mut later = load_credentials_using(&path, &keys, open_private_file, &writer)
+        .unwrap()
+        .unwrap();
+    later.insert("ANTHROPIC_API_KEY", "synthetic-later".into());
+    assert!(save_credentials_using(
+        &path,
+        &mut later,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+    let pending = credential_journal_path(&path);
+    let journal = fs::read(&pending).unwrap();
+    let document = fs::read(&path).unwrap();
+    for remove in [false, true] {
+        if remove {
+            store.remove("OPENAI_API_KEY");
+        } else {
+            store.insert("OPENAI_API_KEY", "synthetic-replacement".into());
+        }
+        assert!(matches!(
+            save_credentials_with_precommit(
+                &path,
+                &mut store,
+                &keys,
+                &writer,
+                CredentialWriteMode::Direct,
+                || panic!("a newly pending transaction cannot authorize a new write"),
+            ),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(keys.key_count(), 2);
+        assert_eq!(fs::read(&pending).unwrap(), journal);
+        assert_eq!(fs::read(&path).unwrap(), document);
     }
 }

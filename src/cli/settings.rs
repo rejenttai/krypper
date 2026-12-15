@@ -5,6 +5,8 @@ mod offline_process;
 mod permission_mode;
 mod private_files;
 
+pub(super) use credential_transaction::CredentialRecoveryOutcome;
+
 use self::credential_transaction::{
     credential_journal_path, recover_credential_transaction, remove_credentials_unlocked,
     verify_existing_document, write_credential_journal, CredentialTransaction,
@@ -557,27 +559,81 @@ fn load_credentials_for_setup_using(
     recover_and_load_settings_credential(path, key_store, writer)
 }
 
-// Capture only a validated journal identity; never display its vault references.
-pub(super) struct CredentialRecoveryCheckpoint(Option<CredentialTransaction>);
+// Keep the inspected journal file open until confirmation is checked. Atomic
+// replacements then have a different inode, even when their bytes are identical.
+pub(super) struct CredentialRecoveryCheckpoint(Option<(File, CredentialTransaction)>);
 
 pub(super) fn credential_recovery_checkpoint(
     path: &Path,
 ) -> Result<CredentialRecoveryCheckpoint, CredentialStoreError> {
-    credential_transaction::read_credential_journal(path).map(CredentialRecoveryCheckpoint)
+    let mut opened = None;
+    let journal = credential_transaction::read_credential_journal_using(path, |path| {
+        let file = open_private_file(path)?;
+        opened = Some(file.try_clone()?);
+        Ok(file)
+    })?;
+    Ok(CredentialRecoveryCheckpoint(opened.zip(journal)))
+}
+
+fn same_recovery_journal(
+    path: &Path,
+    expected: CredentialRecoveryCheckpoint,
+) -> Result<bool, CredentialStoreError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        match (expected.0, credential_recovery_checkpoint(path)?.0) {
+            (None, None) => Ok(true),
+            (Some((old_file, old)), Some((current_file, current))) if old == current => {
+                let metadata = |file: &File| {
+                    file.metadata().map_err(|cause| {
+                        CredentialStoreError::io(
+                            SettingsIoAction::Inspect,
+                            &credential_journal_path(path),
+                            cause,
+                        )
+                    })
+                };
+                let old = metadata(&old_file)?;
+                let current = metadata(&current_file)?;
+                Ok((old.dev(), old.ino()) == (current.dev(), current.ino()))
+            }
+            _ => Ok(false),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, expected.0);
+        Ok(false)
+    }
 }
 
 pub(super) fn recover_confirmed_credentials(
     path: &Path,
     expected: CredentialRecoveryCheckpoint,
-) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    load_store: bool,
+) -> Result<(CredentialRecoveryOutcome, Option<CredentialStore>), CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
+    let writer = &PrivateCredentialFileWriter;
     let _lock = CredentialFileLock::acquire(path)?;
-    if credential_recovery_checkpoint(path)?.0 != expected.0 {
-        return Err(CredentialStoreError::TransactionInterrupted(
-            path.to_owned(),
-        ));
+    if !same_recovery_journal(path, expected)? {
+        return Err(CredentialStoreError::StaleStore(path.to_owned()));
     }
-    recover_and_load_settings_credential(path, &*key_store, &PrivateCredentialFileWriter)
+    let outcome = credential_transaction::recover_credential_transaction_with_outcome(
+        path,
+        &*key_store,
+        open_private_file,
+        writer,
+    )?;
+    writer
+        .sync_document_directory(path)
+        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    let store = if load_store {
+        load_credentials_unlocked(path, &*key_store, open_private_file)?
+    } else {
+        None
+    };
+    Ok((outcome, store))
 }
 
 fn recover_and_load_settings_credential(
@@ -890,6 +946,21 @@ pub(super) fn save_credentials(
     save_credentials_with_legacy_replacement(path, credentials, false)
 }
 
+pub(super) fn save_direct_credentials(
+    path: &Path,
+    credentials: &mut CredentialStore,
+) -> Result<(), CredentialStoreError> {
+    let key_store = credential_vault::default_master_key_store();
+    save_credentials_with_precommit(
+        path,
+        credentials,
+        &*key_store,
+        &PrivateCredentialFileWriter,
+        CredentialWriteMode::Direct,
+        || Ok(()),
+    )
+}
+
 pub(super) fn save_credentials_after_approved_migration(
     path: &Path,
     credentials: &mut CredentialStore,
@@ -940,7 +1011,7 @@ fn save_nvidia_migration_using(
         isolated,
         &*credential_vault::default_master_key_store(),
         isolated_writer,
-        false,
+        CredentialWriteMode::Normal { allow_legacy_replacement: false },
         || {
             save_credentials_after_approved_migration(&paths.credentials, shared)?;
             migrated = true;
@@ -968,9 +1039,16 @@ fn save_credentials_using(
         credentials,
         key_store,
         writer,
-        allow_legacy_replacement,
+        CredentialWriteMode::Normal {
+            allow_legacy_replacement,
+        },
         || Ok(()),
     )
+}
+
+enum CredentialWriteMode {
+    Normal { allow_legacy_replacement: bool },
+    Direct,
 }
 
 fn save_credentials_with_precommit(
@@ -978,11 +1056,37 @@ fn save_credentials_with_precommit(
     credentials: &mut CredentialStore,
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
-    allow_legacy_replacement: bool,
+    mode: CredentialWriteMode,
     before_rotation: impl FnOnce() -> Result<(), CredentialStoreError>,
 ) -> Result<(), CredentialStoreError> {
     let _lock = CredentialFileLock::acquire(path)?;
-    recover_credential_transaction(path, key_store, open_private_file, writer)?;
+    let allow_legacy_replacement = match mode {
+        CredentialWriteMode::Normal {
+            allow_legacy_replacement,
+        } => {
+            recover_credential_transaction(path, key_store, open_private_file, writer)?;
+            allow_legacy_replacement
+        }
+        CredentialWriteMode::Direct => {
+            let pending = credential_journal_path(path);
+            match fs::symlink_metadata(&pending) {
+                Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+                Err(cause) => {
+                    return Err(CredentialStoreError::io(
+                        SettingsIoAction::Inspect,
+                        &pending,
+                        cause,
+                    ))
+                }
+                Ok(_) => {
+                    return Err(CredentialStoreError::TransactionInterrupted(
+                        path.to_owned(),
+                    ))
+                }
+            }
+            false
+        }
+    };
     let mut existing = inspect_existing_document(path, open_private_file)?;
     verify_existing_document(path, &mut existing, key_store)?;
     let old_key_reference = match existing {

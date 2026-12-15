@@ -1039,7 +1039,20 @@ fn dedicated_saved_key_rejects_locked_store_and_conflicting_rotation() {
             )
             .unwrap();
         assert_ne!(code, 0);
-        assert!(!String::from_utf8_lossy(&error).contains("synthetic-"));
+        let diagnostic = String::from_utf8_lossy(&error);
+        assert!(!diagnostic.contains("synthetic-"));
+        assert!(
+            diagnostic.contains(if locked {
+                "vault is unavailable or locked"
+            } else {
+                "changed during this operation"
+            }),
+            "{diagnostic}"
+        );
+        assert!(!paths
+            .credentials
+            .with_file_name("credentials.json.pending")
+            .exists());
         assert_eq!(fs::read(&paths.credentials).unwrap(), expected);
     }
 }

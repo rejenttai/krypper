@@ -92,6 +92,7 @@ def check_durable_setup_unavailable(binary, work):
     for args, detail in (
         (("--save-key", "openai"), "credential-store"),
         (("--remove-key", "openai"), "credential-store"),
+        (("--recover-key", "openai"), "credential-store"),
         (("--add-profile",), "profile-store"),
         (("--enable-profile", "smoke"), "profile-store"),
         (("--disable-profile", "smoke"), "profile-store"),

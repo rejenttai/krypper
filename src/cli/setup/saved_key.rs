@@ -1,13 +1,14 @@
 //! Change a single built-in credential, never a profile or a model default.
 use super::{
-    input, lock_provider_settings, prompt_yes_no, save_credentials, usage_error, CredentialStore,
-    UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    input, lock_provider_settings, prompt_yes_no, usage_error, CredentialStore, UserSettingsPaths,
+    NVIDIA_NIM_API_KEY,
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
 use crate::cli::settings::{
     credential_recovery_checkpoint, credential_setup_retry_exists, load_credentials_for_browse,
-    provider_profile_epoch, recover_confirmed_credentials, sync_provider_profile_directory,
-    sync_provider_settings_entry, CredentialStoreError,
+    provider_profile_epoch, recover_confirmed_credentials, save_direct_credentials,
+    sync_provider_profile_directory, sync_provider_settings_entry, CredentialRecoveryOutcome,
+    CredentialStoreError,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -21,7 +22,12 @@ fn persist_key_change(
     store: &mut CredentialStore,
     sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    save_credentials(path, store).map_err(|cause| cause.to_string())?;
+    save_direct_credentials(path, store).map_err(|cause| match cause {
+        CredentialStoreError::TransactionInterrupted(_) | CredentialStoreError::JournalWrite(_, _) => {
+            format!("{cause}; run `rejentt setup --recover-key PROVIDER` for the selected store before retrying the key change")
+        }
+        _ => cause.to_string(),
+    })?;
     if path == paths.nvidia_nim_credentials().as_path() {
         // The vault syncs its own directory, not that directory's entry in config.
         // Retry this on every direct change so a failed first sync is not skipped.
@@ -128,11 +134,13 @@ impl Change {
         paths: &UserSettingsPaths,
         path: &Path,
         checkpoint: crate::cli::settings::CredentialRecoveryCheckpoint,
+        load_store: bool,
         sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
-    ) -> Result<Option<CredentialStore>, String> {
-        let store = recover_confirmed_credentials(path, checkpoint).map_err(|cause| {
-            format!("{cause}; retry recovery if the pending change is different")
-        })?;
+    ) -> Result<(CredentialRecoveryOutcome, Option<CredentialStore>), String> {
+        let recovery =
+            recover_confirmed_credentials(path, checkpoint, load_store).map_err(|cause| {
+                format!("{cause}; retry recovery if the pending change is different")
+            })?;
         if path == paths.nvidia_nim_credentials() {
             sync_config_directory(&paths.model).map_err(|cause| {
                 format!(
@@ -141,7 +149,7 @@ impl Change {
                 )
             })?;
         }
-        Ok(store)
+        Ok(recovery)
     }
 
     pub(super) fn recover(
@@ -188,15 +196,26 @@ impl Change {
             Ok(guard) => guard,
             Err(cause) => return usage_error(error, Some("setup"), &cause),
         };
-        if let Err(cause) =
-            Self::finish_recovery(paths, &path, checkpoint, sync_provider_profile_directory)
-        {
-            return usage_error(error, Some("setup"), &cause);
+        let outcome = match Self::finish_recovery(
+            paths,
+            &path,
+            checkpoint,
+            false,
+            sync_provider_profile_directory,
+        ) {
+            Ok((outcome, _)) => outcome,
+            Err(cause) => return usage_error(error, Some("setup"), &cause),
+        };
+        match outcome {
+            CredentialRecoveryOutcome::LegacyMigrationRolledBack => writeln!(
+                output,
+                "Interrupted migration rolled back. Run `rejentt setup` to approve migration before using the plaintext credential store.",
+            )?,
+            CredentialRecoveryOutcome::NoPending | CredentialRecoveryOutcome::Completed => writeln!(
+                output,
+                "Credential store recovery completed. No new key or model default was saved."
+            )?,
         }
-        writeln!(
-            output,
-            "Credential store recovery completed. No new key or model default was saved."
-        )?;
         Ok(0)
     }
 
@@ -247,9 +266,10 @@ impl Change {
                     paths,
                     &path,
                     checkpoint,
+                    true,
                     sync_provider_profile_directory,
                 ) {
-                    Ok(value) => {
+                    Ok((_, value)) => {
                         recovered = true;
                         value.unwrap_or_else(CredentialStore::empty)
                     }
@@ -573,7 +593,7 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
     let mut attempts = 0;
     for fail in [true, false] {
         let checkpoint = credential_recovery_checkpoint(&path).unwrap();
-        let result = Change::finish_recovery(&paths, &path, checkpoint, |configuration| {
+        let result = Change::finish_recovery(&paths, &path, checkpoint, false, |configuration| {
             assert_eq!(configuration, paths.model);
             assert!(!journal.exists());
             attempts += 1;
@@ -586,9 +606,43 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
         if fail {
             assert!(result.err().unwrap().contains("configuration directory"));
         } else {
-            assert!(result.unwrap().is_none());
+            assert!(result.unwrap().1.is_none());
         }
     }
     assert_eq!(attempts, 2);
     assert!(!path.exists() && !paths.credentials.exists() && !paths.model.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recovery_only_reports_legacy_rollback_without_reloading_credentials() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let journal = paths.credentials.with_file_name("credentials.json.pending");
+    let original = br#"{"OPENAI_API_KEY":"synthetic-plaintext"}"#;
+    write_private_file(&paths.credentials, original, "fixture legacy document").unwrap();
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":"11111111-1111-4111-8111-111111111111"}"#,
+        "fixture journal",
+    ).unwrap();
+    let command = Change::resolve("openai", false).unwrap();
+    for pending in [true, false] {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = command
+            .recover(&paths, &mut &b"y\n"[..], &mut out, &mut err)
+            .unwrap();
+        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+        assert!(err.is_empty());
+        let out = String::from_utf8(out).unwrap();
+        assert!(!out.contains("synthetic-plaintext"));
+        if pending {
+            assert!(out.contains("Interrupted migration rolled back."));
+            assert!(out.contains("Run `rejentt setup` to approve migration"));
+        }
+        assert!(!journal.exists());
+        assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
+        assert!(!paths.model.exists());
+    }
 }

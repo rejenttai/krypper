@@ -53,11 +53,12 @@ pub(super) fn write_credential_journal(
         .map_err(|cause| CredentialStoreError::JournalWrite(path.to_owned(), cause))
 }
 
-pub(super) fn read_credential_journal(
+pub(super) fn read_credential_journal_using(
     path: &Path,
+    open_file: impl FnOnce(&Path) -> io::Result<File>,
 ) -> Result<Option<CredentialTransaction>, CredentialStoreError> {
     let journal_path = credential_journal_path(path);
-    let Some(mut bytes) = read_private_bytes(&journal_path, 4096, open_private_file)? else {
+    let Some(mut bytes) = read_private_bytes(&journal_path, 4096, open_file)? else {
         return Ok(None);
     };
     let parsed = serde_json::from_slice::<CredentialTransaction>(&bytes)
@@ -85,8 +86,22 @@ pub(super) fn read_credential_journal(
     Ok(Some(journal))
 }
 
+#[cfg(test)]
+fn read_credential_journal(
+    path: &Path,
+) -> Result<Option<CredentialTransaction>, CredentialStoreError> {
+    read_credential_journal_using(path, open_private_file)
+}
+
 fn valid_key_reference(reference: &str) -> bool {
     uuid::Uuid::parse_str(reference).is_ok_and(|parsed| parsed.to_string() == reference)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::cli) enum CredentialRecoveryOutcome {
+    NoPending,
+    Completed,
+    LegacyMigrationRolledBack,
 }
 
 pub(super) fn recover_credential_transaction(
@@ -95,8 +110,17 @@ pub(super) fn recover_credential_transaction(
     open_file: impl FnOnce(&Path) -> io::Result<File>,
     writer: &dyn CredentialFileWriter,
 ) -> Result<(), CredentialStoreError> {
-    let Some(journal) = read_credential_journal(path)? else {
-        return Ok(());
+    recover_credential_transaction_with_outcome(path, key_store, open_file, writer).map(|_| ())
+}
+
+pub(super) fn recover_credential_transaction_with_outcome(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    open_file: impl FnOnce(&Path) -> io::Result<File>,
+    writer: &dyn CredentialFileWriter,
+) -> Result<CredentialRecoveryOutcome, CredentialStoreError> {
+    let Some(journal) = read_credential_journal_using(path, open_private_file)? else {
+        return Ok(CredentialRecoveryOutcome::NoPending);
     };
     let mut existing = inspect_existing_document(path, open_file)?;
     let active_reference = match &existing {
@@ -111,6 +135,13 @@ pub(super) fn recover_credential_transaction(
     writer
         .sync_document_directory(path)
         .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    let outcome = if journal.new_key_reference.is_some()
+        && matches!(existing, ExistingCredentialDocument::Legacy(_))
+    {
+        CredentialRecoveryOutcome::LegacyMigrationRolledBack
+    } else {
+        CredentialRecoveryOutcome::Completed
+    };
     match journal.new_key_reference.as_deref() {
         Some(new_reference) if active_reference.as_deref() == Some(new_reference) => {
             if let Some(old_reference) = journal.old_key_reference.as_deref() {
@@ -154,7 +185,8 @@ pub(super) fn recover_credential_transaction(
     // even though the credential document and its active key are already durable.
     writer
         .sync_document_directory(path)
-        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    Ok(outcome)
 }
 
 pub(super) fn verify_existing_document(
