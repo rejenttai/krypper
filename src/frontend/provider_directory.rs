@@ -1,5 +1,7 @@
 //! Read-only provider discovery; catalog metadata never defines connections.
 
+pub mod metadata;
+
 use crate::brain::{
     provider_descriptors, AuthFieldRole, DecisionProtocol, ProviderDescriptor, ProviderEndpoint,
 };
@@ -104,6 +106,16 @@ fn is_catalog_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
 }
 
+fn protocol(value: DecisionProtocol) -> ProviderDirectoryProtocol {
+    match value {
+        DecisionProtocol::OllamaChat => ProviderDirectoryProtocol::OllamaChat,
+        DecisionProtocol::GeminiGenerateContent => ProviderDirectoryProtocol::GeminiGenerateContent,
+        DecisionProtocol::Responses => ProviderDirectoryProtocol::Responses,
+        DecisionProtocol::AnthropicMessages => ProviderDirectoryProtocol::AnthropicMessages,
+        DecisionProtocol::CompatibleChat => ProviderDirectoryProtocol::CompatibleChat,
+    }
+}
+
 fn join(
     counts: &BTreeMap<String, usize>,
     trusted: &[ProviderDescriptor],
@@ -111,15 +123,7 @@ fn join(
     let mut entries = BTreeMap::new();
     for descriptor in trusted {
         let id = descriptor.selector.to_owned();
-        let protocol = match descriptor.protocol {
-            DecisionProtocol::OllamaChat => ProviderDirectoryProtocol::OllamaChat,
-            DecisionProtocol::GeminiGenerateContent => {
-                ProviderDirectoryProtocol::GeminiGenerateContent
-            }
-            DecisionProtocol::Responses => ProviderDirectoryProtocol::Responses,
-            DecisionProtocol::AnthropicMessages => ProviderDirectoryProtocol::AnthropicMessages,
-            DecisionProtocol::CompatibleChat => ProviderDirectoryProtocol::CompatibleChat,
-        };
+        let protocol = protocol(descriptor.protocol);
         let connection_methods = match descriptor.endpoint {
             ProviderEndpoint::LocalOllama => vec![ProviderConnectionMethod::LocalRuntime],
             _ if descriptor.auth_field(AuthFieldRole::ApiKey).is_some() => {
