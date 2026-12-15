@@ -5,8 +5,9 @@ use super::model_catalog::{cache_path_for_user_settings, load_catalog, LoadedCat
 use super::model_evidence::records;
 use super::provider_profiles::{load_provider_profiles, selected_profile};
 use super::settings::{
-    effective_credential_value, load_credentials, user_settings_paths, valid_credential,
-    CredentialStore, EffectiveCredentialValue, UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    effective_credential_value, load_credentials, load_credentials_for_browse, user_settings_paths,
+    valid_credential, CredentialStore, EffectiveCredentialValue, UserSettingsPaths,
+    NVIDIA_NIM_API_KEY,
 };
 use super::setup_probe::{
     configuration_revision_for_provider, existing_provider_configuration_revision,
@@ -71,7 +72,13 @@ pub(super) struct RouteResolution {
     pub(super) candidates: Vec<RoutingCandidate>,
 }
 
+// Status must never recover interrupted writes, including when calculating
+// automatic candidates in the separately stored NVIDIA credential namespace.
+type CredentialReader =
+    fn(&std::path::Path) -> Result<Option<CredentialStore>, super::settings::CredentialStoreError>;
+
 struct CandidateBuildOptions<'a> {
+    read_credentials: CredentialReader,
     paths: &'a UserSettingsPaths,
     credentials: &'a CredentialStore,
     evidence_records: &'a [crate::brain::capability_evidence::ProviderEvidenceRecord],
@@ -117,8 +124,14 @@ impl ModelRoutingService {
         if defaults.routing_mode == RoutingMode::Manual {
             return Ok(manual_route(defaults));
         }
-        self.resolve(defaults, false, false)
-            .map(|resolution| resolution.selection)
+        resolve_automatic_route(
+            defaults,
+            &self.paths,
+            false,
+            false,
+            load_credentials_for_browse,
+        )
+        .map(|resolution| resolution.selection)
     }
 
     /// A display-only catalog snapshot. Deliberately avoids evidence stores,
@@ -128,7 +141,6 @@ impl ModelRoutingService {
         &self,
     ) -> std::io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>>
     {
-        use super::settings::load_credentials_for_browse;
         use super::setup_probe::{provider_auth_values, provider_is_configured};
         use std::collections::BTreeMap;
         use zeroize::Zeroize;
@@ -202,7 +214,13 @@ impl ModelRoutingService {
         compatible_only: bool,
         create_revision_key: bool,
     ) -> Result<RouteResolution, ModelRoutingError> {
-        resolve_automatic_route(defaults, &self.paths, compatible_only, create_revision_key)
+        resolve_automatic_route(
+            defaults,
+            &self.paths,
+            compatible_only,
+            create_revision_key,
+            load_credentials,
+        )
     }
 }
 
@@ -219,10 +237,11 @@ fn resolve_automatic_route(
     paths: &UserSettingsPaths,
     compatible_only: bool,
     create_revision_key: bool,
+    read_credentials: CredentialReader,
 ) -> Result<RouteResolution, ModelRoutingError> {
     let catalog = load_catalog(Some(&cache_path_for_user_settings(&paths.model)))
         .map_err(ModelRoutingError::Catalog)?;
-    let credentials = load_credentials(&paths.credentials)
+    let credentials = read_credentials(&paths.credentials)
         .map_err(ModelRoutingError::Credentials)?
         .unwrap_or_else(CredentialStore::empty);
     let evidence_records = records(&paths.model_evidence).map_err(ModelRoutingError::Evidence)?;
@@ -236,6 +255,7 @@ fn resolve_automatic_route(
     let candidates = build_candidates(
         &catalog,
         CandidateBuildOptions {
+            read_credentials,
             paths,
             credentials: &credentials,
             evidence_records: &evidence_records,
@@ -269,7 +289,7 @@ fn provider_readiness_for_default(
     defaults: &ModelDefaults,
 ) -> Result<Option<crate::routing::ProviderReadiness>, ModelRoutingError> {
     let provider = defaults.provider.as_deref().unwrap_or("ollama");
-    let credentials = load_credentials(&paths.credentials)
+    let credentials = load_credentials_for_browse(&paths.credentials)
         .map_err(ModelRoutingError::Credentials)?
         .unwrap_or_else(CredentialStore::empty);
     let Some(descriptor) = crate::brain::provider_descriptor_by_selector(provider) else {
@@ -303,7 +323,7 @@ fn provider_readiness_for_default(
         .iter()
         .any(|field| field.name == NVIDIA_NIM_API_KEY)
     {
-        isolated = nvidia_nim_credentials_for_routing(paths);
+        isolated = nvidia_nim_credentials_for_routing(paths, load_credentials_for_browse);
         &isolated
     } else {
         &credentials
@@ -343,8 +363,11 @@ fn provider_readiness_for_default(
 // Routing/status discovery treats an unreadable optional store as having no
 // saved key, without poisoning other providers. An explicit NVIDIA request
 // still reports the read error if it has no environment override.
-fn nvidia_nim_credentials_for_routing(paths: &UserSettingsPaths) -> CredentialStore {
-    load_credentials(&paths.nvidia_nim_credentials())
+fn nvidia_nim_credentials_for_routing(
+    paths: &UserSettingsPaths,
+    read_credentials: CredentialReader,
+) -> CredentialStore {
+    read_credentials(&paths.nvidia_nim_credentials())
         .ok()
         .flatten()
         .unwrap_or_else(CredentialStore::empty)
@@ -355,6 +378,7 @@ fn build_candidates(
     options: CandidateBuildOptions<'_>,
 ) -> Result<Vec<RoutingCandidate>, ModelRoutingError> {
     let CandidateBuildOptions {
+        read_credentials,
         paths,
         credentials,
         evidence_records,
@@ -387,7 +411,7 @@ fn build_candidates(
             .any(|field| field.name == NVIDIA_NIM_API_KEY)
         {
             if isolated.is_none() {
-                isolated = Some(nvidia_nim_credentials_for_routing(paths));
+                isolated = Some(nvidia_nim_credentials_for_routing(paths, read_credentials));
             }
             isolated.as_ref().expect("isolated credential store loaded")
         } else {
@@ -640,6 +664,7 @@ mod tests {
         evidence_records: &'a [ProviderEvidenceRecord],
     ) -> CandidateBuildOptions<'a> {
         CandidateBuildOptions {
+            read_credentials: load_credentials,
             paths,
             credentials,
             evidence_records,
@@ -652,6 +677,8 @@ mod tests {
 
     #[test]
     fn nvidia_unreadable_store_does_not_block_unrelated_routing_candidates() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let catalog = load_catalog(None).unwrap();
@@ -696,7 +723,7 @@ mod tests {
             decision,
             origin,
             stale,
-        }) = resolve_automatic_route(&defaults, &paths, false, false)
+        }) = resolve_automatic_route(&defaults, &paths, false, false, load_credentials)
         else {
             panic!("expected structured no-candidate decision");
         };
@@ -706,7 +733,8 @@ mod tests {
         assert_eq!(stale, catalog.stale);
 
         std::fs::create_dir(&paths.model_evidence).unwrap();
-        let Err(error) = resolve_automatic_route(&defaults, &paths, false, false) else {
+        let Err(error) = resolve_automatic_route(&defaults, &paths, false, false, load_credentials)
+        else {
             panic!("expected invalid evidence file");
         };
         assert!(matches!(error, ModelRoutingError::Evidence(_)));
@@ -752,6 +780,8 @@ mod tests {
 
     #[test]
     fn automatic_route_requires_fresh_successful_probe_for_the_exact_model() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let mut catalog = load_catalog(None).unwrap();
@@ -798,6 +828,8 @@ mod tests {
 
     #[test]
     fn failed_probe_is_not_an_eligible_automatic_provider() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let mut catalog = load_catalog(None).unwrap();

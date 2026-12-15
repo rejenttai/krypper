@@ -569,6 +569,30 @@ fn setup_status_redacts_saved_credentials_and_writes_nothing_to_the_workspace() 
         fs::set_permissions(&credentials, fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    // Browse does not create a transaction lock just to inspect a store.
+    let lock = config_directory.join("credentials.json.lock");
+    let before = fs::read(&credentials).unwrap();
+    let lockless = command(Some(workspace.path()), &["setup", "--status"])
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .output()
+        .expect("inspect setup without an existing credential lock");
+    assert_eq!(lockless.status.code(), Some(2), "{}", stderr(&lockless));
+    let visible = format!("{}{}", stdout(&lockless), stderr(&lockless));
+    assert!(visible.contains("credentials.json.lock"), "{visible}");
+    assert!(visible.contains("run `rejentt setup`"), "{visible}");
+    assert!(visible.contains("approve migration"), "{visible}");
+    assert!(!visible.contains(secret), "{visible}");
+    assert!(!lock.exists());
+    assert_eq!(fs::read(&credentials).unwrap(), before);
+
+    // With the existing private lock, inspection still gives migration
+    // guidance without recovering, creating, or writing credential state.
+    fs::write(&lock, b"").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let output = command(Some(workspace.path()), &["setup", "--status"])
         .env("XDG_CONFIG_HOME", xdg.path())
         .output()
@@ -589,6 +613,9 @@ fn setup_status_redacts_saved_credentials_and_writes_nothing_to_the_workspace() 
     assert_eq!(json.status.code(), Some(2), "{}", stderr(&json));
     assert!(!String::from_utf8_lossy(&json.stdout).contains(secret));
     assert!(!String::from_utf8_lossy(&json.stderr).contains(secret));
+    assert_eq!(fs::read(&credentials).unwrap(), before);
+    assert_eq!(fs::read(&lock).unwrap(), b"");
+    assert_eq!(fs::read_dir(&config_directory).unwrap().count(), 3);
 }
 
 #[test]

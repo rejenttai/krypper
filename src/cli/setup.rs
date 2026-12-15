@@ -3,6 +3,7 @@
 mod input;
 mod local_models;
 mod modes;
+mod saved_key;
 mod status;
 
 #[cfg(test)]
@@ -23,10 +24,12 @@ use status::show_status;
 use super::config::{load_model_defaults, RoutingMode};
 use super::help::{usage_error, write_setup_help};
 use super::settings::{
-    ensure_shared_credentials_unchanged, load_credentials, load_legacy_credentials,
-    lock_provider_settings, save_credentials, save_credentials_after_approved_migration,
-    save_model_configuration, save_nvidia_with_approved_migration, user_settings_paths,
-    CredentialStore, CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    advance_provider_profile_epoch, credential_file_or_journal_exists,
+    ensure_shared_credentials_unchanged, load_credentials_for_setup, load_legacy_credentials,
+    lock_provider_settings, provider_profile_epoch, save_credentials,
+    save_credentials_after_approved_migration, save_model_configuration,
+    save_nvidia_with_approved_migration, user_settings_paths, CredentialStore,
+    CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use super::setup_probe::test_connection;
 use crate::brain::ProviderDescriptor;
@@ -78,11 +81,33 @@ pub(super) fn run(
         [option, runtime] if option == "--list-local-models" => {
             return local_models::list(runtime, output, error);
         }
+        [option, selector]
+            if option == "--save-key" || option == "--remove-key" || option == "--recover-key" =>
+        {
+            let Some(change) = selector
+                .to_str()
+                .and_then(|id| saved_key::Change::resolve(id, option == "--remove-key"))
+            else {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "use a canonical built-in provider with one dedicated API key",
+                );
+            };
+            if option == "--recover-key" {
+                (SetupMode::RecoverKey(change), false)
+            } else {
+                (SetupMode::SavedKey(change), false)
+            }
+        }
         _ => return usage_error(error, Some("setup"), "unrecognized or duplicate option"),
     };
 
     if mode == SetupMode::Status {
         return show_status(output, status_json);
+    }
+    if !cfg!(unix) && matches!(mode, SetupMode::SavedKey(_) | SetupMode::RecoverKey(_)) {
+        return usage_error(error, Some("setup"), saved_key::PLATFORM_UNAVAILABLE);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return usage_error(
@@ -103,6 +128,12 @@ pub(super) fn run(
         }
     };
 
+    if let SetupMode::SavedKey(change) = mode {
+        return change.run(&paths, input, output, error, input::prompt_required_secret);
+    }
+    if let SetupMode::RecoverKey(change) = mode {
+        return change.recover(&paths, input, output, error);
+    }
     if mode == SetupMode::Reset {
         return reset_settings(&paths, input, output, error);
     }
@@ -131,12 +162,27 @@ fn configure_with_credentials(
     ) -> Result<(), input::SetupInputError>,
 ) -> io::Result<i32> {
     let mut migration_approved = false;
+    let epoch = match provider_profile_epoch(paths) {
+        Ok(epoch) => epoch,
+        Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+    };
     let existing_defaults =
         match load_model_defaults(&paths.model).map_err(|cause| cause.to_string()) {
             Ok(defaults) => defaults,
             Err(message) => return usage_error(error, Some("setup"), &message),
         };
-    let mut credentials = match load_credentials(&paths.credentials) {
+    // Before provider selection, do not make a lock-only retry in the shared
+    // store a prerequisite for an isolated NVIDIA operation.
+    let shared_needs_read = match credential_file_or_journal_exists(&paths.credentials) {
+        Ok(exists) => exists,
+        Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
+    };
+    let initial_shared = if shared_needs_read {
+        load_credentials_for_setup(paths, &paths.credentials)
+    } else {
+        Ok(None)
+    };
+    let mut credentials = match initial_shared {
         Ok(Some(credentials)) => credentials,
         Ok(None) => CredentialStore::empty(),
         Err(CredentialStoreError::LegacyPlaintext(_)) => {
@@ -201,9 +247,22 @@ fn configure_with_credentials(
         .auth_fields
         .iter()
         .any(|field| field.name == NVIDIA_NIM_API_KEY);
+    if !nvidia_nim && !shared_needs_read {
+        match load_credentials_for_setup(paths, &paths.credentials) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(CredentialStoreError::LegacyPlaintext(_)) => {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "shared credentials changed during setup; run `rejentt setup` again",
+                );
+            }
+            Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
+        }
+    }
     let isolated_path = paths.nvidia_nim_credentials();
     let mut isolated = if nvidia_nim {
-        match load_credentials(&isolated_path) {
+        match load_credentials_for_setup(paths, &isolated_path) {
             Ok(store) => store,
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }
@@ -283,6 +342,20 @@ fn configure_with_credentials(
             }
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }
+    }
+    match provider_profile_epoch(paths) {
+        Ok(current) if current == epoch => {}
+        Ok(_) => {
+            return usage_error(
+                error,
+                Some("setup"),
+                "settings changed during confirmation; retry setup",
+            )
+        }
+        Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+    }
+    if let Err(cause) = advance_provider_profile_epoch(paths) {
+        return usage_error(error, Some("setup"), &cause.to_string());
     }
     let save_result = match (migration_approved, nvidia_nim) {
         (true, true) => save_nvidia_with_approved_migration(paths, &mut credentials, &mut isolated),
