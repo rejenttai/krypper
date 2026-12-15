@@ -533,7 +533,7 @@ pub(super) fn load_credentials(
     )
 }
 
-/// Guided setup can inspect an existing isolated store without certifying
+/// Guided setup can inspect an existing store without certifying
 /// durability. A pending transaction or lock-only state needs recovery.
 pub(super) fn load_credentials_for_setup(
     paths: &UserSettingsPaths,
@@ -559,17 +559,17 @@ fn load_guided_credentials_using(
     sync_isolated_parent: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
     load_credentials_for_setup_using(path, key_store, writer, || {
+        // Inspection and recovery share the credential lock so a journal cannot
+        // appear between this check and the next operation.
+        if !credential_entry_exists(&credential_journal_path(path))?
+            && credential_entry_exists(path)?
+        {
+            return Ok(false);
+        }
+        sync_ancestors(paths).map_err(|cause| {
+            CredentialStoreError::io(SettingsIoAction::SyncParent, &paths.model, cause)
+        })?;
         if path == paths.nvidia_nim_credentials() {
-            // This check and the ensuing inspection/recovery share the same
-            // credential lock. No Rejentt writer can start a journal between them.
-            if !credential_entry_exists(&credential_journal_path(path))?
-                && credential_entry_exists(path)?
-            {
-                return Ok(false);
-            }
-            sync_ancestors(paths).map_err(|cause| {
-                CredentialStoreError::io(SettingsIoAction::SyncParent, &paths.model, cause)
-            })?;
             sync_isolated_parent(&paths.model).map_err(|cause| {
                 CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
             })?;

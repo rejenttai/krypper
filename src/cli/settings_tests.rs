@@ -2706,6 +2706,17 @@ fn direct_replacement_failure_distinguishes_successful_and_failed_rollback() {
 #[cfg(unix)]
 #[test]
 fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
+    assert_guided_inspection_and_recovery(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn guided_shared_inspection_and_recovery_use_distinct_sync_requirements() {
+    assert_guided_inspection_and_recovery(false);
+}
+
+#[cfg(unix)]
+fn assert_guided_inspection_and_recovery(isolated: bool) {
     let root = TempDir::new();
     let config = root.path().join("config");
     let paths = UserSettingsPaths {
@@ -2717,10 +2728,14 @@ fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
         model_evidence_key: config.join(MODEL_EVIDENCE_KEY_FILE),
         offline_process: config.join(OFFLINE_PROCESS_FILE),
     };
-    let path = paths.nvidia_nim_credentials();
+    let (path, key_name) = if isolated {
+        (paths.nvidia_nim_credentials(), NVIDIA_NIM_API_KEY)
+    } else {
+        (paths.credentials.clone(), "OPENAI_API_KEY")
+    };
     let keys = TestKeyStore::default();
     let mut store = CredentialStore::empty();
-    store.insert(NVIDIA_NIM_API_KEY, "synthetic-key".into());
+    store.insert(key_name, "synthetic-key".into());
     assert!(matches!(
         save_credentials_using(
             &path,
@@ -2744,7 +2759,7 @@ fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
         );
     };
 
-    for fail_ancestors in [true, false] {
+    for fail_ancestors in [true, false].into_iter().filter(|fail| *fail || isolated) {
         let result = load_guided_credentials_using(
             &paths,
             &path,
@@ -2761,7 +2776,7 @@ fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
             },
             |actual_parent_of| {
                 assert_locked();
-                assert!(!fail_ancestors);
+                assert!(isolated && !fail_ancestors);
                 assert_eq!(actual_parent_of, paths.model);
                 Err(io::Error::other("synthetic isolated parent sync failure"))
             },
@@ -2789,7 +2804,7 @@ fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(recovered.get(NVIDIA_NIM_API_KEY), Some("synthetic-key"));
+    assert_eq!(recovered.get(key_name), Some("synthetic-key"));
     assert!(!pending.exists());
     let clean = load_guided_credentials_using(
         &paths,
@@ -2801,7 +2816,7 @@ fn guided_isolated_inspection_and_recovery_use_distinct_sync_requirements() {
     )
     .unwrap()
     .unwrap();
-    assert_eq!(clean.get(NVIDIA_NIM_API_KEY), Some("synthetic-key"));
+    assert_eq!(clean.get(key_name), Some("synthetic-key"));
     assert_eq!(fs::read(&path).unwrap(), original_document);
 
     remove_credentials_using(&path, &keys, &PrivateCredentialFileWriter).unwrap();
