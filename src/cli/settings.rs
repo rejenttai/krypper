@@ -619,15 +619,7 @@ pub(super) fn recover_confirmed_credentials(
     if !same_recovery_journal(path, expected)? {
         return Err(CredentialStoreError::StaleStore(path.to_owned()));
     }
-    let outcome = credential_transaction::recover_credential_transaction_with_outcome(
-        path,
-        &*key_store,
-        open_private_file,
-        writer,
-    )?;
-    writer
-        .sync_document_directory(path)
-        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    let outcome = recover_settings_credential(path, &*key_store, writer)?;
     // A rolled-back migration intentionally leaves the plaintext document in
     // place. Report recovery without reopening that document for a key edit.
     let store = if load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
@@ -638,15 +630,40 @@ pub(super) fn recover_confirmed_credentials(
     Ok((outcome, store))
 }
 
+fn recover_settings_credential(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+) -> Result<CredentialRecoveryOutcome, CredentialStoreError> {
+    let outcome = recover_settings_credential_transaction(path, key_store, writer)?;
+    if outcome == CredentialRecoveryOutcome::NoPending {
+        // The journal may be absent after a prior unlink whose sync failed.
+        writer
+            .sync_document_directory(path)
+            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    }
+    Ok(outcome)
+}
+
+fn recover_settings_credential_transaction(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+) -> Result<CredentialRecoveryOutcome, CredentialStoreError> {
+    credential_transaction::recover_credential_transaction_with_outcome(
+        path,
+        key_store,
+        open_private_file,
+        writer,
+    )
+}
+
 fn recover_and_load_settings_credential(
     path: &Path,
     key_store: &dyn MasterKeyStore,
     writer: &dyn CredentialFileWriter,
 ) -> Result<Option<CredentialStore>, CredentialStoreError> {
-    recover_credential_transaction(path, key_store, open_private_file, writer)?;
-    writer
-        .sync_document_directory(path)
-        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    recover_settings_credential(path, key_store, writer)?;
     load_credentials_unlocked(path, key_store, open_private_file)
 }
 
@@ -1202,14 +1219,16 @@ fn remove_credentials_using(
     writer: &dyn CredentialFileWriter,
 ) -> Result<(), CredentialStoreError> {
     let _lock = CredentialFileLock::acquire(path)?;
-    recover_credential_transaction(path, key_store, open_private_file, writer)?;
+    let outcome = recover_settings_credential_transaction(path, key_store, writer)?;
     let existing = inspect_existing_document(path, open_private_file)?;
     match existing {
-        // The journal unlink can be visible after a failed final sync.
-        // Verify durable absence before reporting that reset succeeded.
-        ExistingCredentialDocument::Missing => writer
-            .sync_document_directory(path)
-            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned())),
+        // When no journal was read, a prior unlink may not be durable yet.
+        ExistingCredentialDocument::Missing if outcome == CredentialRecoveryOutcome::NoPending => {
+            writer
+                .sync_document_directory(path)
+                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+        }
+        ExistingCredentialDocument::Missing => Ok(()),
         ExistingCredentialDocument::Legacy(mut values) => {
             zeroize_values(&mut values);
             remove_file_if_present(path, "credential store")

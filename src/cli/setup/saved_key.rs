@@ -288,15 +288,19 @@ impl Change {
         };
         let present = store.get(self.name).is_some();
         if self.remove && !present {
-            if let Err(cause) = sync_absent_key(paths, &path, sync_provider_profile_directory) {
-                return usage_error(
-                    error,
-                    Some("setup"),
-                    &format!(
-                        "no saved key is visible, but removal durability could not be verified: {}",
-                        cause.kind()
-                    ),
-                );
+            // Confirmed recovery has already synchronized the store and, for
+            // the isolated store, its configuration parent.
+            if !recovered {
+                if let Err(cause) = sync_absent_key(paths, &path, sync_provider_profile_directory) {
+                    return usage_error(
+                        error,
+                        Some("setup"),
+                        &format!(
+                            "no saved key is visible, but removal durability could not be verified: {}",
+                            cause.kind()
+                        ),
+                    );
+                }
             }
             writeln!(
                 output,

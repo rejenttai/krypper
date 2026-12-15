@@ -2327,3 +2327,84 @@ fn key_store_failure_distinguishes_rolled_back_and_interrupted_writes() {
         assert!(!path.exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_recovery_syncs_only_until_the_credential_result_is_durable() {
+    struct BoundedSync {
+        successful_calls: usize,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CredentialFileWriter for BoundedSync {
+        fn write_journal(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("recovery must not write another journal")
+        }
+
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("recovery must not rewrite the active credential document")
+        }
+
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            if calls > self.successful_calls {
+                return Err(io::Error::other("synthetic directory sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+
+    let root = TempDir::new();
+    let keys = TestKeyStore::default();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let journal = credential_journal_path(&path);
+    let legacy = br#"{"OPENAI_API_KEY":"synthetic-legacy-key"}"#;
+    write_private_file(&path, legacy, "fixture legacy document").unwrap();
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":"11111111-1111-4111-8111-111111111111"}"#,
+        "fixture recovery journal",
+    )
+    .unwrap();
+
+    {
+        let _lock = CredentialFileLock::acquire(&path).unwrap();
+        let rollback = BoundedSync {
+            successful_calls: 2,
+            calls: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            recover_settings_credential(&path, &keys, &rollback),
+            Ok(CredentialRecoveryOutcome::LegacyMigrationRolledBack)
+        ));
+        assert_eq!(rollback.calls.get(), 2);
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+
+        let retry = BoundedSync {
+            successful_calls: 0,
+            calls: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            recover_settings_credential(&path, &keys, &retry),
+            Err(CredentialStoreError::TransactionInterrupted(failed)) if failed == path
+        ));
+        assert_eq!(retry.calls.get(), 1);
+    }
+
+    fs::remove_file(&path).unwrap();
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#,
+        "fixture removal journal",
+    )
+    .unwrap();
+    let reset = BoundedSync {
+        successful_calls: 2,
+        calls: std::cell::Cell::new(0),
+    };
+    remove_credentials_using(&path, &keys, &reset).unwrap();
+    assert_eq!(reset.calls.get(), 2);
+    assert!(!journal.exists() && !path.exists());
+}

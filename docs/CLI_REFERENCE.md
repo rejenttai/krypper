@@ -1085,8 +1085,10 @@ settings. On Windows, use the provider's supported environment variable to
 supply a key without writing the store. Existing interactive setup is unchanged.
 Substitute the exact built-in selector. Neither command changes
 the default model, contacts a provider, or revokes a key at its issuer.
-Confirm to save or decline to leave the store unchanged. Do not put keys in
-command arguments. For shared credentials or multi-field providers, use
+Decline a recovery prompt to leave the interrupted operation untouched.
+If you approve recovery, declining the final confirmation cancels only the new
+key edit. It does not undo recovery, which may remove the journal or retire an
+obsolete vault key. Do not put keys in command arguments. For shared credentials or multi-field providers, use
 interactive `rejentt setup` instead. For a custom profile, change its
 [scoped environment variable](#trusted-provider-profiles).
 
@@ -1134,8 +1136,11 @@ the shared provider credentials in the ordinary Rejentt settings directory.
 
 On Unix, use `rejentt setup --remove-key nvidia_nim` for just this saved key. Only use
 `rejentt setup --reset` to remove both stores and all other settings.
-Reset invalidates pending setup confirmations before attempting key removal in
-both stores and deleting unrelated settings. If the primary confirmation marker
+Before removing keys or other settings, reset invalidates pending profile
+add/enable/disable, direct saved-key, and TUI first-default confirmations.
+A pending plain `rejentt setup` checks its saved defaults instead of the reset
+marker and may still save if those defaults are unchanged. Cancel any pending
+plain setup before resetting. If the primary confirmation marker
 cannot be updated, reset reports that error and cleans up only after saving a
 recovery marker. Without the lock or a saved confirmation marker, reset stops
 before deleting settings or credentials. Resolve the reported error before
@@ -1244,8 +1249,10 @@ custom profile; use `--provider` or the per-user model configuration. Either
 choice is the user's explicit opt-in to send task data to that profile.
 `--no-config` ignores saved model defaults and saved credentials;
 an explicit `--provider my-worker` still loads its per-user profile and can use
-the profile's environment variable. To undo the addition, remove only its entry from the private file and unset
-its environment variable. Do not use a full reset for one profile.
+the profile's environment variable. To undo the addition, first select a
+different saved default if it points to this profile. Then remove only this
+profile's entry from the private file and unset its environment variable.
+Do not use a full reset for one profile.
 
 The JSON schema is versioned and strict. It supports at most 16 profiles and
 64 KiB, rejects unknown fields and built-in selector conflicts, and fails
