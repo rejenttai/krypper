@@ -1059,6 +1059,132 @@ fn native_ollama_final_token_reports_use_the_existing_cli_event_sink() {
 }
 
 #[test]
+fn nvidia_ask_requires_an_action_after_read_even_with_usage() {
+    use crate::agent_loop::GoalTurnStopReason::{ActionBudgetExhausted, ActionFailed, Completed};
+    const MARKER: &str = "owned-observation-1832";
+    const MODEL: &str = "nvidia/fixture-model";
+    let read = json!({"name":"read_file","arguments":json!({"path":"fixture.txt"}).to_string()});
+    let complete = json!({"name":"complete_task","arguments":json!({"result":"done"}).to_string()});
+    for (second, reason, outcome, reads) in [
+        (
+            Some(complete),
+            Completed,
+            TaskInvocationOutcome::Succeeded,
+            1,
+        ),
+        (
+            Some(read.clone()),
+            ActionBudgetExhausted,
+            TaskInvocationOutcome::Failed,
+            2,
+        ),
+        (None, ActionFailed, TaskInvocationOutcome::Failed, 1),
+    ] {
+        let workspace = crate::test_support::TempDir::with_prefix("rejentt-nim-ask-");
+        let file = workspace.path().join("fixture.txt");
+        std::fs::write(&file, MARKER).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let replies = [Some(read.clone()), second];
+        let server = thread::spawn(move || {
+            for (i, function) in replies.into_iter().enumerate() {
+                let mut stream = accept(&listener);
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.set_write_timeout(Some(WAIT)).unwrap();
+                let request = read_request(&mut stream);
+                assert_eq!(request["model"], MODEL);
+                assert_eq!(request["tool_choice"], "auto");
+                let prompt = request["messages"][1]["content"].as_str().unwrap();
+                assert_eq!(prompt.contains(MARKER), i == 1);
+                let choice = if let Some(function) = function {
+                    json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
+                        "id":format!("call_{i}"), "type":"function","function": function
+                    }]}})
+                } else {
+                    json!({"finish_reason":"stop","message":{"role":"assistant","content":"done"}})
+                };
+                let body = json!({"choices":[choice],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            listener
+        });
+        let model = OpenAiCompatibleDecisionSource::with_endpoint(
+            MODEL,
+            OpenAiCompatibleProvider::NvidiaNim,
+            "synthetic-only",
+            2,
+            endpoint,
+        );
+        let source = ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, model);
+        let mut stdout = Vec::new();
+        let (run, _, task, workspace) = super::drive_in_workspace(
+            source,
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                stdout: &mut stdout,
+                stderr: &mut Vec::new(),
+                usage_route: Some(("nvidia_nim", MODEL)),
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+            workspace,
+        );
+        let listener = server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let run = run.unwrap();
+        assert_eq!(run.actions_taken, 2);
+        let [turn] = run.turn_results.as_slice() else {
+            panic!("expected one bounded turn")
+        };
+        assert_eq!(turn.stop_reason(), reason);
+        if reason == ActionFailed {
+            let Some(WorkspaceObservation::ActionFailed { error, .. }) = turn.observations().last()
+            else {
+                panic!("missing provider decision failure")
+            };
+            assert_eq!(
+                error.decision_failure_code(),
+                Some(crate::contracts::goal_turn::DecisionFailureCode::InvalidModelOutput)
+            );
+        }
+        assert_eq!(turn.observations().iter().filter(|o| matches!(o,WorkspaceObservation::FileRead {contents,..} if contents == MARKER)).count(), reads);
+        let mut reader =
+            JsonlEventReader::new(stdout.as_slice(), NonZeroUsize::new(FRAME_LIMIT).unwrap());
+        let mut finished = false;
+        while let Some(frame) = reader.next_event().unwrap() {
+            assert!(!finished);
+            if let StreamEvent::TaskOutcome {
+                task_id,
+                turn_id,
+                outcome: actual,
+            } = frame.event
+            {
+                assert_eq!(task_id, task.to_string());
+                assert_eq!(turn_id, run.turn_id.to_string());
+                assert_eq!(actual, outcome);
+                finished = true;
+            }
+        }
+        assert!(finished);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
+        assert!(file.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), MARKER);
+    }
+}
+
+#[test]
 fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usage() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
