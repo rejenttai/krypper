@@ -2,9 +2,9 @@
 
 use super::super::credential_vault::{self, CredentialsEnvelope, MasterKeyStore};
 use super::{
-    inspect_existing_document, map_vault_error, open_private_file, read_private_bytes,
-    remove_file_if_present, validate_credential_values, zeroize_values, CredentialFileWriter,
-    CredentialStoreError, MAX_CREDENTIAL_PLAINTEXT_BYTES,
+    credential_error_after_rollback, inspect_existing_document, map_vault_error, open_private_file,
+    read_private_bytes, remove_file_if_present, validate_credential_values, zeroize_values,
+    CredentialFileWriter, CredentialStoreError, SettingsIoAction, MAX_CREDENTIAL_PLAINTEXT_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -254,8 +254,9 @@ pub(super) fn remove_credentials_unlocked(
     writer: &dyn CredentialFileWriter,
 ) -> Result<(), CredentialStoreError> {
     let Some(old_key_reference) = old_key_reference else {
-        remove_file_if_present(path, "credential store")
-            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+        writer
+            .remove_document(path)
+            .map_err(|cause| CredentialStoreError::io(SettingsIoAction::Remove, path, cause))?;
         return Ok(());
     };
     let journal = CredentialTransaction {
@@ -264,10 +265,13 @@ pub(super) fn remove_credentials_unlocked(
         new_key_reference: None,
     };
     write_credential_journal(path, &journal, writer)?;
-    if remove_file_if_present(path, "credential store").is_err() {
-        recover_credential_transaction(path, key_store, open_private_file, writer)?;
-        return Err(CredentialStoreError::TransactionInterrupted(
-            path.to_owned(),
+    if let Err(cause) = writer.remove_document(path) {
+        return Err(credential_error_after_rollback(
+            path,
+            key_store,
+            writer,
+            "credential document removal",
+            CredentialStoreError::io(SettingsIoAction::Remove, path, cause),
         ));
     }
     recover_credential_transaction(path, key_store, open_private_file, writer)

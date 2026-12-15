@@ -38,7 +38,7 @@ fn persist_key_change(
         Ok(())
     }).map_err(|cause| match cause {
         CredentialStoreError::TransactionInterrupted(_)
-        | CredentialStoreError::SaveRollbackInterrupted { .. }
+        | CredentialStoreError::RollbackInterrupted { .. }
         | CredentialStoreError::JournalWrite(_, _) => {
             let selector = if path == paths.nvidia_nim_credentials() { "nvidia_nim" } else { "openai" };
             format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
