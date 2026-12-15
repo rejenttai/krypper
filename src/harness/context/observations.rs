@@ -1,6 +1,6 @@
-//! Model-facing projection of TaskSession workspace observations.
+//! Model-facing projection of ordered workspace observations from a task turn.
 //!
-//! TaskSession remains authoritative; this module adapts its observations to the existing
+//! The turn result carries the observations; this module adapts them to the existing
 //! model-context contract without changing lifecycle state or prompt policy.
 
 use crate::agent_loop::WorkspaceObservation;

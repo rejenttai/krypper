@@ -131,8 +131,9 @@ matrix.
   module projects workspace observations through the existing model-context
   contract. [`contracts/model_context.rs`](src/contracts/model_context.rs)
   composes prompts, enforces the observation context limit, and builds the
-  model-facing copy; Core and TaskSession remain the lifecycle and observation
-  state owners.
+  model-facing copy. `GoalTurnResult` carries the turn's ordered observations;
+  Core remains the lifecycle and checkpoint state owner, while TaskSession
+  performs the workspace operations.
 - [`src/brain/mod.rs`](src/brain/mod.rs) owns the model-backed Ollama decision
   source, shared tool definitions, request construction, and response
   validation. Its [`plan.rs`](src/brain/plan.rs) module defines the bounded
