@@ -2342,9 +2342,50 @@ fn key_store_failure_distinguishes_rolled_back_and_interrupted_writes() {
             || Ok(()),
         );
         if fail_sync {
-            assert!(
-                matches!(result, Err(CredentialStoreError::TransactionInterrupted(cause)) if cause == path)
-            );
+            let error = result.unwrap_err();
+            assert!(matches!(
+                error,
+                CredentialStoreError::SaveRollbackInterrupted {
+                    phase: "vault key write",
+                    initiating: "credential vault unavailable",
+                    rollback: "document directory sync",
+                }
+            ));
+            let _lock = CredentialFileLock::acquire(&path).unwrap();
+            for (phase, initiating) in [
+                (
+                    "credential encryption",
+                    CredentialStoreError::InvalidEnvelope(path.clone()),
+                ),
+                (
+                    "envelope serialization",
+                    CredentialStoreError::InvalidValue(path.clone()),
+                ),
+            ] {
+                let error = credential_save_error_after_rollback(
+                    &path,
+                    &RejectStore,
+                    &RollbackWriter { fail_sync: true },
+                    phase,
+                    initiating,
+                );
+                assert!(matches!(
+                    error,
+                    CredentialStoreError::SaveRollbackInterrupted {
+                        phase: actual,
+                        initiating: "invalid or unsupported credential data",
+                        rollback: "document directory sync",
+                    } if actual == phase
+                ));
+            }
+            let diagnostic = error.to_string();
+            assert!(diagnostic.contains("interrupted update"));
+            assert!(diagnostic.contains("rollback failed (document directory sync)"));
+            for form in [diagnostic, format!("{error:?}")] {
+                assert!(!form.contains(path.to_str().unwrap()));
+                assert!(!form.contains("synthetic-key"));
+                assert!(!form.contains("synthetic rollback sync failure"));
+            }
         } else {
             assert!(matches!(
                 result,
@@ -2353,6 +2394,73 @@ fn key_store_failure_distinguishes_rolled_back_and_interrupted_writes() {
         }
         assert_eq!(credential_journal_path(&path).exists(), fail_sync);
         assert!(!path.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plaintext_reset_syncs_the_isolated_directory_under_lock_and_retries_absence() {
+    struct SyncProbe<'a> {
+        expected: &'a Path,
+        fail: bool,
+        calls: std::cell::Cell<usize>,
+    }
+    impl CredentialFileWriter for SyncProbe<'_> {
+        fn write_journal(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("legacy cleanup must not write a credential journal");
+        }
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("legacy cleanup must not write a credential document");
+        }
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            self.calls.set(self.calls.get() + 1);
+            assert_eq!(path, self.expected);
+            assert!(!path.exists());
+            let lock_path = path.with_file_name(CREDENTIAL_LOCK_FILE);
+            let held = File::open(lock_path).unwrap();
+            assert_eq!(
+                FileExt::try_lock_exclusive(&held)
+                    .unwrap_err()
+                    .raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            if self.fail {
+                Err(io::Error::other(
+                    "synthetic isolated directory sync failure",
+                ))
+            } else {
+                PrivateCredentialFileWriter.sync_document_directory(path)
+            }
+        }
+    }
+
+    let root = TempDir::new();
+    let path = root.path().join("nvidia-nim").join(CREDENTIALS_FILE);
+    write_private_file(
+        &path,
+        br#"{"NVIDIA_API_KEY":"synthetic-legacy-key"}"#,
+        "fixture legacy credentials",
+    )
+    .unwrap();
+    let keys = TestKeyStore::default();
+    for fail in [true, false] {
+        let writer = SyncProbe {
+            expected: &path,
+            fail,
+            calls: std::cell::Cell::new(0),
+        };
+        let result = remove_credentials_using(&path, &keys, &writer);
+        if fail {
+            assert!(matches!(
+                result,
+                Err(CredentialStoreError::TransactionInterrupted(_))
+            ));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(writer.calls.get(), 1);
+        assert!(!path.exists());
+        assert!(!credential_journal_path(&path).exists());
     }
 }
 

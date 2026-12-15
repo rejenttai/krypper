@@ -1038,9 +1038,9 @@ the current user's system credential vault: Secret Service on Linux, Keychain
 on macOS, or Windows Credential Manager. The file and its parent directory keep
 their private-permission checks. If the system vault is locked, missing, or
 unavailable, saved credentials fail closed without a plaintext fallback. A
-legacy plaintext file is migrated only after the user explicitly approves the
-prompt in `rejentt setup`; replacement is atomic, while old backups and
-filesystem snapshots are outside Rejentt's control. Credentials are never
+legacy plaintext file in the shared store is migrated only after the user
+explicitly approves the prompt in `rejentt setup`; replacement is atomic. Old
+backups and filesystem snapshots are outside Rejentt's control. Credentials are never
 written to the project workspace, printed, or logged.
 
 Rejentt uses the `com.rejentt.credential-vault` service for vault keys.
@@ -1086,6 +1086,8 @@ and use the version that wrote the transaction. Run
 the interrupted change was for another provider), or
 `rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
 Confirm to retry recovery even if the journal unlink is already visible.
+Guided migration is unavailable for a plaintext NVIDIA NIM store. Recovery
+reports that condition without claiming successful cleanup.
 The command does not load model defaults, ask for
 a new key, or contact the provider. Do not downgrade if recovery fails.
 A normal read or successful `setup --status` does not confirm durable cleanup.

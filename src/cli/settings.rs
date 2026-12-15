@@ -86,6 +86,11 @@ pub(super) enum CredentialStoreError {
     SecureRandomUnavailable,
     AuthenticationFailed(PathBuf),
     TransactionInterrupted(PathBuf),
+    SaveRollbackInterrupted {
+        phase: &'static str,
+        initiating: &'static str,
+        rollback: &'static str,
+    },
     JournalWrite(PathBuf, PrivateFileWriteError),
     StaleStore(PathBuf),
 }
@@ -238,6 +243,10 @@ impl fmt::Display for CredentialStoreError {
                 formatter,
                 "credential store '{}' failed authentication; saved credentials were not loaded",
                 path.display()
+            ),
+            Self::SaveRollbackInterrupted { phase, initiating, rollback } => write!(
+                formatter,
+                "credential storage has an interrupted update: {phase} failed ({initiating}); rollback failed ({rollback}); retry credential recovery when the system credential vault is available"
             ),
             Self::TransactionInterrupted(path) | Self::JournalWrite(path, _) => write!(
                 formatter,
@@ -616,8 +625,8 @@ fn recover_confirmed_credentials_using(
     if !load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
         // A sync-only retry cannot infer a rollback from an absent journal.
         // Inspect only the document format, without loading any vault key.
-        if let Ok(ExistingCredentialDocument::Legacy(mut values)) =
-            inspect_existing_document(path, open_private_file)
+        if let ExistingCredentialDocument::Legacy(mut values) =
+            inspect_existing_document(path, open_private_file)?
         {
             zeroize_values(&mut values);
             outcome = CredentialRecoveryOutcome::LegacyMigrationRequired;
@@ -1174,9 +1183,13 @@ fn save_credentials_with_precommit(
         .store(&new_key_reference, new_key.as_slice())
         .is_err()
     {
-        recover_credential_transaction(path, key_store, open_private_file, writer)
-            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-        return Err(CredentialStoreError::VaultUnavailable);
+        return Err(credential_save_error_after_rollback(
+            path,
+            key_store,
+            writer,
+            "vault key write",
+            CredentialStoreError::VaultUnavailable,
+        ));
     }
     let envelope = match credential_vault::encrypt(
         new_key.as_slice(),
@@ -1186,17 +1199,25 @@ fn save_credentials_with_precommit(
     ) {
         Ok(envelope) => envelope,
         Err(cause) => {
-            recover_credential_transaction(path, key_store, open_private_file, writer)
-                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-            return Err(map_vault_error(path, cause));
+            return Err(credential_save_error_after_rollback(
+                path,
+                key_store,
+                writer,
+                "credential encryption",
+                map_vault_error(path, cause),
+            ));
         }
     };
     let bytes = match credential_vault::serialize_envelope(&envelope) {
         Ok(bytes) => bytes,
         Err(cause) => {
-            recover_credential_transaction(path, key_store, open_private_file, writer)
-                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
-            return Err(map_vault_error(path, cause));
+            return Err(credential_save_error_after_rollback(
+                path,
+                key_store,
+                writer,
+                "envelope serialization",
+                map_vault_error(path, cause),
+            ));
         }
     };
     match writer.write_document(path, &bytes) {
@@ -1217,6 +1238,54 @@ fn save_credentials_with_precommit(
                 path.to_owned(),
             ))
         }
+    }
+}
+
+// Keep detailed causes out of the new interrupted error: path and backend
+// details are not needed to distinguish these failure categories.
+fn credential_error_category(error: &CredentialStoreError) -> &'static str {
+    use CredentialStoreError::*;
+    match error {
+        Io { .. } => "filesystem I/O",
+        Permissions(_) | NotRegularFile(_) | MissingBrowseLock(_) => "private file inspection",
+        TooLarge(_)
+        | InvalidJson(_)
+        | InvalidValue(_)
+        | InvalidEnvelope(_)
+        | LegacyPlaintext(_)
+        | UnsupportedVersion(_) => "invalid or unsupported credential data",
+        MissingVaultKey(_) | VaultUnavailable => "credential vault unavailable",
+        SecureRandomUnavailable => "secure random source unavailable",
+        AuthenticationFailed(_) => "credential authentication",
+        JournalWrite(_, _) => "journal write",
+        TransactionInterrupted(_) | SaveRollbackInterrupted { .. } => {
+            "interrupted credential transaction"
+        }
+        StaleStore(_) => "credential store changed",
+    }
+}
+
+fn credential_save_error_after_rollback(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+    phase: &'static str,
+    initiating: CredentialStoreError,
+) -> CredentialStoreError {
+    let mut interrupted_at = None;
+    match credential_transaction::recover_credential_transaction_reporting(
+        path,
+        key_store,
+        open_private_file,
+        writer,
+        |stage| interrupted_at = Some(stage),
+    ) {
+        Ok(_) => initiating,
+        Err(rollback_error) => CredentialStoreError::SaveRollbackInterrupted {
+            phase,
+            initiating: credential_error_category(&initiating),
+            rollback: interrupted_at.unwrap_or_else(|| credential_error_category(&rollback_error)),
+        },
     }
 }
 
@@ -1244,6 +1313,9 @@ fn remove_credentials_using(
         ExistingCredentialDocument::Legacy(mut values) => {
             zeroize_values(&mut values);
             remove_file_if_present(path, "credential store")
+                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+            writer
+                .sync_document_directory(path)
                 .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
         }
         ExistingCredentialDocument::Encrypted(envelope) => {

@@ -120,6 +120,16 @@ pub(super) fn recover_credential_transaction_with_outcome(
     open_file: impl FnOnce(&Path) -> io::Result<File>,
     writer: &dyn CredentialFileWriter,
 ) -> Result<CredentialRecoveryOutcome, CredentialStoreError> {
+    recover_credential_transaction_reporting(path, key_store, open_file, writer, |_| {})
+}
+
+pub(super) fn recover_credential_transaction_reporting(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    open_file: impl FnOnce(&Path) -> io::Result<File>,
+    writer: &dyn CredentialFileWriter,
+    mut report_interruption: impl FnMut(&'static str),
+) -> Result<CredentialRecoveryOutcome, CredentialStoreError> {
     let Some(journal) = read_credential_journal_using(path, open_private_file)? else {
         return Ok(CredentialRecoveryOutcome::NoPending);
     };
@@ -133,9 +143,10 @@ pub(super) fn recover_credential_transaction_with_outcome(
     verify_existing_document(path, &mut existing, key_store)?;
     // Visibility alone does not make a prior rename or removal durable.
     // Keep both keys and the journal if recovery still cannot sync it.
-    writer
-        .sync_document_directory(path)
-        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    writer.sync_document_directory(path).map_err(|_| {
+        report_interruption("document directory sync");
+        CredentialStoreError::TransactionInterrupted(path.to_owned())
+    })?;
     let outcome = if journal.new_key_reference.is_some()
         && matches!(existing, ExistingCredentialDocument::Legacy(_))
     {
@@ -172,6 +183,7 @@ pub(super) fn recover_credential_transaction_with_outcome(
             }
         }
         _ => {
+            report_interruption("stored document and journal disagree");
             return Err(CredentialStoreError::TransactionInterrupted(
                 path.to_owned(),
             ));
@@ -181,12 +193,16 @@ pub(super) fn recover_credential_transaction_with_outcome(
         &credential_journal_path(path),
         "credential transaction journal",
     )
-    .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    .map_err(|_| {
+        report_interruption("journal unlink");
+        CredentialStoreError::TransactionInterrupted(path.to_owned())
+    })?;
     // Persist the unlink too: a resurrected v2 journal would block an older reader
     // even though the credential document and its active key are already durable.
-    writer
-        .sync_document_directory(path)
-        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    writer.sync_document_directory(path).map_err(|_| {
+        report_interruption("journal directory sync");
+        CredentialStoreError::TransactionInterrupted(path.to_owned())
+    })?;
     Ok(outcome)
 }
 

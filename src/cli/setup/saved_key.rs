@@ -16,6 +16,9 @@ use std::path::Path;
 pub(super) const PLATFORM_UNAVAILABLE: &str =
     "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed";
 
+const ISOLATED_PLAINTEXT_GUIDANCE: &str =
+    "Plaintext NVIDIA NIM credentials remain. Guided migration is unavailable for the isolated store. Use NVIDIA_API_KEY from the environment, or use `rejentt setup --reset` if you intend to remove all saved settings.";
+
 const LEGACY_ROLLBACK_GUIDANCE: &str =
     "Interrupted migration rolled back. Run `rejentt setup` to approve migration before using the plaintext credential store.";
 
@@ -35,7 +38,9 @@ fn persist_key_change(
         }
         Ok(())
     }).map_err(|cause| match cause {
-        CredentialStoreError::TransactionInterrupted(_) | CredentialStoreError::JournalWrite(_, _) => {
+        CredentialStoreError::TransactionInterrupted(_)
+        | CredentialStoreError::SaveRollbackInterrupted { .. }
+        | CredentialStoreError::JournalWrite(_, _) => {
             let selector = if path == paths.nvidia_nim_credentials() { "nvidia_nim" } else { "openai" };
             format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
         }
@@ -226,6 +231,15 @@ impl Change {
             Ok(recovery) => recovery.outcome,
             Err(cause) => return usage_error(error, Some("setup"), &cause),
         };
+        if path == paths.nvidia_nim_credentials()
+            && matches!(
+                outcome,
+                CredentialRecoveryOutcome::LegacyMigrationRequired
+                    | CredentialRecoveryOutcome::LegacyMigrationRolledBack
+            )
+        {
+            return usage_error(error, Some("setup"), ISOLATED_PLAINTEXT_GUIDANCE);
+        }
         match outcome {
             CredentialRecoveryOutcome::LegacyMigrationRolledBack => {
                 writeln!(output, "{LEGACY_ROLLBACK_GUIDANCE}",)?
@@ -307,13 +321,27 @@ impl Change {
                     Ok(recovery) => {
                         if recovery.outcome == CredentialRecoveryOutcome::LegacyMigrationRolledBack
                         {
-                            return usage_error(error, Some("setup"), LEGACY_ROLLBACK_GUIDANCE);
+                            let guidance = if path == paths.nvidia_nim_credentials() {
+                                ISOLATED_PLAINTEXT_GUIDANCE
+                            } else {
+                                LEGACY_ROLLBACK_GUIDANCE
+                            };
+                            return usage_error(error, Some("setup"), guidance);
                         }
                         match recovery.reloaded_store {
                             Ok(value) => {
                                 recovered = true;
                                 writeln!(output, "Credential store recovery completed.")?;
                                 value.unwrap_or_else(CredentialStore::empty)
+                            }
+                            Err(CredentialStoreError::LegacyPlaintext(_))
+                                if path == paths.nvidia_nim_credentials() =>
+                            {
+                                return usage_error(
+                                    error,
+                                    Some("setup"),
+                                    ISOLATED_PLAINTEXT_GUIDANCE,
+                                );
                             }
                             Err(cause) => {
                                 return usage_error(
@@ -326,6 +354,11 @@ impl Change {
                     }
                     Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
                 }
+            }
+            Err(CredentialStoreError::LegacyPlaintext(_))
+                if path == paths.nvidia_nim_credentials() =>
+            {
+                return usage_error(error, Some("setup"), ISOLATED_PLAINTEXT_GUIDANCE);
             }
             Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
         };
@@ -796,6 +829,55 @@ fn recovery_only_reports_legacy_rollback_without_reloading_credentials() {
         assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
         assert!(!paths.model.exists());
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn isolated_plaintext_recovery_does_not_suggest_guided_migration() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let original = br#"{"NVIDIA_API_KEY":"synthetic-plaintext"}"#;
+    write_private_file(&path, original, "fixture legacy document").unwrap();
+    let command = Change::resolve("nvidia_nim", false).unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = command
+        .recover(&paths, &mut &b"y\n"[..], &mut out, &mut err)
+        .unwrap();
+    assert_eq!(code, 2);
+    let diagnostic = String::from_utf8(err).unwrap();
+    assert!(diagnostic.contains(ISOLATED_PLAINTEXT_GUIDANCE));
+    for bytes in [diagnostic.as_bytes(), out.as_slice()] {
+        let text = String::from_utf8_lossy(bytes);
+        assert!(!text.contains("approve migration"));
+        assert!(!text.contains("cleanup is durable"));
+        assert!(!text.contains("synthetic-plaintext"));
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!paths.model.exists());
+    assert!(!paths.credentials.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recovery_does_not_report_an_unreadable_document_as_complete() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let original = b"synthetic invalid credential document";
+    write_private_file(&path, original, "fixture invalid document").unwrap();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = Change::resolve("nvidia_nim", false)
+        .unwrap()
+        .recover(&paths, &mut &b"y\n"[..], &mut out, &mut err)
+        .unwrap();
+    assert_eq!(code, 2);
+    assert!(!String::from_utf8_lossy(&out).contains("recovery completed"));
+    assert!(!String::from_utf8_lossy(&err).contains("synthetic invalid credential document"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(!paths.model.exists());
 }
 
 #[cfg(all(test, unix))]
