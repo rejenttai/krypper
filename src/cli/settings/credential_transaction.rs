@@ -23,7 +23,7 @@ pub(super) const CREDENTIAL_TRANSACTION_VERSION: u8 = if cfg!(unix) {
 };
 const CREDENTIAL_TRANSACTION_FILE: &str = "credentials.json.pending";
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct CredentialTransaction {
     pub(super) version: u8,
@@ -53,7 +53,7 @@ pub(super) fn write_credential_journal(
         .map_err(|cause| CredentialStoreError::JournalWrite(path.to_owned(), cause))
 }
 
-fn read_credential_journal(
+pub(super) fn read_credential_journal(
     path: &Path,
 ) -> Result<Option<CredentialTransaction>, CredentialStoreError> {
     let journal_path = credential_journal_path(path);

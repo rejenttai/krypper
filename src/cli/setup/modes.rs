@@ -313,6 +313,7 @@ pub(super) enum SetupMode {
     Status,
     Reset,
     SavedKey(super::saved_key::Change),
+    RecoverKey(super::saved_key::Change),
 }
 
 pub(super) fn reset_settings(

@@ -1091,13 +1091,12 @@ interactive `rejentt setup` instead. For a custom profile, change its
 [scoped environment variable](#trusted-provider-profiles).
 
 If removing a key does not disconnect the provider, check for a matching
-environment variable. If a write was interrupted, unlock the vault and
-retry with interactive `rejentt setup` using the version that wrote the
-transaction. On Unix, setup synchronizes the shared credential directory
-before loading saved keys, even if the journal unlink was already visible.
-For the isolated NVIDIA NIM store, choose NVIDIA NIM and a model to reach
-that store's recovery step. You can exit without saving a model or entering a
-new key. Do not downgrade if the affected store could not complete recovery.
+environment variable. If a write was interrupted on Unix, unlock the vault
+and run `rejentt setup --recover-key openai` with the version that wrote the
+transaction. Substitute the affected built-in provider (use `nvidia_nim` for
+the isolated NVIDIA NIM store). Confirm to retry recovery even if the journal
+unlink is already visible. The command does not load model defaults, ask for
+a new key, or contact the provider. Do not downgrade if recovery fails.
 A normal read or successful `setup --status` does not confirm durable cleanup. Older binaries reject a pending transaction with an
 unsupported version; do not work around that error. Status reports unavailable or interrupted
 credential stores without attempting journal recovery. Do not delete lock

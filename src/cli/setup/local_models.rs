@@ -267,16 +267,19 @@ mod tests {
             Err(Failure::Unavailable)
         );
         assert_eq!(
-            fixture(
-                Runtime::Ollama,
-                "200 OK",
-                "",
-                &" ".repeat(MAX_BYTES as usize + 1)
-            ),
+            fetch(Runtime::Ollama, ([192, 0, 2, 1], 80).into()),
             Err(Failure::Invalid)
         );
+    }
+
+    #[test]
+    fn rejects_valid_json_only_when_it_exceeds_the_response_limit() {
+        let body = r#"{"models":[]}"#;
+        let mut padded = format!("{body}{}", " ".repeat(MAX_BYTES as usize - body.len()));
+        assert_eq!(fixture(Runtime::Ollama, "200 OK", "", &padded), Ok(vec![]));
+        padded.push(' ');
         assert_eq!(
-            fetch(Runtime::Ollama, ([192, 0, 2, 1], 80).into()),
+            fixture(Runtime::Ollama, "200 OK", "", &padded),
             Err(Failure::Invalid)
         );
     }

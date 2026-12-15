@@ -5,8 +5,9 @@ use super::{
 };
 use crate::brain::{provider_descriptors, AuthFieldRole, ProviderDecisionSourceRegistry};
 use crate::cli::settings::{
-    load_credentials, load_credentials_for_browse, provider_profile_epoch,
-    sync_provider_profile_directory, sync_provider_settings_entry, CredentialStoreError,
+    credential_recovery_checkpoint, credential_setup_retry_exists, load_credentials_for_browse,
+    provider_profile_epoch, recover_confirmed_credentials, sync_provider_profile_directory,
+    sync_provider_settings_entry, CredentialStoreError,
 };
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -107,6 +108,98 @@ impl Change {
         })
     }
 
+    fn store_path(self, paths: &UserSettingsPaths) -> std::path::PathBuf {
+        if self.name == NVIDIA_NIM_API_KEY {
+            paths.nvidia_nim_credentials()
+        } else {
+            paths.credentials.clone()
+        }
+    }
+
+    fn store_label(self) -> &'static str {
+        if self.name == NVIDIA_NIM_API_KEY {
+            "isolated NVIDIA NIM credential store"
+        } else {
+            "shared credential store used by multiple providers"
+        }
+    }
+
+    fn finish_recovery(
+        paths: &UserSettingsPaths,
+        path: &Path,
+        checkpoint: crate::cli::settings::CredentialRecoveryCheckpoint,
+        sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> Result<Option<CredentialStore>, String> {
+        let store = recover_confirmed_credentials(path, checkpoint).map_err(|cause| {
+            format!("{cause}; retry recovery if the pending change is different")
+        })?;
+        if path == paths.nvidia_nim_credentials() {
+            sync_config_directory(&paths.model).map_err(|cause| {
+                format!(
+                    "could not synchronize the configuration directory: {}",
+                    cause.kind()
+                )
+            })?;
+        }
+        Ok(store)
+    }
+
+    pub(super) fn recover(
+        self,
+        paths: &UserSettingsPaths,
+        input: &mut dyn Read,
+        output: &mut dyn Write,
+        error: &mut dyn Write,
+    ) -> io::Result<i32> {
+        if !cfg!(unix) {
+            return usage_error(error, Some("setup"), PLATFORM_UNAVAILABLE);
+        }
+        let path = self.store_path(paths);
+        let epoch = match provider_profile_epoch(paths) {
+            Ok(epoch) => epoch,
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        };
+        match credential_setup_retry_exists(&path) {
+            Ok(true) => {}
+            Ok(false) => {
+                writeln!(
+                    output,
+                    "No saved credential store for {}. No settings changed.",
+                    self.selector
+                )?;
+                return Ok(0);
+            }
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        }
+        let checkpoint = match credential_recovery_checkpoint(&path) {
+            Ok(checkpoint) => checkpoint,
+            Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+        };
+        if !prompt_yes_no(
+            input,
+            output,
+            &format!("Retry recovery of the {}? [y/N] ", self.store_label()),
+            false,
+        )? {
+            writeln!(output, "No settings changed.")?;
+            return Ok(0);
+        }
+        let _guard = match lock_unchanged_settings(paths, epoch) {
+            Ok(guard) => guard,
+            Err(cause) => return usage_error(error, Some("setup"), &cause),
+        };
+        if let Err(cause) =
+            Self::finish_recovery(paths, &path, checkpoint, sync_provider_profile_directory)
+        {
+            return usage_error(error, Some("setup"), &cause);
+        }
+        writeln!(
+            output,
+            "Credential store recovery completed. No new key or model default was saved."
+        )?;
+        Ok(0)
+    }
+
     pub(super) fn run(
         self,
         paths: &UserSettingsPaths,
@@ -120,11 +213,8 @@ impl Change {
         if !cfg!(unix) {
             return usage_error(error, Some("setup"), PLATFORM_UNAVAILABLE);
         }
-        let path = if self.name == NVIDIA_NIM_API_KEY {
-            paths.nvidia_nim_credentials()
-        } else {
-            paths.credentials.clone()
-        };
+        let path = self.store_path(paths);
+        let mut recovered = false;
         // No lock creation, recovery or writes before confirmation.
         let epoch = match provider_profile_epoch(paths) {
             Ok(epoch) => epoch,
@@ -133,10 +223,17 @@ impl Change {
         let mut store = match load_credentials_for_browse(&path) {
             Ok(value) => value.unwrap_or_else(CredentialStore::empty),
             Err(CredentialStoreError::TransactionInterrupted(_)) => {
+                let checkpoint = match credential_recovery_checkpoint(&path) {
+                    Ok(checkpoint) => checkpoint,
+                    Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
+                };
                 if !prompt_yes_no(
                     input,
                     output,
-                    &format!("Recover the interrupted credential change for {} before continuing? [y/N] ", self.selector),
+                    &format!(
+                        "Recover the interrupted change in the {} before continuing? [y/N] ",
+                        self.store_label()
+                    ),
                     false,
                 )? {
                     writeln!(output, "No settings changed.")?;
@@ -146,8 +243,16 @@ impl Change {
                     Ok(guard) => guard,
                     Err(cause) => return usage_error(error, Some("setup"), &cause),
                 };
-                match load_credentials(&path) {
-                    Ok(value) => value.unwrap_or_else(CredentialStore::empty),
+                match Self::finish_recovery(
+                    paths,
+                    &path,
+                    checkpoint,
+                    sync_provider_profile_directory,
+                ) {
+                    Ok(value) => {
+                        recovered = true;
+                        value.unwrap_or_else(CredentialStore::empty)
+                    }
                     Err(cause) => return usage_error(error, Some("setup"), &cause.to_string()),
                 }
             }
@@ -202,7 +307,14 @@ impl Change {
             ),
             false,
         )? {
-            writeln!(output, "No settings changed.")?;
+            if recovered {
+                writeln!(
+                    output,
+                    "Credential recovery completed; the new key change was canceled."
+                )?;
+            } else {
+                writeln!(output, "No settings changed.")?;
+            }
             return Ok(0);
         }
         // save_credentials rejects a stale key reference under its document lock.
@@ -340,7 +452,8 @@ fn interrupted_isolated_remove_recovers_only_with_consent_and_without_model_setu
         .exists());
 
     let output = invoke(b"y\n");
-    assert!(output.contains("Recover the interrupted credential change"));
+    assert!(output
+        .contains("Recover the interrupted change in the isolated NVIDIA NIM credential store"));
     assert!(output.contains("No saved key"));
     assert!(!journal.exists());
     assert_eq!(std::fs::read(&paths.model).unwrap(), b"unchanged model");
@@ -348,4 +461,134 @@ fn interrupted_isolated_remove_recovers_only_with_consent_and_without_model_setu
         std::fs::read(&paths.credentials).unwrap(),
         b"untouched shared store"
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn recovery_only_retries_selected_store_without_loading_malformed_defaults() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let lock = path.with_file_name("credentials.json.lock");
+    let journal = path.with_file_name("credentials.json.pending");
+    let pending = br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#;
+    let recover = Change::resolve("nvidia_nim", false).unwrap();
+    let invoke = |mut response: &[u8]| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            recover
+                .recover(&paths, &mut response, &mut out, &mut err)
+                .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert!(err.is_empty());
+        String::from_utf8(out).unwrap()
+    };
+
+    assert!(invoke(b"").contains("No saved credential store"));
+    assert!(!paths.model.parent().unwrap().exists());
+    write_private_file(&lock, b"", "fixture lock").unwrap();
+    write_private_file(&journal, pending, "fixture journal").unwrap();
+    write_private_file(&paths.model, b"[[malformed default", "fixture default").unwrap();
+    write_private_file(
+        &paths.credentials,
+        b"untouched shared store",
+        "fixture store",
+    )
+    .unwrap();
+    assert!(invoke(b"n\n").contains("No settings changed."));
+    assert_eq!(std::fs::read(&journal).unwrap(), pending);
+    for _ in 0..2 {
+        let output = invoke(b"y\n");
+        assert!(output.contains("Credential store recovery completed."));
+        assert!(!journal.exists() && !path.exists());
+        assert_eq!(std::fs::read(&paths.model).unwrap(), b"[[malformed default");
+        assert_eq!(
+            std::fs::read(&paths.credentials).unwrap(),
+            b"untouched shared store"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_key_cancellation_reports_approved_recovery_without_saving_new_key() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let journal = paths.credentials.with_file_name("credentials.json.pending");
+    let pending = br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#;
+    write_private_file(
+        &paths.credentials.with_file_name("credentials.json.lock"),
+        b"",
+        "fixture lock",
+    )
+    .unwrap();
+    write_private_file(&journal, pending, "fixture journal").unwrap();
+    let change = Change::resolve("openai", false).unwrap();
+    let invoke = |mut response: &[u8], prompt_expected| {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut prompted = false;
+        assert_eq!(
+            change
+                .run(&paths, &mut response, &mut out, &mut err, |_, _| {
+                    prompted = true;
+                    Ok("synthetic-key".into())
+                })
+                .unwrap(),
+            0,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        assert_eq!(prompted, prompt_expected);
+        assert!(err.is_empty());
+        String::from_utf8(out).unwrap()
+    };
+    assert!(invoke(b"n\n", false).contains("No settings changed."));
+    assert!(journal.exists());
+    let message = invoke(b"y\nn\n", true);
+    assert!(message.contains("Credential recovery completed; the new key change was canceled."));
+    assert!(!message.contains("No settings changed."));
+    assert!(!journal.exists() && !paths.credentials.exists() && !paths.model.exists());
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
+    use crate::cli::settings::write_private_file;
+    let directory = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&directory);
+    let path = paths.nvidia_nim_credentials();
+    let journal = path.with_file_name("credentials.json.pending");
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#,
+        "fixture journal",
+    )
+    .unwrap();
+    let _guard = lock_provider_settings(&paths).unwrap();
+    let mut attempts = 0;
+    for fail in [true, false] {
+        let checkpoint = credential_recovery_checkpoint(&path).unwrap();
+        let result = Change::finish_recovery(&paths, &path, checkpoint, |configuration| {
+            assert_eq!(configuration, paths.model);
+            assert!(!journal.exists());
+            attempts += 1;
+            if fail {
+                Err(io::Error::other("fixture parent sync failure"))
+            } else {
+                sync_provider_profile_directory(configuration)
+            }
+        });
+        if fail {
+            assert!(result.err().unwrap().contains("configuration directory"));
+        } else {
+            assert!(result.unwrap().is_none());
+        }
+    }
+    assert_eq!(attempts, 2);
+    assert!(!path.exists() && !paths.credentials.exists() && !paths.model.exists());
 }

@@ -87,7 +87,9 @@ pub(super) fn run(
         [argument] if argument == "--status" => (SetupMode::Status, false),
         [status, json] if status == "--status" && json == "--json" => (SetupMode::Status, true),
         [argument] if argument == "--reset" => (SetupMode::Reset, false),
-        [option, selector] if option == "--save-key" || option == "--remove-key" => {
+        [option, selector]
+            if option == "--save-key" || option == "--remove-key" || option == "--recover-key" =>
+        {
             let Some(change) = selector
                 .to_str()
                 .and_then(|id| saved_key::Change::resolve(id, option == "--remove-key"))
@@ -98,7 +100,11 @@ pub(super) fn run(
                     "use a canonical built-in provider with one dedicated API key",
                 );
             };
-            (SetupMode::SavedKey(change), false)
+            if option == "--recover-key" {
+                (SetupMode::RecoverKey(change), false)
+            } else {
+                (SetupMode::SavedKey(change), false)
+            }
         }
         _ => return usage_error(error, Some("setup"), "unrecognized or duplicate option"),
     };
@@ -108,7 +114,9 @@ pub(super) fn run(
     }
     if !cfg!(unix) {
         let unavailable = match mode {
-            SetupMode::SavedKey(_) => Some(saved_key::PLATFORM_UNAVAILABLE),
+            SetupMode::SavedKey(_) | SetupMode::RecoverKey(_) => {
+                Some(saved_key::PLATFORM_UNAVAILABLE)
+            }
             SetupMode::AddProfile | SetupMode::Activation(_) => Some(
                 "guided provider profile changes are unavailable on this platform because profile-store durability cannot be verified; no settings changed",
             ),
@@ -145,6 +153,9 @@ pub(super) fn run(
     }
     if let SetupMode::SavedKey(change) = mode {
         return change.run(&paths, input, output, error, input::prompt_required_secret);
+    }
+    if let SetupMode::RecoverKey(change) = mode {
+        return change.recover(&paths, input, output, error);
     }
     if mode == SetupMode::Reset {
         return reset_settings(&paths, input, output, error);

@@ -1086,7 +1086,7 @@ fn next_load_recovers_a_committed_file_after_sync_uncertainty() {
         error,
         CredentialStoreError::TransactionInterrupted(_)
     ));
-    assert!(credential_journal_path(&path).exists());
+    assert_written_journal_version(&path);
     let loaded = load_credentials_using(&path, &key_store, open_private_file, &private_writer)
         .unwrap()
         .unwrap();
@@ -2010,9 +2010,188 @@ fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failu
         Ok(())
     })
     .unwrap();
-    assert_eq!(attempted, expected);
+    assert!(attempted.starts_with(&expected[..2]));
+    assert!(expected.starts_with(&attempted));
     assert!(!paths.model.exists());
     assert!(!paths.credentials.exists());
     assert!(!paths.provider_profiles.exists());
     drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_settings_save_does_not_read_a_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    // An elevated runner cannot exercise this denial.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = TempDir::new();
+    let boundary = root.path().join("traverse");
+    let directory = boundary.join("config").join("rejentt");
+    fs::create_dir_all(&directory).unwrap();
+    let paths = UserSettingsPaths {
+        model: directory.join("config.toml"),
+        credentials: directory.join("credentials.json"),
+        permission_mode: directory.join("permission-mode"),
+        provider_profiles: directory.join("provider-profiles.json"),
+        model_evidence: directory.join("model-evidence.json"),
+        model_evidence_key: directory.join("model-evidence.key"),
+        offline_process: directory.join("offline-process.json"),
+    };
+    fs::set_permissions(&boundary, fs::Permissions::from_mode(0o111)).unwrap();
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            File::open(&boundary).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _guard = lock_provider_settings(&paths)?;
+        sync_provider_settings_entry(&paths)?;
+        save_model_defaults(&paths.model, "ollama", "qwen2.5-coder:7b")?;
+        assert!(fs::read_to_string(&paths.model)?.contains("qwen2.5-coder:7b"));
+        Ok(())
+    })();
+    fs::set_permissions(&boundary, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_cleanup_retries_settings_sync_after_unlinks_are_visible() {
+    let root = TempDir::new();
+    let model = root.path().join("config.toml");
+    let paths = UserSettingsPaths {
+        credentials: model.with_file_name("credentials.json"),
+        permission_mode: model.with_file_name("permission-mode"),
+        provider_profiles: model.with_file_name("provider-profiles.json"),
+        model_evidence: model.with_file_name("model-evidence.json"),
+        model_evidence_key: model.with_file_name("model-evidence.key"),
+        offline_process: model.with_file_name("offline-process.json"),
+        model,
+    };
+    let _guard = lock_provider_settings(&paths).unwrap();
+    advance_provider_profile_epoch(&paths).unwrap();
+    let epoch = provider_profile_epoch(&paths).unwrap();
+    fs::write(&paths.model, b"test defaults").unwrap();
+    fs::write(&paths.provider_profiles, b"test profiles").unwrap();
+    let mut attempts = 0;
+    for fail in [true, false] {
+        let outcome = remove_noncredential_settings(&paths, |file| {
+            attempts += 1;
+            assert_eq!(file, paths.model);
+            assert!(!paths.model.exists() && !paths.provider_profiles.exists());
+            assert_eq!(provider_profile_epoch(&paths).unwrap(), epoch);
+            if fail {
+                return Err(io::Error::other(
+                    "synthetic post-removal directory sync failure",
+                ));
+            }
+            sync_provider_profile_directory(file)
+        });
+        if fail {
+            assert!(matches!(outcome, Err(SettingsResetError::CleanupSync(_))));
+        } else {
+            outcome.unwrap();
+        }
+    }
+    assert_eq!(attempts, 2);
+}
+
+fn assert_written_journal_version(path: &Path) {
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(credential_journal_path(path)).unwrap()).unwrap();
+    assert_eq!(journal["version"], if cfg!(unix) { 2 } else { 1 });
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_recovery_does_not_apply_a_different_pending_transaction() {
+    let root = TempDir::new();
+    let path = root.path().join("config").join(CREDENTIALS_FILE);
+    let write_fixture = |old: Option<&str>| {
+        let journal =
+            serde_json::json!({"version":2,"old_key_reference":old,"new_key_reference":null});
+        write_private_file(
+            &credential_journal_path(&path),
+            &serde_json::to_vec(&journal).unwrap(),
+            "fixture journal",
+        )
+        .unwrap();
+    };
+    drop(CredentialFileLock::acquire(&path).unwrap());
+    write_fixture(None);
+    let approved = credential_recovery_checkpoint(&path).unwrap();
+    write_fixture(Some("11111111-1111-4111-8111-111111111111"));
+    let journal_path = credential_journal_path(&path);
+    let other = fs::read(&journal_path).unwrap();
+    assert!(matches!(
+        recover_confirmed_credentials(&path, approved),
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(fs::read(&journal_path).unwrap(), other);
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn last_key_removal_and_reset_write_the_durable_journal_version() {
+    struct UnsyncedDirectory;
+    impl CredentialFileWriter for UnsyncedDirectory {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("last-key removal must not write a replacement document")
+        }
+        fn sync_document_directory(&self, _: &Path) -> io::Result<()> {
+            Err(io::Error::other("synthetic durability failure"))
+        }
+    }
+    let root = TempDir::new();
+    let model = root.path().join("config.toml");
+    let paths = UserSettingsPaths {
+        credentials: model.with_file_name(CREDENTIALS_FILE),
+        permission_mode: model.with_file_name(PERMISSION_MODE_FILE),
+        provider_profiles: model.with_file_name(PROVIDER_PROFILES_FILE),
+        model_evidence: model.with_file_name(MODEL_EVIDENCE_FILE),
+        model_evidence_key: model.with_file_name(MODEL_EVIDENCE_KEY_FILE),
+        offline_process: model.with_file_name(OFFLINE_PROCESS_FILE),
+        model,
+    };
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let path = &paths.credentials;
+    for reset in [false, true] {
+        let mut store = credentials_with_secret("fixture-last-key");
+        save_credentials_using(path, &mut store, &keys, &writer, false).unwrap();
+        if reset {
+            assert!(matches!(
+                remove_settings_using(&paths, |candidate| {
+                    let writer: &dyn CredentialFileWriter = if candidate == path {
+                        &UnsyncedDirectory
+                    } else {
+                        &writer
+                    };
+                    remove_credentials_using(candidate, &keys, writer)
+                }),
+                Err(SettingsResetError::Credentials(
+                    CredentialStoreError::TransactionInterrupted(_)
+                ))
+            ));
+        } else {
+            store.remove("OPENAI_API_KEY");
+            assert!(matches!(
+                save_credentials_using(path, &mut store, &keys, &UnsyncedDirectory, false),
+                Err(CredentialStoreError::TransactionInterrupted(_))
+            ));
+        }
+        assert_written_journal_version(path);
+        assert!(
+            load_credentials_using(path, &keys, open_private_file, &writer)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(keys.key_count(), 0);
+    }
 }

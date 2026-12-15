@@ -1046,7 +1046,7 @@ fn dedicated_saved_key_rejects_locked_store_and_conflicting_rotation() {
 
 #[test]
 fn setup_does_not_accept_a_key_as_an_argument_or_echo_it() {
-    for option in ["--save-key", "--remove-key"] {
+    for option in ["--save-key", "--remove-key", "--recover-key"] {
         let mut error = Vec::new();
         let args = [option.into(), "openai".into(), "synthetic-argument".into()];
         let mut output = Vec::new();

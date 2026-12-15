@@ -550,28 +550,63 @@ fn load_credentials_for_setup_using(
     if !cfg!(unix) {
         return load_credentials_using(path, key_store, open_private_file, writer);
     }
-    // A prior removal can leave neither the store nor its journal, but every
-    // transaction also holds a lock in the store directory.
-    if !credential_file_or_journal_exists(path)? {
-        let lock = path.with_file_name(CREDENTIAL_LOCK_FILE);
-        match fs::symlink_metadata(&lock) {
-            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(cause) => {
-                return Err(CredentialStoreError::io(
-                    SettingsIoAction::Inspect,
-                    &lock,
-                    cause,
-                ));
-            }
-            Ok(_) => {}
-        }
+    if !credential_setup_retry_exists(path)? {
+        return Ok(None);
     }
     let _lock = CredentialFileLock::acquire(path)?;
+    recover_and_load_settings_credential(path, key_store, writer)
+}
+
+// Capture only a validated journal identity; never display its vault references.
+pub(super) struct CredentialRecoveryCheckpoint(Option<CredentialTransaction>);
+
+pub(super) fn credential_recovery_checkpoint(
+    path: &Path,
+) -> Result<CredentialRecoveryCheckpoint, CredentialStoreError> {
+    credential_transaction::read_credential_journal(path).map(CredentialRecoveryCheckpoint)
+}
+
+pub(super) fn recover_confirmed_credentials(
+    path: &Path,
+    expected: CredentialRecoveryCheckpoint,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    let key_store = credential_vault::default_master_key_store();
+    let _lock = CredentialFileLock::acquire(path)?;
+    if credential_recovery_checkpoint(path)?.0 != expected.0 {
+        return Err(CredentialStoreError::TransactionInterrupted(
+            path.to_owned(),
+        ));
+    }
+    recover_and_load_settings_credential(path, &*key_store, &PrivateCredentialFileWriter)
+}
+
+fn recover_and_load_settings_credential(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
     recover_credential_transaction(path, key_store, open_private_file, writer)?;
     writer
         .sync_document_directory(path)
         .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
     load_credentials_unlocked(path, key_store, open_private_file)
+}
+
+// Removal can leave only the lock after unlinking the store and its journal.
+pub(super) fn credential_setup_retry_exists(path: &Path) -> Result<bool, CredentialStoreError> {
+    if credential_file_or_journal_exists(path)? {
+        return Ok(true);
+    }
+    let lock = path.with_file_name(CREDENTIAL_LOCK_FILE);
+    match fs::symlink_metadata(&lock) {
+        Ok(_) => Ok(true),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(cause) => Err(CredentialStoreError::io(
+            SettingsIoAction::Inspect,
+            &lock,
+            cause,
+        )),
+    }
 }
 
 /// Inspect saved credentials for display only. Do not create or recover a
@@ -1109,6 +1144,7 @@ pub(super) enum SettingsResetError {
     UnfencedReset(PrivateFileWriteError),
     Credentials(CredentialStoreError),
     File(SettingsFileRemovalError),
+    CleanupSync(io::Error),
     RoutingState(super::task_routing_state::TaskRoutingStateError),
     Multiple(Box<Self>, Box<Self>),
 }
@@ -1137,6 +1173,9 @@ impl fmt::Display for SettingsResetError {
             }
             Self::Credentials(cause) => fmt::Display::fmt(cause, formatter),
             Self::File(cause) => fmt::Display::fmt(cause, formatter),
+            Self::CleanupSync(cause) => {
+                write!(formatter, "could not synchronize reset settings: {cause}")
+            }
             Self::RoutingState(cause) => fmt::Display::fmt(cause, formatter),
             Self::Multiple(primary, additional) => {
                 write!(formatter, "{primary}; additionally: {additional}")
@@ -1151,6 +1190,7 @@ impl std::error::Error for SettingsResetError {
             Self::ProfileEpoch(cause) | Self::UnfencedReset(cause) => Some(cause),
             Self::Credentials(cause) => Some(cause),
             Self::File(cause) => Some(cause),
+            Self::CleanupSync(cause) => Some(cause),
             Self::RoutingState(cause) => Some(cause),
             Self::Multiple(primary, _) => Some(primary.as_ref()),
         }
@@ -1259,25 +1299,54 @@ fn persist_provider_profile_epoch(path: &Path) -> Result<(), PrivateFileWriteErr
     )
 }
 
-// A sync inside the settings directory does not commit its own entry.
-// Recursive creation can create more than one ancestor, and a failed attempt
-// can leave those directories visible. Sync the resolved chain on every retry
-// rather than treating an already visible directory as a durable boundary.
+// Sync the entries setup could have created, including ones left visible by
+// an interrupted attempt. An ancestor that allows traversal but not creation
+// is the external boundary: setup could not have created entries inside it.
 pub(super) fn sync_provider_settings_entry(paths: &UserSettingsPaths) -> io::Result<()> {
-    sync_provider_settings_entry_using(paths, sync_parent_directory)
+    #[cfg(unix)]
+    {
+        sync_provider_settings_entry_using(paths, sync_parent_directory)
+    }
+    #[cfg(not(unix))]
+    {
+        sync_provider_profile_directory(&paths.model)
+    }
 }
 
+#[cfg(unix)]
 fn sync_provider_settings_entry_using(
     paths: &UserSettingsPaths,
     mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     let directory = paths
         .model
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings directory"))?;
     let directory = directory.canonicalize()?;
     for parent in directory.ancestors().skip(1) {
-        sync_directory(parent)?;
+        let path = std::ffi::CString::new(parent.as_os_str().as_bytes())?;
+        let access = |mode| {
+            // SAFETY: path is a live NUL-terminated string; flags use effective user access.
+            if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) }
+                == 0
+            {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            }
+        };
+        access(libc::X_OK)?;
+        match access(libc::W_OK) {
+            Ok(()) => sync_directory(parent)?,
+            Err(cause)
+                if cause.kind() == io::ErrorKind::PermissionDenied
+                    || cause.raw_os_error() == Some(libc::EROFS) =>
+            {
+                break
+            }
+            Err(cause) => return Err(cause),
+        }
     }
     Ok(())
 }
@@ -1290,6 +1359,13 @@ pub(super) fn sync_provider_profile_directory(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
+    remove_settings_using(paths, remove_credentials)
+}
+
+fn remove_settings_using(
+    paths: &UserSettingsPaths,
+    mut remove_store: impl FnMut(&Path) -> Result<(), CredentialStoreError>,
+) -> Result<(), SettingsResetError> {
     let _settings = lock_provider_settings(paths).map_err(SettingsResetError::Credentials)?;
     // Reset is the only cooperating writer that can remove an existing profile
     // identity. Invalidate old confirmations before any destructive effects.
@@ -1305,19 +1381,28 @@ pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsR
     }
     // Attempt both vault removals before touching unrelated settings. A failure
     // in either vault must not leave the other vault unprocessed.
-    let shared = remove_credentials(&paths.credentials).map_err(SettingsResetError::Credentials);
-    let isolated = remove_credentials(&paths.nvidia_nim_credentials())
-        .map_err(SettingsResetError::Credentials);
+    let shared = remove_store(&paths.credentials).map_err(SettingsResetError::Credentials);
+    let isolated =
+        remove_store(&paths.nvidia_nim_credentials()).map_err(SettingsResetError::Credentials);
     if shared.is_err() {
         return SettingsResetError::combine(epoch, SettingsResetError::combine(shared, isolated));
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
-    let cleanup = remove_noncredential_settings(paths);
+    let cleanup = remove_noncredential_settings(paths, sync_provider_profile_directory);
     SettingsResetError::combine(epoch, SettingsResetError::combine(isolated, cleanup))
 }
 
-fn remove_noncredential_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
+fn remove_noncredential_settings(
+    paths: &UserSettingsPaths,
+    sync_directory_of: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), SettingsResetError> {
+    let cleanup = remove_noncredential_files(paths);
+    let sync = sync_directory_of(&paths.model).map_err(SettingsResetError::CleanupSync);
+    SettingsResetError::combine(cleanup, sync)
+}
+
+fn remove_noncredential_files(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
     for (path, description) in [
         (paths.provider_profiles.as_path(), "provider profiles"),
         (&paths.model_evidence, "provider evidence"),
