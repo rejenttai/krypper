@@ -1088,3 +1088,76 @@ fn setup_does_not_accept_a_key_as_an_argument_or_echo_it() {
         assert!(!String::from_utf8_lossy(&output).contains("synthetic-argument"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn guided_setup_retries_only_the_selected_credential_store() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // A privileged UID does not exercise the denied read/write lock open.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for nvidia in [true, false] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = settings_paths(&directory);
+        fs::create_dir_all(paths.model.parent().unwrap()).unwrap();
+        fs::set_permissions(
+            paths.model.parent().unwrap(),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        let shared_lock = paths.credentials.with_file_name("credentials.json.lock");
+        fs::write(&shared_lock, b"").unwrap();
+        fs::set_permissions(&shared_lock, fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&shared_lock)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied,
+        );
+
+        let mut input = if nvidia {
+            &b"NVIDIA NIM\nnvidia/nemotron-3-nano-omni-30b-a3b-reasoning\ny\nn\n"[..]
+        } else {
+            &b"OpenAI\ngpt-4.1\ny\nn\n"[..]
+        };
+        let mut error = Vec::new();
+        let mut collected = false;
+        let result = configure_with_credentials(
+            &paths,
+            &mut input,
+            &mut Vec::new(),
+            &mut error,
+            |_, _, _, selected| {
+                collected = true;
+                selected.insert(NVIDIA_NIM_API_KEY, "synthetic-isolated".into());
+                Ok(())
+            },
+        )
+        .unwrap();
+        if nvidia {
+            assert_eq!(result, 0, "{}", String::from_utf8_lossy(&error));
+            assert!(collected);
+            assert!(paths.nvidia_nim_credentials().exists());
+            assert!(paths.model.exists());
+        } else {
+            assert_eq!(result, 2);
+            assert!(!collected);
+            assert!(String::from_utf8_lossy(&error).contains("credential"));
+            assert!(!paths.model.exists());
+        }
+        assert!(!paths.credentials.exists());
+        assert!(!paths
+            .credentials
+            .with_file_name("credentials.json.pending")
+            .exists());
+        assert_eq!(
+            fs::metadata(&shared_lock).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+    }
+}

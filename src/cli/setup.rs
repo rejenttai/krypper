@@ -24,10 +24,11 @@ use status::show_status;
 use super::config::{load_model_defaults, RoutingMode};
 use super::help::{usage_error, write_setup_help};
 use super::settings::{
-    ensure_shared_credentials_unchanged, load_credentials_for_setup, load_legacy_credentials,
-    lock_provider_settings, save_credentials, save_credentials_after_approved_migration,
-    save_model_configuration, save_nvidia_with_approved_migration, user_settings_paths,
-    CredentialStore, CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    credential_file_or_journal_exists, ensure_shared_credentials_unchanged,
+    load_credentials_for_setup, load_legacy_credentials, lock_provider_settings, save_credentials,
+    save_credentials_after_approved_migration, save_model_configuration,
+    save_nvidia_with_approved_migration, user_settings_paths, CredentialStore,
+    CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use super::setup_probe::test_connection;
 use crate::brain::ProviderDescriptor;
@@ -165,7 +166,18 @@ fn configure_with_credentials(
             Ok(defaults) => defaults,
             Err(message) => return usage_error(error, Some("setup"), &message),
         };
-    let mut credentials = match load_credentials_for_setup(&paths.credentials) {
+    // Before provider selection, do not make a lock-only retry in the shared
+    // store a prerequisite for an isolated NVIDIA operation.
+    let shared_needs_read = match credential_file_or_journal_exists(&paths.credentials) {
+        Ok(exists) => exists,
+        Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
+    };
+    let initial_shared = if shared_needs_read {
+        load_credentials_for_setup(&paths.credentials)
+    } else {
+        Ok(None)
+    };
+    let mut credentials = match initial_shared {
         Ok(Some(credentials)) => credentials,
         Ok(None) => CredentialStore::empty(),
         Err(CredentialStoreError::LegacyPlaintext(_)) => {
@@ -230,6 +242,19 @@ fn configure_with_credentials(
         .auth_fields
         .iter()
         .any(|field| field.name == NVIDIA_NIM_API_KEY);
+    if !nvidia_nim && !shared_needs_read {
+        match load_credentials_for_setup(&paths.credentials) {
+            Ok(None) => {}
+            Ok(Some(_)) | Err(CredentialStoreError::LegacyPlaintext(_)) => {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "shared credentials changed during setup; run `rejentt setup` again",
+                );
+            }
+            Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
+        }
+    }
     let isolated_path = paths.nvidia_nim_credentials();
     let mut isolated = if nvidia_nim {
         match load_credentials_for_setup(&isolated_path) {

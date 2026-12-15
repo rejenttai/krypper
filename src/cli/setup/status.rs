@@ -5,7 +5,8 @@ use super::super::provider_profiles::load_provider_profiles;
 #[cfg(target_os = "linux")]
 use super::super::settings::load_offline_process_configuration;
 use super::super::settings::{
-    load_credentials_for_browse, load_permission_mode, user_settings_paths, UserSettingsPaths,
+    load_credentials_for_browse, load_permission_mode, user_settings_paths, CredentialStoreError,
+    UserSettingsPaths,
 };
 use super::{has_config_override, provider_label};
 use std::io::{self, Write};
@@ -34,7 +35,32 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
     let credentials = match load_credentials_for_browse(&paths.credentials) {
         Ok(credentials) => credentials,
         Err(message) => {
-            writeln!(output, "rejentt setup: {message}")?;
+            if json {
+                let (code, guidance) = match message {
+                    CredentialStoreError::TransactionInterrupted(_) => (
+                        "credential_recovery_required",
+                        "Run rejentt setup --recover-key openai to retry the shared store.",
+                    ),
+                    CredentialStoreError::MissingBrowseLock(_)
+                    | CredentialStoreError::LegacyPlaintext(_) => (
+                        "credential_inspection_unavailable",
+                        "Run rejentt setup and approve migration if prompted.",
+                    ),
+                    _ => (
+                        "credential_inspection_unavailable",
+                        "Check the shared credential store and system vault before retrying.",
+                    ),
+                };
+                writeln!(
+                    output,
+                    "{}",
+                    serde_json::json!({
+                        "error": {"code": code, "store": "shared", "message": guidance}
+                    })
+                )?;
+            } else {
+                writeln!(output, "rejentt setup: {message}")?;
+            }
             return Ok(2);
         }
     };
@@ -322,7 +348,20 @@ mod tests {
                     assert_eq!(std::fs::read(&journal).unwrap(), pending);
                     assert!(!path.exists());
                     if path == paths.credentials {
-                        assert_ne!(code, 0);
+                        assert_eq!(code, 2);
+                        if json {
+                            let result: serde_json::Value =
+                                serde_json::from_slice(&output).unwrap();
+                            assert_eq!(result["error"]["code"], "credential_recovery_required");
+                            assert_eq!(result["error"]["store"], "shared");
+                            assert!(result["error"]["message"]
+                                .as_str()
+                                .unwrap()
+                                .contains("--recover-key openai"));
+                            assert!(!String::from_utf8_lossy(&output).contains("credentials.json"));
+                        } else {
+                            assert!(String::from_utf8_lossy(&output).contains("interrupted update"));
+                        }
                     } else {
                         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
                         assert!(String::from_utf8(output).unwrap().contains("unavailable"));

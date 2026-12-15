@@ -1722,7 +1722,8 @@ fn reset_stops_before_removing_settings_if_confirmation_generation_cannot_advanc
     fs::write(&paths.model, b"synthetic-defaults").unwrap();
     let marker = root.join(PROVIDER_PROFILE_EPOCH_FILE);
     fs::create_dir(&marker).unwrap();
-    fs::create_dir(root.join(PROVIDER_PROFILE_RECOVERY_EPOCH_FILE)).unwrap();
+    let recovery_marker = root.join(PROVIDER_PROFILE_RECOVERY_EPOCH_FILE);
+    fs::create_dir(&recovery_marker).unwrap();
 
     let error = remove_settings(&paths).unwrap_err();
     assert!(matches!(error, SettingsResetError::Multiple(_, _)));
@@ -1730,6 +1731,24 @@ fn reset_stops_before_removing_settings_if_confirmation_generation_cannot_advanc
     assert!(load_credentials(&paths.credentials).unwrap().is_some());
     assert!(load_credentials(&isolated).unwrap().is_some());
     assert_eq!(fs::read(&paths.model).unwrap(), b"synthetic-defaults");
+
+    fs::remove_dir(&recovery_marker).unwrap();
+    fs::create_dir(&paths.provider_profiles).unwrap();
+    let cleanup = remove_settings(&paths).unwrap_err();
+    assert!(matches!(cleanup, SettingsResetError::File(_)));
+    assert!(!paths.credentials.exists());
+    assert!(!isolated.exists());
+    let first_recovery = provider_profile_epoch(&paths).unwrap().unwrap();
+    assert!(paths.model.exists());
+
+    fs::remove_dir(&paths.provider_profiles).unwrap();
+    remove_settings(&paths).unwrap();
+    assert!(!paths.model.exists());
+    assert!(marker.is_dir());
+    assert_ne!(
+        provider_profile_epoch(&paths).unwrap(),
+        Some(first_recovery)
+    );
 }
 
 #[test]
@@ -2004,12 +2023,19 @@ fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failu
     assert_eq!(error.kind(), io::ErrorKind::Other);
     assert_eq!(attempted, expected[..2]);
 
+    use std::os::unix::fs::PermissionsExt;
+    let original_mode = fs::metadata(&expected[1]).unwrap().permissions();
+    fs::set_permissions(&expected[1], fs::Permissions::from_mode(0o500)).unwrap();
     attempted.clear();
-    sync_provider_settings_entry_using(&paths, |parent| {
+    let retry = sync_provider_settings_entry_using(&paths, |parent| {
         attempted.push(parent.to_owned());
+        if parent == expected[1] {
+            sync_parent_directory(parent)?;
+        }
         Ok(())
-    })
-    .unwrap();
+    });
+    fs::set_permissions(&expected[1], original_mode).unwrap();
+    retry.unwrap();
     assert!(attempted.starts_with(&expected[..2]));
     assert!(expected.starts_with(&attempted));
     assert!(!paths.model.exists());
@@ -2020,7 +2046,7 @@ fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failu
 
 #[cfg(unix)]
 #[test]
-fn provider_settings_save_does_not_read_a_search_only_ancestor() {
+fn settings_sync_fails_closed_at_an_unreadable_search_only_ancestor() {
     use std::os::unix::fs::PermissionsExt;
     // An elevated runner cannot exercise this denial.
     // SAFETY: geteuid has no preconditions.
@@ -2047,9 +2073,12 @@ fn provider_settings_save_does_not_read_a_search_only_ancestor() {
             io::ErrorKind::PermissionDenied
         );
         let _guard = lock_provider_settings(&paths)?;
-        sync_provider_settings_entry(&paths)?;
-        save_model_defaults(&paths.model, "ollama", "qwen2.5-coder:7b")?;
-        assert!(fs::read_to_string(&paths.model)?.contains("qwen2.5-coder:7b"));
+        let error = sync_provider_settings_entry(&paths).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert!(error
+            .to_string()
+            .contains("ancestor durability could not be verified"));
+        assert!(!paths.model.exists());
         Ok(())
     })();
     fs::set_permissions(&boundary, fs::Permissions::from_mode(0o700)).unwrap();

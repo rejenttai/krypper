@@ -1091,7 +1091,12 @@ a new key, or contact the provider. Do not downgrade if recovery fails.
 A normal read or successful `setup --status` does not confirm durable cleanup.
 Older binaries reject a pending transaction with an
 unsupported version; do not work around that error. Status reports unavailable or interrupted
-credential stores without attempting journal recovery. Do not delete lock
+credential stores without attempting journal recovery.
+On shared-store failure, `setup --status --json` exits with code 2 and reports
+an `error` object with `code`, `store`, and `message`; it omits store paths
+and secret values. A search-only settings ancestor cannot establish completion
+of an interrupted directory sync. Make that directory readable before retrying
+setup; do not delete transaction files to get around a durability error. Do not delete lock
 or pending files. A configured provider is not a verified connection.
 
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
@@ -1170,10 +1175,12 @@ Profiles can use `openai-compatible-chat`, `openai-responses`,
 three hosted endpoint fields are complete request URLs. Gemini uses an API
 base ending at its version path, such as `https://example.invalid/v1beta`; the
 adapter adds the validated model route. Ollama uses its server base, such as
-`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Endpoints must use
-HTTPS or HTTP on a loopback host, and cannot contain userinfo, query strings,
-fragments, or control characters. Proxies are disabled and redirects are not
-followed.
+`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Profiles that send an API key require HTTPS, including on loopback. Keyless
+Ollama profiles may use HTTPS or loopback HTTP. Endpoints cannot contain userinfo,
+query strings, fragments, or control characters. Proxies are disabled and
+redirects are not followed. A historical API-key profile using loopback HTTP
+remains readable in the profile file, but cannot be selected or used to send a
+request.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the

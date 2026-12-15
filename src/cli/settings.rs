@@ -1427,9 +1427,9 @@ fn persist_provider_profile_epoch(path: &Path) -> Result<(), PrivateFileWriteErr
     )
 }
 
-// Sync the entries setup could have created, including ones left visible by
-// an interrupted attempt. An ancestor that allows traversal but not creation
-// is the external boundary: setup could not have created entries inside it.
+// Retry ancestor synchronization regardless of current write permission.
+// Without recorded provenance an unreadable ancestor might contain a
+// previously unsynchronized entry: fail closed rather than call it durable.
 pub(super) fn sync_provider_settings_entry(paths: &UserSettingsPaths) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -1446,35 +1446,18 @@ fn sync_provider_settings_entry_using(
     paths: &UserSettingsPaths,
     mut sync_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::os::unix::ffi::OsStrExt;
     let directory = paths
         .model
         .parent()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings directory"))?;
     let directory = directory.canonicalize()?;
     for parent in directory.ancestors().skip(1) {
-        let path = std::ffi::CString::new(parent.as_os_str().as_bytes())?;
-        let access = |mode| {
-            // SAFETY: path is a live NUL-terminated string; flags use effective user access.
-            if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) }
-                == 0
-            {
-                Ok(())
-            } else {
-                Err(io::Error::last_os_error())
-            }
-        };
-        access(libc::X_OK)?;
-        match access(libc::W_OK) {
-            Ok(()) => sync_directory(parent)?,
-            Err(cause)
-                if cause.kind() == io::ErrorKind::PermissionDenied
-                    || cause.raw_os_error() == Some(libc::EROFS) =>
-            {
-                break
-            }
-            Err(cause) => return Err(cause),
-        }
+        sync_directory(parent).map_err(|cause| {
+            io::Error::new(
+                cause.kind(),
+                format!("settings ancestor durability could not be verified: {cause}"),
+            )
+        })?;
     }
     Ok(())
 }
@@ -1513,12 +1496,12 @@ fn remove_settings_using(
     let isolated =
         remove_store(&paths.nvidia_nim_credentials()).map_err(SettingsResetError::Credentials);
     if shared.is_err() {
-        return SettingsResetError::combine(epoch, SettingsResetError::combine(shared, isolated));
+        return SettingsResetError::combine(shared, isolated);
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
     let cleanup = remove_noncredential_settings(paths, sync_provider_profile_directory);
-    SettingsResetError::combine(epoch, SettingsResetError::combine(isolated, cleanup))
+    SettingsResetError::combine(isolated, cleanup)
 }
 
 fn remove_noncredential_settings(
