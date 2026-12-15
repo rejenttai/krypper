@@ -12,6 +12,64 @@ use super::{has_config_override, provider_label};
 use std::io::{self, Write};
 
 pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32> {
+    show_status_with_readiness(
+        output,
+        json,
+        ModelRoutingService::provider_readiness_for_default,
+    )
+}
+
+fn shared_recovery_guidance(unix: bool) -> &'static str {
+    if unix {
+        "Run rejentt setup --recover-key openai to retry the shared store."
+    } else {
+        "Run rejentt setup in a terminal once the system credential vault is available."
+    }
+}
+
+fn write_shared_credential_error(
+    output: &mut dyn Write,
+    json: bool,
+    message: &CredentialStoreError,
+) -> io::Result<i32> {
+    if json {
+        let (code, guidance) = match message {
+            CredentialStoreError::TransactionInterrupted(_) => (
+                "credential_recovery_required",
+                shared_recovery_guidance(cfg!(unix)),
+            ),
+            CredentialStoreError::MissingBrowseLock(_)
+            | CredentialStoreError::LegacyPlaintext(_) => (
+                "credential_inspection_unavailable",
+                "Run rejentt setup and approve migration if prompted.",
+            ),
+            _ => (
+                "credential_inspection_unavailable",
+                "Check the shared credential store and system vault before retrying.",
+            ),
+        };
+        writeln!(
+            output,
+            "{}",
+            serde_json::json!({
+                "error": {"code": code, "store": "shared", "message": guidance}
+            })
+        )?;
+    } else {
+        writeln!(output, "rejentt setup: {message}")?;
+    }
+    Ok(2)
+}
+
+fn show_status_with_readiness(
+    output: &mut dyn Write,
+    json: bool,
+    read_readiness: impl FnOnce(
+        &ModelRoutingService,
+        &ModelDefaults,
+    )
+        -> Result<Option<crate::routing::ProviderReadiness>, ModelRoutingError>,
+) -> io::Result<i32> {
     let paths = match user_settings_paths() {
         Some(paths) => paths,
         None => {
@@ -34,35 +92,7 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
     };
     let credentials = match load_credentials_for_browse(&paths.credentials) {
         Ok(credentials) => credentials,
-        Err(message) => {
-            if json {
-                let (code, guidance) = match message {
-                    CredentialStoreError::TransactionInterrupted(_) => (
-                        "credential_recovery_required",
-                        "Run rejentt setup --recover-key openai to retry the shared store.",
-                    ),
-                    CredentialStoreError::MissingBrowseLock(_)
-                    | CredentialStoreError::LegacyPlaintext(_) => (
-                        "credential_inspection_unavailable",
-                        "Run rejentt setup and approve migration if prompted.",
-                    ),
-                    _ => (
-                        "credential_inspection_unavailable",
-                        "Check the shared credential store and system vault before retrying.",
-                    ),
-                };
-                writeln!(
-                    output,
-                    "{}",
-                    serde_json::json!({
-                        "error": {"code": code, "store": "shared", "message": guidance}
-                    })
-                )?;
-            } else {
-                writeln!(output, "rejentt setup: {message}")?;
-            }
-            return Ok(2);
-        }
+        Err(message) => return write_shared_credential_error(output, json, &message),
     };
     let isolated = load_credentials_for_browse(&paths.nvidia_nim_credentials());
     let isolated_unavailable = isolated.is_err();
@@ -99,8 +129,11 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
     let offline_process_configured = false;
 
     let readiness = match defaults.as_ref() {
-        Some(defaults) => match model_routing.provider_readiness_for_default(defaults) {
+        Some(defaults) => match read_readiness(&model_routing, defaults) {
             Ok(readiness) => readiness,
+            Err(ModelRoutingError::Credentials(message)) => {
+                return write_shared_credential_error(output, json, &message);
+            }
             Err(message) => {
                 writeln!(output, "rejentt setup: {message}")?;
                 return Ok(2);
@@ -327,6 +360,66 @@ mod tests {
     use crate::test_support::{lock_environment, RestoreEnvironmentVariable as Env, TempDir};
 
     #[test]
+    fn shared_recovery_guidance_uses_a_supported_command_on_each_platform() {
+        assert!(shared_recovery_guidance(true).contains("rejentt setup --recover-key openai"));
+        let non_unix = shared_recovery_guidance(false);
+        assert!(non_unix.contains("rejentt setup in a terminal"));
+        assert!(non_unix.contains("credential vault is available"));
+        assert!(!non_unix.contains("--recover-key"));
+    }
+
+    #[test]
+    fn status_formats_credential_contention_at_readiness_like_the_first_browse() {
+        use crate::cli::settings::SettingsIoAction;
+
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let paths = user_settings_paths().unwrap();
+        let defaults = b"provider = \"openai\"\nmodel = \"fixture\"\n";
+        write_private_file(&paths.model, defaults, "test defaults").unwrap();
+        let private_path = paths
+            .credentials
+            .with_file_name("synthetic-private-browse-lock");
+        let journal = paths.credentials.with_file_name("credentials.json.pending");
+
+        for json in [false, true] {
+            let mut output = Vec::new();
+            let mut readiness_called = false;
+            let code = show_status_with_readiness(&mut output, json, |_, _| {
+                readiness_called = true;
+                Err(ModelRoutingError::Credentials(CredentialStoreError::Io {
+                    action: SettingsIoAction::Inspect,
+                    path: private_path.clone(),
+                    kind: io::ErrorKind::WouldBlock,
+                }))
+            })
+            .unwrap();
+            assert!(readiness_called, "the first real browse must succeed");
+            assert_eq!(code, 2);
+            let output = String::from_utf8(output).unwrap();
+            if json {
+                let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(result["error"]["code"], "credential_inspection_unavailable");
+                assert_eq!(result["error"]["store"], "shared");
+                assert!(!output.contains("synthetic-private-browse-lock"));
+                assert!(!output.contains("rejentt setup:"));
+            } else {
+                assert!(output.starts_with("rejentt setup: "));
+                assert!(output.contains("synthetic-private-browse-lock"));
+            }
+            assert!(!paths.credentials.exists());
+            assert!(!paths
+                .credentials
+                .with_file_name("credentials.json.lock")
+                .exists());
+            assert!(!journal.exists());
+            assert_eq!(std::fs::read(&paths.model).unwrap(), defaults);
+        }
+    }
+
+    #[test]
     fn status_never_recovers_shared_or_isolated_pending_transactions() {
         let _lock = lock_environment();
         let home = TempDir::new();
@@ -354,10 +447,10 @@ mod tests {
                                 serde_json::from_slice(&output).unwrap();
                             assert_eq!(result["error"]["code"], "credential_recovery_required");
                             assert_eq!(result["error"]["store"], "shared");
-                            assert!(result["error"]["message"]
-                                .as_str()
-                                .unwrap()
-                                .contains("--recover-key openai"));
+                            assert_eq!(
+                                result["error"]["message"],
+                                shared_recovery_guidance(cfg!(unix))
+                            );
                             assert!(!String::from_utf8_lossy(&output).contains("credentials.json"));
                         } else {
                             assert!(String::from_utf8_lossy(&output).contains("interrupted update"));

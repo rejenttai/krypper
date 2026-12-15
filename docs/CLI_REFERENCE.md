@@ -1094,7 +1094,10 @@ unsupported version; do not work around that error. Status reports unavailable o
 credential stores without attempting journal recovery.
 On shared-store failure, `setup --status --json` exits with code 2 and reports
 an `error` object with `code`, `store`, and `message`; it omits store paths
-and secret values. A search-only settings ancestor cannot establish completion
+and secret values. This also applies if the credential store becomes unavailable
+while status calculates readiness. On a non-Unix platform, retry recovery via
+`rejentt setup` in a terminal once the system vault is available, rather than
+using the Unix-only `--recover-key` command. A search-only settings ancestor cannot establish completion
 of an interrupted directory sync. Make that directory readable before retrying
 setup; do not delete transaction files to get around a durability error. Do not delete lock
 or pending files. A configured provider is not a verified connection.
