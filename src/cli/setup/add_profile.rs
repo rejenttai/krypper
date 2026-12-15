@@ -7,7 +7,9 @@ use crate::cli::provider_profiles::{
     add_profile, credential_name, is_profile_id_candidate, validate_profile, ProfileProtocol,
     ProviderProfile,
 };
-use crate::cli::settings::load_credentials_for_browse;
+use crate::cli::settings::{
+    advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
+};
 use std::io::{self, Read, Write};
 
 fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfile, &'static str> {
@@ -74,8 +76,27 @@ fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfi
     Ok(profile)
 }
 
-fn save(paths: &UserSettingsPaths, profile: ProviderProfile) -> Result<(), String> {
+fn profiles_present(paths: &UserSettingsPaths) -> io::Result<bool> {
+    match std::fs::symlink_metadata(&paths.provider_profiles) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn save(
+    paths: &UserSettingsPaths,
+    profile: ProviderProfile,
+    epoch: Option<uuid::Uuid>,
+    had_profiles: bool,
+) -> Result<(), String> {
     let _lock = lock_provider_settings(paths).map_err(|e| e.to_string())?;
+    let has_profiles = profiles_present(paths).map_err(|e| e.to_string())?;
+    if provider_profile_epoch(paths).map_err(|e| e.to_string())? != epoch
+        || has_profiles != had_profiles
+    {
+        return Err("profile settings changed during confirmation; retry setup".into());
+    }
     if load_model_defaults(&paths.model)
         .map_err(|e| e.to_string())?
         .and_then(|d| d.provider)
@@ -94,6 +115,11 @@ fn save(paths: &UserSettingsPaths, profile: ProviderProfile) -> Result<(), Strin
             return Err("choose a new ID without a pre-existing credential".into());
         }
     }
+    // The first profile after an absent document starts a new generation,
+    // including after an incomplete reset that could not replace its marker.
+    if !has_profiles {
+        advance_provider_profile_epoch(paths).map_err(|e| e.to_string())?;
+    }
     add_profile(&paths.provider_profiles, profile)
 }
 
@@ -103,6 +129,14 @@ pub(super) fn run(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<i32> {
+    let epoch = match provider_profile_epoch(paths) {
+        Ok(epoch) => epoch,
+        Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+    };
+    let had_profiles = match profiles_present(paths) {
+        Ok(present) => present,
+        Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
+    };
     let profile = match prepare(input, output) {
         Ok(p) => p,
         Err(e) => return usage_error(error, Some("setup"), e),
@@ -116,11 +150,30 @@ pub(super) fn run(
         writeln!(output, "Profile not added.")?;
         return Ok(0);
     }
-    match save(paths, profile) {
+    match save(paths, profile, epoch, had_profiles) {
         Ok(()) => {
             writeln!(output, "Profile added. Model defaults are unchanged.")?;
             Ok(0)
         }
         Err(e) => usage_error(error, Some("setup"), &e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_add_requires_confirmation_after_reset() {
+        let directory = crate::test_support::TempDir::new();
+        let paths = crate::cli::setup::tests::settings_paths(&directory);
+        let epoch = provider_profile_epoch(&paths).unwrap();
+        let had_profiles = profiles_present(&paths).unwrap();
+        let form = b"fresh-local\nollama-chat\nhttp://127.0.0.1:11434\n";
+        let profile = prepare(&mut &form[..], &mut Vec::new()).unwrap();
+
+        crate::cli::settings::remove_settings(&paths).unwrap();
+        assert!(save(&paths, profile, epoch, had_profiles).is_err());
+        assert!(!paths.provider_profiles.exists());
     }
 }

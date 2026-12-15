@@ -154,7 +154,7 @@ mod tests {
         let expected = add_fixture(&paths);
         let before = std::fs::read(&paths.provider_profiles).unwrap();
         let epoch = provider_profile_epoch(&paths).unwrap();
-        assert!(epoch.is_none());
+        assert!(epoch.is_some());
         {
             let _lock = lock_provider_settings(&paths).unwrap();
             advance_provider_profile_epoch(&paths).unwrap();
@@ -170,7 +170,7 @@ mod tests {
         let paths = crate::cli::setup::tests::settings_paths(&directory);
         add_fixture(&paths);
         let before = provider_profile_epoch(&paths).unwrap();
-        assert!(before.is_none());
+        assert!(before.is_some());
 
         crate::cli::settings::remove_settings(&paths).unwrap();
         assert!(!paths.provider_profiles.exists());
@@ -187,6 +187,7 @@ mod tests {
         let directory = crate::test_support::TempDir::new();
         let paths = crate::cli::setup::tests::settings_paths(&directory);
         add_fixture(&paths);
+        std::fs::write(&paths.model, b"synthetic-fixture").unwrap();
         let marker = paths
             .provider_profiles
             .with_file_name("provider-profiles.epoch");
@@ -205,7 +206,8 @@ mod tests {
         assert!(crate::cli::settings::remove_settings(&paths).is_err());
         assert!(!paths.credentials.exists());
         assert!(!paths.nvidia_nim_credentials().exists());
-        assert!(paths.provider_profiles.exists());
+        assert!(!paths.provider_profiles.exists());
+        assert!(!paths.model.exists());
         assert!(marker.is_dir());
     }
 

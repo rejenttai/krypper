@@ -1156,10 +1156,10 @@ pub(super) fn remove_settings(paths: &UserSettingsPaths) -> Result<(), SettingsR
     }
     // Preserve the legacy cleanup order, but do not let a cleanup error
     // hide a failed credential removal.
-    // A failed marker write must not prevent credential removal. Without
-    // a fresh epoch, however, do not remove profiles and their defaults.
-    let cleanup = epoch.and_then(|()| remove_noncredential_settings(paths));
-    SettingsResetError::combine(isolated, cleanup)
+    // Report the marker failure, but clear routing settings as well as the
+    // vaults: a partial reset must not retain an enabled saved route.
+    let cleanup = remove_noncredential_settings(paths);
+    SettingsResetError::combine(epoch, SettingsResetError::combine(isolated, cleanup))
 }
 
 fn remove_noncredential_settings(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
