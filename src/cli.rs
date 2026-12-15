@@ -6,6 +6,8 @@ mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
 mod context;
+#[cfg(all(test, target_os = "linux"))]
+mod context_transport_tests;
 mod credential_vault;
 mod fallback_runtime;
 mod help;

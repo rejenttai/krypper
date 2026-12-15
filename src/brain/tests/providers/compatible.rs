@@ -338,12 +338,18 @@ fn groq_stream_flag_does_not_enable_a_configured_compatible_profile() {
         "complete_task",
         json!({"result":"profile remains non-streaming"}),
     )]);
-    let (address, server) = mock_server(vec![ok(response)]);
+    use crate::http_tls::test_fixtures::{fixture_response, serve_https, trust_loopback_fixture};
+    let _trust = trust_loopback_fixture();
+    let (address, server) = serve_https(vec![fixture_response(
+        200,
+        "Content-Type: application/json\r\n",
+        &response,
+    )]);
     let mut source = OpenAiCompatibleDecisionSource::with_profile_endpoint(
         "profile-model",
         key.to_owned(),
         1,
-        format!("http://{address}/v1/chat/completions"),
+        format!("https://{address}/v1/chat/completions"),
     );
 
     assert_eq!(
