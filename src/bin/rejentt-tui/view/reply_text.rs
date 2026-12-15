@@ -20,7 +20,7 @@ pub(crate) fn recorded_reply_text<'a>(
         normalized_tabs,
         folded.as_mut(),
     );
-    collapse_diff_bodies(&mut presented, folded);
+    collapse_diff_bodies(&mut presented, folded.as_deref().unwrap_or_default());
     presented
 }
 
@@ -32,6 +32,17 @@ pub(crate) fn live_reply_text<'a>(
     finished: bool,
     fold_diffs: bool,
 ) -> Text<'a> {
+    live_reply_text_with_fold_ranges(text, replies, normalized_tabs, finished, fold_diffs).0
+}
+
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+pub(crate) fn live_reply_text_with_fold_ranges<'a>(
+    text: &'a str,
+    replies: &[Range<usize>],
+    normalized_tabs: &[usize],
+    finished: bool,
+    fold_diffs: bool,
+) -> (Text<'a>, Vec<Range<usize>>) {
     let mut presented = Text::raw(text);
     let mut offset = 0;
     let mut first_line = 0;
@@ -67,16 +78,16 @@ pub(crate) fn live_reply_text<'a>(
         first_line += newlines;
         offset = range.end;
     }
-    collapse_diff_bodies(&mut presented, folded);
-    presented
+    let folded = folded.unwrap_or_default();
+    collapse_diff_bodies(&mut presented, &folded);
+    (presented, folded)
 }
 
-fn collapse_diff_bodies(text: &mut Text<'_>, folded: Option<Vec<Range<usize>>>) {
-    if let Some(ranges) = folded {
-        // Apply back to front so the original line indexes stay valid.
-        for range in ranges.into_iter().rev() {
-            text.lines.splice(range, [Line::raw("[Diff hidden]")]);
-        }
+fn collapse_diff_bodies(text: &mut Text<'_>, folded: &[Range<usize>]) {
+    // Apply back to front so the original line indexes stay valid.
+    for range in folded.iter().rev() {
+        text.lines
+            .splice(range.clone(), [Line::raw("[Diff hidden]")]);
     }
 }
 

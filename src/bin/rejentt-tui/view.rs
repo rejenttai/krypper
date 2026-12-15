@@ -12,9 +12,9 @@ use std::collections::VecDeque;
 mod reply_text;
 mod viewport;
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) use reply_text::live_reply_text;
 pub(super) use reply_text::recorded_reply_text;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) use reply_text::{live_reply_text, live_reply_text_with_fold_ranges};
 pub(super) use viewport::ReplyViewport;
 
 #[derive(Clone, Copy)]
