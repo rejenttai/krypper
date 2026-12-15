@@ -305,6 +305,8 @@ impl CatalogTransport for UreqCatalogTransport {
     }
 }
 
+mod pricing;
+pub use pricing::{PriceQuery, ReferencePrice, TokenRates};
 mod adapters;
 pub use adapters::{CloudflareWorkersAiSource, ModelsDevSource};
 

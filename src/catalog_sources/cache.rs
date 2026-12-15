@@ -76,11 +76,12 @@ pub fn import_catalog_payload(
     snapshot.refreshed_at_unix = now_unix;
     snapshot = sort_snapshot(snapshot)?;
     write_catalog_cache(cache_path, &snapshot)?;
+    let cache_is_stale = snapshot.is_stale_at(now_unix);
     Ok(CatalogRefreshResult {
         snapshot,
         updated: true,
         used_last_known_good: false,
-        cache_is_stale: false,
+        cache_is_stale,
         failed_source: None,
         source_error: None,
     })

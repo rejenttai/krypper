@@ -17,6 +17,17 @@ impl CatalogSource for ModelsDevSource {
         bytes: &[u8],
         retrieved_at_unix: u64,
     ) -> Result<CatalogContribution, CatalogError> {
+        self.decode(bytes, retrieved_at_unix)
+            .map(|(catalog, _)| catalog)
+    }
+}
+
+impl ModelsDevSource {
+    pub(super) fn decode(
+        &self,
+        bytes: &[u8],
+        retrieved_at_unix: u64,
+    ) -> Result<(CatalogContribution, Value), CatalogError> {
         let descriptor = self.descriptor();
         validate_source_bytes(bytes, &descriptor)?;
         let raw = parse_json_without_duplicate_keys(bytes)
@@ -127,7 +138,7 @@ impl CatalogSource for ModelsDevSource {
             models,
         };
         validate_contribution(&contribution)?;
-        sort_contribution(contribution)
+        Ok((sort_contribution(contribution)?, raw))
     }
 }
 
@@ -353,7 +364,7 @@ fn has_duplicate_properties(properties: &[Value]) -> bool {
     })
 }
 
-fn parse_number(value: &Value) -> Option<Number> {
+pub(super) fn parse_number(value: &Value) -> Option<Number> {
     let number = value
         .as_number()
         .cloned()
