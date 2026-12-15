@@ -51,11 +51,13 @@ impl Change {
         error: &mut dyn Write,
         read_hidden: impl FnOnce(&mut dyn Write, &str) -> Result<String, input::SetupInputError>,
     ) -> io::Result<i32> {
-        if self.remove && !cfg!(unix) {
+        // A direct change can replace the whole vault, even when adding one key.
+        // Do not start it where a durable handoff to the new vault is unverified.
+        if !cfg!(unix) {
             return usage_error(
                 error,
                 Some("setup"),
-                "removing one saved key is unavailable on this platform because credential-store durability cannot be verified; no settings changed",
+                "direct saved-key changes are unavailable on this platform because credential-store durability cannot be verified; no settings changed",
             );
         }
         let path = if self.name == NVIDIA_NIM_API_KEY {

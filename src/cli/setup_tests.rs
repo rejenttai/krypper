@@ -899,6 +899,7 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
             let previous = fs::read(&target).ok();
             let mut output = Vec::new();
             let mut error = Vec::new();
+            let mut prompted = false;
             let code = Change::resolve(id, key.is_none())
                 .unwrap()
                 .run(
@@ -906,16 +907,32 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
                     &mut answer.as_bytes(),
                     &mut output,
                     &mut error,
-                    |_, _| Ok(key.unwrap().into()),
+                    |_, _| {
+                        prompted = true;
+                        Ok(key.unwrap().into())
+                    },
                 )
                 .unwrap();
-            if key.is_none() && !cfg!(unix) {
-                assert_ne!(code, 0);
+            if !cfg!(unix) {
+                assert_eq!(code, 2);
                 assert!(String::from_utf8_lossy(&error).contains("durability"));
+                assert!(!prompted);
+                assert!(output.is_empty());
                 assert_eq!(fs::read(&target).ok(), previous);
+                assert_eq!(fs::read(&paths.credentials).unwrap(), before);
+                assert_eq!(fs::read(&paths.model).unwrap(), b"unchanged model");
+                assert_eq!(
+                    fs::read(&paths.provider_profiles).unwrap(),
+                    b"unchanged profiles"
+                );
+                assert!(!paths
+                    .model
+                    .with_file_name("provider-settings.lock")
+                    .exists());
                 continue;
             }
             assert_eq!(code, 0, "{}", String::from_utf8_lossy(&error));
+            assert_eq!(prompted, key.is_some());
             assert!(error.is_empty());
             assert!(!String::from_utf8_lossy(&output).contains("synthetic-"));
             let document = fs::read(&target).ok();
@@ -946,6 +963,7 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn dedicated_saved_key_requires_fresh_confirmation_after_reset() {
     use saved_key::Change;
@@ -984,6 +1002,7 @@ fn dedicated_saved_key_requires_fresh_confirmation_after_reset() {
     assert!(!paths.model.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn dedicated_saved_key_rejects_locked_store_and_conflicting_rotation() {
     use crate::cli::credential_vault::{fail_next_retrieval_for, CredentialsEnvelope};

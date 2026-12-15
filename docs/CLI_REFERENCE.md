@@ -1076,11 +1076,13 @@ from a different file. Rejentt does not move existing settings directories.
 
 ### Rotate or remove one key
 
-For a built-in provider with a single dedicated key, use
-`rejentt setup --save-key openai` to enter or replace its key at a hidden
-terminal prompt. On Unix, use `rejentt setup --remove-key openai` to forget only
-that saved key. Single-key removal is unavailable on Windows because directory
-durability is not verified there; the command leaves the store unchanged.
+On Unix, use `rejentt setup --save-key openai` to enter or replace a built-in
+provider's dedicated key at a hidden terminal prompt, or
+`rejentt setup --remove-key openai` to forget only that saved key. These direct
+commands are unavailable on Windows because durable replacement of the
+credential store is not verified there. They stop before prompting or changing
+settings. On Windows, use the provider's supported environment variable to
+supply a key without writing the store. Existing interactive setup is unchanged.
 Substitute the exact built-in selector. Neither command changes
 the default model, contacts a provider, or revokes a key at its issuer.
 Confirm to save or decline to leave the store unchanged. Do not put keys in
