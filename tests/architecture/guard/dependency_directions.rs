@@ -1,7 +1,8 @@
 use super::{
-    attribute_is_inspected, derive_is_inspected, ident_name,
-    inspected_macro_imports_for_dependency_scan, item_attrs, item_is_test_only, macro_is_inspected,
-    module_directory, module_has_path_attribute, path_is_ident, path_label, resolve_module,
+    attribute_is_inspected, derive_is_inspected, expression_is_test_only, ident_name,
+    impl_item_is_test_only, inspected_macro_imports_for_dependency_scan, item_attrs,
+    item_is_test_only, macro_is_inspected, module_directory, module_has_path_attribute,
+    path_is_ident, path_label, resolve_module, trait_item_is_test_only, SERDE_PATH_OPTIONS,
 };
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::HashSet;
@@ -39,6 +40,10 @@ pub(super) fn scan_brain_layer_dependencies(root: &Path) -> Vec<String> {
 }
 
 pub(super) fn scan_harness_layer_dependencies(root: &Path) -> Vec<String> {
+    let crate_root = root.join("src/lib.rs");
+    if crate_root.is_file() {
+        return scan_harness_layer_from_crate_root(&crate_root);
+    }
     scan_layer_dependencies(root, HARNESS_BOUNDARY)
 }
 
@@ -48,6 +53,93 @@ fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> 
     } else {
         root.to_path_buf()
     };
+    let root_module_dir = module_directory(&root_file);
+    let crate_root = if boundary.inspect_crate_root_aliases {
+        root_file
+            .parent()
+            .and_then(Path::parent)
+            .map(|source_directory| source_directory.join("lib.rs"))
+    } else {
+        None
+    };
+    scan_layer_dependencies_at(
+        &root_file,
+        &root_module_dir,
+        crate_root.as_deref(),
+        boundary,
+    )
+}
+
+fn scan_harness_layer_from_crate_root(crate_root: &Path) -> Vec<String> {
+    let source = match fs::read_to_string(crate_root) {
+        Ok(source) => source,
+        Err(error) => {
+            return vec![format!(
+                "{}: unable to read crate root for production Harness dependency scan: {error}",
+                crate_root.display()
+            )]
+        }
+    };
+    let file = match syn::parse_file(&source) {
+        Ok(file) => file,
+        Err(_) => {
+            return vec![format!(
+                "{}: unable to parse crate root for production Harness dependency scan",
+                crate_root.display()
+            )]
+        }
+    };
+    let harness_modules = file
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            Item::Mod(module)
+                if ident_name(&module.ident) == "harness" && !item_is_test_only(&module.attrs) =>
+            {
+                Some(module)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let [module] = harness_modules.as_slice() else {
+        return vec![format!(
+            "{}: unable to locate one production `mod harness` declaration for dependency scan",
+            crate_root.display()
+        )];
+    };
+    if module.content.is_some() {
+        return vec![format!(
+            "{}: unable to inspect inline Harness module from crate root",
+            crate_root.display()
+        )];
+    }
+    if module.attrs.iter().any(attribute_has_conditional_path) {
+        return vec![format!(
+            "{}: unable to inspect conditional Harness module path",
+            crate_root.display()
+        )];
+    }
+    let source_directory = crate_root.parent().unwrap_or_else(|| Path::new("."));
+    let Some(resolved) = resolve_module(crate_root, source_directory, module, false) else {
+        return vec![format!(
+            "{}: unable to resolve the production Harness module declared in the crate root",
+            crate_root.display()
+        )];
+    };
+    scan_layer_dependencies_at(
+        &resolved.file_path,
+        &resolved.module_dir,
+        Some(crate_root),
+        HARNESS_BOUNDARY,
+    )
+}
+
+fn scan_layer_dependencies_at(
+    root_file: &Path,
+    root_module_dir: &Path,
+    crate_root: Option<&Path>,
+    boundary: LayerBoundary,
+) -> Vec<String> {
     let mut collection = LayerModuleCollection {
         boundary,
         visited: HashSet::new(),
@@ -56,13 +148,9 @@ fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> 
         root_module_aliases: HashSet::new(),
     };
     if boundary.inspect_crate_root_aliases {
-        if let Some(crate_root) = root_file
-            .parent()
-            .and_then(Path::parent)
-            .map(|source_directory| source_directory.join("lib.rs"))
-        {
+        if let Some(crate_root) = crate_root {
             collection.root_module_aliases = scan_crate_root_module_aliases(
-                &crate_root,
+                crate_root,
                 boundary.forbidden_root_modules,
                 &mut collection.violations,
             );
@@ -74,10 +162,9 @@ fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> 
             ));
         }
     }
-    let root_module_dir = module_directory(&root_file);
     collect_layer_module_files(
-        &root_file,
-        &root_module_dir,
+        root_file,
+        root_module_dir,
         false,
         vec![boundary.root_module.to_owned()],
         Vec::new(),
@@ -156,33 +243,45 @@ fn scan_crate_root_module_aliases(
     );
 
     let maximum_alias_routes = scan.relations.len().saturating_mul(16).max(64);
+    let mut resolved_aliases: HashSet<Vec<String>> = HashSet::new();
     let mut stabilized = false;
     let mut exceeded_route_bound = false;
     for _ in 0..MAX_CRATE_ROOT_ALIAS_RESOLUTION_PASSES {
-        let previous_count = scan.aliases.len();
-        for (binding, target) in &scan.relations {
+        let previous_count = resolved_aliases.len();
+        for relation in &scan.relations {
+            let binding = &relation.binding;
+            let target = &relation.target;
             if target.is_empty() {
                 let mut root_routes = forbidden_root_modules
                     .iter()
                     .map(|module| vec![(*module).to_owned()])
                     .collect::<Vec<_>>();
                 root_routes.extend(
-                    scan.aliases
+                    resolved_aliases
                         .iter()
                         .filter(|route| !route.starts_with(binding.as_slice()))
                         .cloned(),
                 );
-                scan.aliases.extend(root_routes.into_iter().map(|route| {
-                    let mut projected = binding.clone();
-                    projected.extend(route);
-                    projected
-                }));
+                let projected = root_routes
+                    .into_iter()
+                    .map(|route| {
+                        let mut projected = binding.clone();
+                        projected.extend(route);
+                        projected
+                    })
+                    .collect::<Vec<_>>();
+                resolved_aliases.extend(projected.iter().cloned());
+                if relation.visible_from_harness {
+                    scan.aliases.extend(projected);
+                }
             }
-            if root_route_is_forbidden(target, forbidden_root_modules, &scan.aliases) {
-                scan.aliases.insert(binding.clone());
+            if root_route_is_forbidden(target, forbidden_root_modules, &resolved_aliases) {
+                resolved_aliases.insert(binding.clone());
+                if relation.visible_from_harness {
+                    scan.aliases.insert(binding.clone());
+                }
             }
-            let descendants = scan
-                .aliases
+            let descendants = resolved_aliases
                 .iter()
                 .filter(|route| !route.starts_with(binding.as_slice()))
                 .filter_map(|route| route.strip_prefix(target.as_slice()))
@@ -192,8 +291,11 @@ fn scan_crate_root_module_aliases(
                     route
                 })
                 .collect::<Vec<_>>();
-            scan.aliases.extend(descendants);
-            if scan.aliases.len() > maximum_alias_routes {
+            resolved_aliases.extend(descendants.iter().cloned());
+            if relation.visible_from_harness {
+                scan.aliases.extend(descendants);
+            }
+            if resolved_aliases.len() > maximum_alias_routes {
                 exceeded_route_bound = true;
                 break;
             }
@@ -205,7 +307,7 @@ fn scan_crate_root_module_aliases(
             ));
             break;
         }
-        if scan.aliases.len() == previous_count {
+        if resolved_aliases.len() == previous_count {
             stabilized = true;
             break;
         }
@@ -295,11 +397,18 @@ struct CrateRootAliasScan<'a> {
     visited: HashSet<(PathBuf, PathBuf, Vec<String>, Vec<String>)>,
     active_files: HashSet<PathBuf>,
     aliases: HashSet<Vec<String>>,
-    relations: HashSet<(Vec<String>, Vec<String>)>,
+    relations: HashSet<CrateRootAliasRelation>,
     glob_targets: Vec<Vec<String>>,
     macro_definitions: Vec<(Vec<String>, String, TokenStream)>,
     macro_invocations: Vec<(PathBuf, Vec<String>, Vec<String>, TokenStream)>,
     violations: &'a mut Vec<String>,
+}
+
+#[derive(Hash, Eq, PartialEq)]
+struct CrateRootAliasRelation {
+    binding: Vec<String>,
+    target: Vec<String>,
+    visible_from_harness: bool,
 }
 
 fn macro_tokens_contain_any_identifier(
@@ -325,11 +434,14 @@ fn macro_tokens_contain_uninspected_invocation(tokens: &TokenStream) -> bool {
         }
         if !matches!(token, TokenTree::Punct(punct) if punct.as_char() == '!')
             || !matches!(tokens.get(index + 1), Some(TokenTree::Group(_)))
+            || !matches!(tokens.get(index.wrapping_sub(1)), Some(TokenTree::Ident(_)))
         {
             return false;
         }
-        macro_path_before_bang(&tokens, index)
-            .is_none_or(|path| !macro_is_inspected(&path, &HashSet::new()))
+        match macro_path_before_bang(&tokens, index) {
+            Some(path) => !macro_is_inspected(&path, &HashSet::new()),
+            None => token_is_dollar(tokens.get(index.wrapping_sub(2))),
+        }
     })
 }
 
@@ -422,6 +534,22 @@ fn collect_crate_root_module_aliases(
     );
     scan.violations.extend(macro_import_violations);
     for item in items {
+        if item_is_test_only(item_attrs(item))
+            || !item_attributes_are_inspected(item_attrs(item), &imported_macros)
+        {
+            continue;
+        }
+        if let Item::Use(item_use) = item {
+            collect_crate_root_use_aliases(
+                &item_use.tree,
+                &mut Vec::new(),
+                module_path,
+                crate_root_alias_is_visible_from_harness(&item_use.vis, module_path),
+                scan,
+            );
+        }
+    }
+    for item in items {
         if item_is_test_only(item_attrs(item)) {
             continue;
         }
@@ -435,25 +563,20 @@ fn collect_crate_root_module_aliases(
             }
         }
         match item {
-            Item::Use(item_use) => {
-                if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) {
-                    collect_crate_root_use_aliases(
-                        &item_use.tree,
-                        &mut Vec::new(),
-                        module_path,
-                        scan,
-                    );
-                }
-            }
+            Item::Use(_) => {}
             Item::Type(item_type) => {
-                if !crate_root_alias_is_visible_from_harness(&item_type.vis, module_path) {
-                    continue;
-                }
                 let mut collector = CrateRootTypePathCollector::default();
                 collector.visit_type(&item_type.ty);
                 let binding = ident_name(&item_type.ident);
                 for target in collector.paths {
-                    add_crate_root_alias_relation(&target, &binding, module_path, scan);
+                    let target = resolve_crate_root_type_alias_target(&target, module_path, scan);
+                    add_crate_root_alias_target_relation(
+                        target,
+                        &binding,
+                        module_path,
+                        crate_root_alias_is_visible_from_harness(&item_type.vis, module_path),
+                        scan,
+                    );
                 }
             }
             Item::Mod(module) => {
@@ -532,15 +655,18 @@ fn collect_crate_root_module_aliases(
                 }
             }
             Item::ExternCrate(item_extern) => {
-                if ident_name(&item_extern.ident) == "self"
-                    && crate_root_alias_is_visible_from_harness(&item_extern.vis, module_path)
-                {
+                if ident_name(&item_extern.ident) == "self" {
                     let binding = item_extern
                         .rename
                         .as_ref()
                         .map(|(_, ident)| ident_name(ident))
                         .unwrap_or_else(|| ident_name(&item_extern.ident));
-                    add_crate_root_self_alias_relation(&binding, module_path, scan);
+                    add_crate_root_self_alias_relation(
+                        &binding,
+                        module_path,
+                        crate_root_alias_is_visible_from_harness(&item_extern.vis, module_path),
+                        scan,
+                    );
                 }
             }
             Item::Verbatim(_) => scan.violations.push(format!(
@@ -802,19 +928,32 @@ fn collect_crate_root_use_aliases(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     module_path: &[String],
+    visible_from_harness: bool,
     scan: &mut CrateRootAliasScan<'_>,
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(ident_name(&path.ident));
-            collect_crate_root_use_aliases(&path.tree, prefix, module_path, scan);
+            collect_crate_root_use_aliases(
+                &path.tree,
+                prefix,
+                module_path,
+                visible_from_harness,
+                scan,
+            );
             prefix.pop();
         }
         UseTree::Name(name) => {
             let binding = ident_name(&name.ident);
             if binding == "self" {
                 if let Some(binding) = prefix.last() {
-                    add_crate_root_alias_relation(prefix, binding, module_path, scan);
+                    add_crate_root_alias_relation(
+                        prefix,
+                        binding,
+                        module_path,
+                        visible_from_harness,
+                        scan,
+                    );
                 } else {
                     scan.violations.push(
                         "crate-root self re-export has no source path; Harness dependency scan fails closed"
@@ -823,7 +962,13 @@ fn collect_crate_root_use_aliases(
                 }
             } else {
                 prefix.push(binding.clone());
-                add_crate_root_alias_relation(prefix, &binding, module_path, scan);
+                add_crate_root_alias_relation(
+                    prefix,
+                    &binding,
+                    module_path,
+                    visible_from_harness,
+                    scan,
+                );
                 prefix.pop();
             }
         }
@@ -834,12 +979,24 @@ fn collect_crate_root_use_aliases(
             } else {
                 prefix.as_slice()
             };
-            add_crate_root_alias_relation(source, &ident_name(&rename.rename), module_path, scan);
+            add_crate_root_alias_relation(
+                source,
+                &ident_name(&rename.rename),
+                module_path,
+                visible_from_harness,
+                scan,
+            );
             prefix.pop();
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_crate_root_use_aliases(item, prefix, module_path, scan);
+                collect_crate_root_use_aliases(
+                    item,
+                    prefix,
+                    module_path,
+                    visible_from_harness,
+                    scan,
+                );
             }
         }
         UseTree::Glob(_) => {
@@ -854,24 +1011,64 @@ fn add_crate_root_alias_relation(
     source: &[String],
     binding: &str,
     module_path: &[String],
+    visible_from_harness: bool,
     scan: &mut CrateRootAliasScan<'_>,
 ) {
     let Some(target) = normalize_crate_root_path(source, module_path) else {
         return;
     };
+    add_crate_root_alias_target_relation(target, binding, module_path, visible_from_harness, scan);
+}
+
+fn add_crate_root_alias_target_relation(
+    target: Vec<String>,
+    binding: &str,
+    module_path: &[String],
+    visible_from_harness: bool,
+    scan: &mut CrateRootAliasScan<'_>,
+) {
     let mut alias = module_path.to_vec();
     alias.push(binding.to_owned());
-    scan.relations.insert((alias, target));
+    scan.relations.insert(CrateRootAliasRelation {
+        binding: alias,
+        target,
+        visible_from_harness,
+    });
 }
 
 fn add_crate_root_self_alias_relation(
     binding: &str,
     module_path: &[String],
+    visible_from_harness: bool,
     scan: &mut CrateRootAliasScan<'_>,
 ) {
     let mut alias = module_path.to_vec();
     alias.push(binding.to_owned());
-    scan.relations.insert((alias, Vec::new()));
+    scan.relations.insert(CrateRootAliasRelation {
+        binding: alias,
+        target: Vec::new(),
+        visible_from_harness,
+    });
+}
+
+fn resolve_crate_root_type_alias_target(
+    path: &[String],
+    module_path: &[String],
+    scan: &CrateRootAliasScan<'_>,
+) -> Vec<String> {
+    if path.first().is_some_and(|first| {
+        let mut binding = module_path.to_vec();
+        binding.push(first.clone());
+        scan.relations
+            .iter()
+            .any(|relation| relation.binding == binding)
+    }) {
+        let mut target = module_path.to_vec();
+        target.extend_from_slice(path);
+        target
+    } else {
+        normalize_crate_root_path(path, module_path).unwrap_or_else(|| path.to_vec())
+    }
 }
 
 fn normalize_crate_root_path(path: &[String], module_path: &[String]) -> Option<Vec<String>> {
@@ -1237,6 +1434,160 @@ struct LayerDependencyVisitor<'a> {
     violations: Vec<String>,
 }
 
+fn serde_attribute_contains_forbidden_dependency(
+    attribute: &Attribute,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<Vec<String>>,
+) -> bool {
+    fn meta_contains_forbidden_dependency(
+        meta: &Meta,
+        alias_scopes: &LayerAliasScopes,
+        forbidden_root_modules: &[&str],
+        root_module_aliases: &HashSet<Vec<String>>,
+    ) -> bool {
+        match meta {
+            Meta::Path(_) => false,
+            Meta::NameValue(value) => {
+                let option = path_label(&value.path);
+                if !SERDE_PATH_OPTIONS.contains(&option.as_str()) && option != "bound" {
+                    return false;
+                }
+                match &value.value {
+                    syn::Expr::Lit(expression) => match &expression.lit {
+                        syn::Lit::Str(string) => serde_path_string_contains_forbidden_dependency(
+                            &string.value(),
+                            alias_scopes,
+                            forbidden_root_modules,
+                            root_module_aliases,
+                        ),
+                        _ => false,
+                    },
+                    expression => {
+                        let mut probe = LayerPathDependencyProbe {
+                            alias_scopes,
+                            forbidden_root_modules,
+                            root_module_aliases,
+                            found: false,
+                        };
+                        probe.visit_expr(expression);
+                        probe.found
+                    }
+                }
+            }
+            Meta::List(list) => {
+                let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+                let Ok(items) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
+                    return true;
+                };
+                if path_is_ident(&list.path, "cfg_attr") {
+                    if items.first().is_some_and(super::cfg_is_test_only) {
+                        return false;
+                    }
+                    items.iter().skip(1).any(|item| {
+                        meta_contains_forbidden_dependency(
+                            item,
+                            alias_scopes,
+                            forbidden_root_modules,
+                            root_module_aliases,
+                        )
+                    })
+                } else {
+                    items.iter().any(|item| {
+                        meta_contains_forbidden_dependency(
+                            item,
+                            alias_scopes,
+                            forbidden_root_modules,
+                            root_module_aliases,
+                        )
+                    })
+                }
+            }
+        }
+    }
+
+    match &attribute.meta {
+        Meta::List(list) if path_is_ident(&list.path, "serde") => {
+            let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+            let Ok(items) = attribute.parse_args_with(parser) else {
+                return true;
+            };
+            items.iter().any(|item| {
+                meta_contains_forbidden_dependency(
+                    item,
+                    alias_scopes,
+                    forbidden_root_modules,
+                    root_module_aliases,
+                )
+            })
+        }
+        Meta::List(list) if path_is_ident(&list.path, "cfg_attr") => {
+            meta_contains_forbidden_dependency(
+                &attribute.meta,
+                alias_scopes,
+                forbidden_root_modules,
+                root_module_aliases,
+            )
+        }
+        _ => false,
+    }
+}
+
+fn serde_path_string_contains_forbidden_dependency(
+    value: &str,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
+    root_module_aliases: &HashSet<Vec<String>>,
+) -> bool {
+    let mut probe = LayerPathDependencyProbe {
+        alias_scopes,
+        forbidden_root_modules,
+        root_module_aliases,
+        found: false,
+    };
+    if let Ok(path) = syn::parse_str::<RustPath>(value) {
+        probe.visit_path(&path);
+        return probe.found;
+    }
+    if let Ok(ty) = syn::parse_str::<syn::Type>(value) {
+        probe.visit_type(&ty);
+        return probe.found;
+    }
+    let parser =
+        syn::punctuated::Punctuated::<syn::WherePredicate, syn::Token![,]>::parse_terminated;
+    if let Ok(predicates) = syn::parse::Parser::parse_str(parser, value) {
+        for predicate in &predicates {
+            probe.visit_where_predicate(predicate);
+        }
+        return probe.found;
+    }
+    true
+}
+
+struct LayerPathDependencyProbe<'a> {
+    alias_scopes: &'a LayerAliasScopes,
+    forbidden_root_modules: &'a [&'a str],
+    root_module_aliases: &'a HashSet<Vec<String>>,
+    found: bool,
+}
+
+impl Visit<'_> for LayerPathDependencyProbe<'_> {
+    fn visit_path(&mut self, path: &RustPath) {
+        let segments = path
+            .segments
+            .iter()
+            .map(|segment| ident_name(&segment.ident))
+            .collect::<Vec<_>>();
+        self.found |= path_resolves_to_forbidden_dependency(
+            &segments,
+            self.alias_scopes,
+            self.forbidden_root_modules,
+            self.root_module_aliases,
+        );
+        syn::visit::visit_path(self, path);
+    }
+}
+
 impl Visit<'_> for LayerDependencyVisitor<'_> {
     fn visit_item(&mut self, item: &Item) {
         if item_is_test_only(item_attrs(item)) {
@@ -1290,6 +1641,72 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
         syn::visit::visit_path(self, path);
     }
 
+    fn visit_attribute(&mut self, attribute: &Attribute) {
+        if self.boundary.inspect_crate_root_aliases
+            && serde_attribute_contains_forbidden_dependency(
+                attribute,
+                &self.alias_scopes,
+                self.boundary.forbidden_root_modules,
+                self.root_module_aliases,
+            )
+        {
+            self.violations.push(format!(
+                "{}: production {} Serde attribute references a forbidden application dependency",
+                self.origin, self.boundary.name
+            ));
+        }
+        syn::visit::visit_attribute(self, attribute);
+    }
+
+    fn visit_expr(&mut self, expression: &syn::Expr) {
+        if expression_is_test_only(expression) {
+            return;
+        }
+        syn::visit::visit_expr(self, expression);
+    }
+
+    fn visit_stmt(&mut self, statement: &syn::Stmt) {
+        let attributes = match statement {
+            syn::Stmt::Local(local) => &local.attrs[..],
+            syn::Stmt::Item(item) => item_attrs(item),
+            syn::Stmt::Macro(mac) => &mac.attrs[..],
+            syn::Stmt::Expr(expression, _) if expression_is_test_only(expression) => return,
+            syn::Stmt::Expr(_, _) => &[],
+        };
+        if item_is_test_only(attributes) {
+            return;
+        }
+        syn::visit::visit_stmt(self, statement);
+    }
+
+    fn visit_impl_item(&mut self, item: &syn::ImplItem) {
+        if impl_item_is_test_only(item) {
+            return;
+        }
+        syn::visit::visit_impl_item(self, item);
+    }
+
+    fn visit_trait_item(&mut self, item: &syn::TraitItem) {
+        if trait_item_is_test_only(item) {
+            return;
+        }
+        syn::visit::visit_trait_item(self, item);
+    }
+
+    fn visit_field(&mut self, field: &syn::Field) {
+        if item_is_test_only(&field.attrs) {
+            return;
+        }
+        syn::visit::visit_field(self, field);
+    }
+
+    fn visit_variant(&mut self, variant: &syn::Variant) {
+        if item_is_test_only(&variant.attrs) {
+            return;
+        }
+        syn::visit::visit_variant(self, variant);
+    }
+
     fn visit_macro(&mut self, mac: &syn::Macro) {
         if path_is_ident(&mac.path, "include")
             || (self.boundary.inspect_crate_root_aliases
@@ -1301,6 +1718,8 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
                 ))
             || (self.boundary.inspect_crate_root_aliases
                 && self.macro_tokens_may_hide_forbidden_dependency(&mac.tokens))
+            || (self.boundary.inspect_crate_root_aliases
+                && macro_tokens_contain_uninspected_invocation(&mac.tokens))
             || macro_references_forbidden_layer_alias(
                 &mac.tokens,
                 &self.alias_scopes,
@@ -1325,9 +1744,23 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
             .into_iter()
             .map(str::to_owned)
             .collect::<HashSet<_>>();
+        let token_path_hides_dependency = macro_references_forbidden_layer_alias(
+            &item.mac.tokens,
+            &self.alias_scopes,
+            self.boundary.forbidden_root_modules,
+            self.root_module_aliases,
+        );
+        if token_path_hides_dependency {
+            self.violations.push(format!(
+                "{}: production {} macro hides a forbidden application dependency",
+                self.origin, self.boundary.name
+            ));
+            return;
+        }
         if item.ident.is_none()
             || macro_tokens_contain_any_identifier(&item.mac.tokens, &macro_keywords)
             || self.macro_tokens_may_hide_forbidden_dependency(&item.mac.tokens)
+            || macro_tokens_contain_uninspected_invocation(&item.mac.tokens)
         {
             self.violations.push(format!(
                 "{}: production {} item macro may hide a forbidden dependency and is not expanded",
@@ -1689,9 +2122,7 @@ fn layer_import_aliases(items: &[Item], module_path: &[String]) -> LayerImportAl
         if item_is_test_only(item_attrs(item)) {
             continue;
         }
-        if let Item::Use(item_use) = item {
-            collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
-        }
+        collect_layer_item_aliases(item, &mut aliases);
     }
     normalize_layer_import_aliases(aliases, module_path)
 }
@@ -1708,9 +2139,7 @@ fn layer_block_import_aliases(
         if item_is_test_only(item_attrs(item)) {
             continue;
         }
-        if let Item::Use(item_use) = item {
-            collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
-        }
+        collect_layer_item_aliases(item, &mut aliases);
     }
     normalize_layer_import_aliases(aliases, module_path)
 }
@@ -1798,6 +2227,23 @@ fn collect_layer_import_aliases(
                 collect_layer_import_aliases(item, prefix, aliases);
             }
         }
+    }
+}
+
+fn collect_layer_item_aliases(item: &Item, aliases: &mut LayerImportAliases) {
+    match item {
+        Item::Use(item_use) => {
+            collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), aliases);
+        }
+        Item::ExternCrate(item_extern) if ident_name(&item_extern.ident) == "self" => {
+            if let Some((_, alias)) = &item_extern.rename {
+                aliases
+                    .entry(ident_name(alias))
+                    .or_default()
+                    .push(vec!["crate".to_owned()]);
+            }
+        }
+        _ => {}
     }
 }
 
