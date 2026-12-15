@@ -562,6 +562,50 @@ fn harness_guard_rejects_globs_that_hide_forbidden_crate_root_aliases() {
 }
 
 #[test]
+fn harness_guard_rejects_super_globs_that_hide_nested_forbidden_aliases() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod facade {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub mod harness;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(harness_directory.join("mod.rs"), "pub mod api; mod nested;").unwrap();
+    fs::write(
+        harness_directory.join("api.rs"),
+        "pub use crate::facade as api_facade;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("nested.rs"),
+        "use super::api::*; fn observe() { let _: api_facade::turn_api::WorkspaceObservation; }",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("glob import uses a forbidden")),
+        "a parent-module glob must not hide a nested forbidden alias: {violations:?}"
+    );
+}
+
+#[test]
 fn harness_guard_does_not_trust_interpolated_macros_named_after_prelude_macros() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src");

@@ -15,18 +15,21 @@ const MAX_CRATE_ROOT_ALIAS_RESOLUTION_PASSES: usize = 64;
 #[derive(Clone, Copy)]
 pub(super) struct LayerBoundary {
     pub(super) name: &'static str,
+    pub(super) root_module: &'static str,
     pub(super) forbidden_root_modules: &'static [&'static str],
     pub(super) inspect_crate_root_aliases: bool,
 }
 
 pub(super) const BRAIN_BOUNDARY: LayerBoundary = LayerBoundary {
     name: "Brain",
+    root_module: "brain",
     forbidden_root_modules: &["harness", "agent_loop", "streaming"],
     inspect_crate_root_aliases: false,
 };
 
 pub(super) const HARNESS_BOUNDARY: LayerBoundary = LayerBoundary {
     name: "Harness",
+    root_module: "harness",
     forbidden_root_modules: &["agent_loop"],
     inspect_crate_root_aliases: true,
 };
@@ -76,6 +79,7 @@ fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> 
         &root_file,
         &root_module_dir,
         false,
+        vec![boundary.root_module.to_owned()],
         Vec::new(),
         &mut collection,
     );
@@ -922,6 +926,7 @@ fn collect_layer_module_files(
     file_path: &Path,
     module_dir: &Path,
     inside_inline_module: bool,
+    module_path: Vec<String>,
     parent_alias_scopes: LayerAliasScopes,
     collection: &mut LayerModuleCollection,
 ) {
@@ -935,6 +940,7 @@ fn collect_layer_module_files(
         file_path: normalized_file.clone(),
         module_dir: normalized_module_dir,
         inside_inline_module,
+        module_path: module_path.clone(),
         parent_alias_scopes: layer_alias_scopes_key(&parent_alias_scopes),
     };
     if !collection.visited.insert(visit_key) {
@@ -963,7 +969,10 @@ fn collect_layer_module_files(
         }
     };
     let mut alias_scopes = parent_alias_scopes;
-    alias_scopes.push(LayerAliasScope::module(layer_import_aliases(&file.items)));
+    alias_scopes.push(LayerAliasScope::module(
+        layer_import_aliases(&file.items),
+        module_path.clone(),
+    ));
     collection.sources.push(LayerSource {
         file_path: file_path.to_path_buf(),
         file: file.clone(),
@@ -975,6 +984,7 @@ fn collect_layer_module_files(
             file_path,
             module_dir,
             inside_inline_module,
+            module_path,
         },
         &alias_scopes,
         collection,
@@ -1013,14 +1023,20 @@ fn collect_layer_module_items(
         }
         if let Some((_, nested)) = &module.content {
             let nested_dir = context.module_dir.join(ident_name(&module.ident));
+            let mut nested_module_path = context.module_path.clone();
+            nested_module_path.push(ident_name(&module.ident));
             let mut nested_alias_scopes = alias_scopes.clone();
-            nested_alias_scopes.push(LayerAliasScope::module(layer_import_aliases(nested)));
+            nested_alias_scopes.push(LayerAliasScope::module(
+                layer_import_aliases(nested),
+                nested_module_path.clone(),
+            ));
             collect_layer_module_items(
                 nested,
                 &LayerModuleContext {
                     file_path: context.file_path,
                     module_dir: &nested_dir,
                     inside_inline_module: true,
+                    module_path: nested_module_path,
                 },
                 &nested_alias_scopes,
                 collection,
@@ -1031,10 +1047,13 @@ fn collect_layer_module_items(
             module,
             context.inside_inline_module,
         ) {
+            let mut nested_module_path = context.module_path.clone();
+            nested_module_path.push(ident_name(&module.ident));
             collect_layer_module_files(
                 &resolved.file_path,
                 &resolved.module_dir,
                 false,
+                nested_module_path,
                 alias_scopes.clone(),
                 collection,
             );
@@ -1080,6 +1099,7 @@ struct LayerModuleContext<'a> {
     file_path: &'a Path,
     module_dir: &'a Path,
     inside_inline_module: bool,
+    module_path: Vec<String>,
 }
 
 type LayerImportAliases = std::collections::HashMap<String, Vec<Vec<String>>>;
@@ -1089,13 +1109,15 @@ type LayerAliasScopes = Vec<LayerAliasScope>;
 struct LayerAliasScope {
     aliases: LayerImportAliases,
     is_module: bool,
+    module_path: Option<Vec<String>>,
 }
 
 impl LayerAliasScope {
-    fn module(aliases: LayerImportAliases) -> Self {
+    fn module(aliases: LayerImportAliases, module_path: Vec<String>) -> Self {
         Self {
             aliases,
             is_module: true,
+            module_path: Some(module_path),
         }
     }
 
@@ -1103,6 +1125,7 @@ impl LayerAliasScope {
         Self {
             aliases,
             is_module: false,
+            module_path: None,
         }
     }
 }
@@ -1110,6 +1133,7 @@ impl LayerAliasScope {
 #[derive(Hash, Eq, PartialEq)]
 struct LayerAliasScopeKey {
     is_module: bool,
+    module_path: Option<Vec<String>>,
     aliases: Vec<(String, Vec<Vec<String>>)>,
 }
 
@@ -1118,6 +1142,7 @@ struct LayerModuleVisitKey {
     file_path: PathBuf,
     module_dir: PathBuf,
     inside_inline_module: bool,
+    module_path: Vec<String>,
     parent_alias_scopes: Vec<LayerAliasScopeKey>,
 }
 
@@ -1137,6 +1162,7 @@ fn layer_alias_scopes_key(scopes: &LayerAliasScopes) -> Vec<LayerAliasScopeKey> 
             aliases.sort_by(|left, right| left.0.cmp(&right.0));
             LayerAliasScopeKey {
                 is_module: scope.is_module,
+                module_path: scope.module_path.clone(),
                 aliases,
             }
         })
@@ -1164,7 +1190,10 @@ fn scan_layer_source(source: &str, origin: &str, boundary: LayerBoundary) -> Vec
             boundary.name
         )];
     };
-    let aliases = vec![LayerAliasScope::module(layer_import_aliases(&file.items))];
+    let aliases = vec![LayerAliasScope::module(
+        layer_import_aliases(&file.items),
+        vec![boundary.root_module.to_owned()],
+    )];
     scan_layer_dependency_file(&file, origin, aliases, boundary, &HashSet::new())
 }
 
@@ -1312,6 +1341,19 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
             self.visit_attribute(attribute);
         }
         if let Some((_, nested)) = &module.content {
+            let Some(mut nested_module_path) = self
+                .alias_scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.module_path.clone())
+            else {
+                self.violations.push(format!(
+                    "{}: unable to resolve production {} module path for dependency scan",
+                    self.origin, self.boundary.name
+                ));
+                return;
+            };
+            nested_module_path.push(ident_name(&module.ident));
             if self.boundary.inspect_crate_root_aliases {
                 let mut import_violations = Vec::new();
                 let imported_macros = inspected_layer_macro_imports(
@@ -1325,8 +1367,10 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
                 self.violations.extend(import_violations);
                 self.inspected_macro_scopes.push(imported_macros);
             }
-            self.alias_scopes
-                .push(LayerAliasScope::module(layer_import_aliases(nested)));
+            self.alias_scopes.push(LayerAliasScope::module(
+                layer_import_aliases(nested),
+                nested_module_path,
+            ));
             for item in nested {
                 self.visit_item(item);
             }
@@ -1543,30 +1587,7 @@ fn path_resolves_to_crate_root(segments: &[String], alias_scopes: &LayerAliasSco
         alias_scopes: &LayerAliasScopes,
         seen: &mut HashSet<(usize, String)>,
     ) -> bool {
-        if matches!(
-            segments.first().map(String::as_str),
-            Some("crate" | "$crate")
-        ) {
-            return segments.len() == 1;
-        }
-
-        let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
-        let mut index = match segments.first().map(String::as_str) {
-            Some("super") => 0,
-            Some("self") => 1,
-            _ => segments.len(),
-        };
-        while segments
-            .get(index)
-            .is_some_and(|segment| segment == "super")
-        {
-            if module_depth == 0 {
-                return false;
-            }
-            module_depth -= 1;
-            index += 1;
-        }
-        if module_depth == 0 && index == segments.len() {
+        if root_route_for_layer_path(segments, alias_scopes).is_some_and(|route| route.is_empty()) {
             return true;
         }
 
@@ -1600,38 +1621,9 @@ fn path_contains_forbidden_dependency(
     forbidden_root_modules: &[&str],
     root_module_aliases: &HashSet<Vec<String>>,
 ) -> bool {
-    if matches!(
-        segments.first().map(String::as_str),
-        Some("crate" | "$crate")
-    ) {
-        return root_path_is_forbidden_module(
-            &segments[1..],
-            forbidden_root_modules,
-            root_module_aliases,
-        );
-    }
-    let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
-    let mut index = match segments.first().map(String::as_str) {
-        Some("super") => 0,
-        Some("self") => 1,
-        _ => return false,
-    };
-    while segments
-        .get(index)
-        .is_some_and(|segment| segment == "super")
-    {
-        if module_depth == 0 {
-            return false;
-        }
-        module_depth -= 1;
-        index += 1;
-    }
-    module_depth == 0
-        && root_path_is_forbidden_module(
-            &segments[index..],
-            forbidden_root_modules,
-            root_module_aliases,
-        )
+    root_route_for_layer_path(segments, alias_scopes).is_some_and(|route| {
+        root_path_is_forbidden_module(&route, forbidden_root_modules, root_module_aliases)
+    })
 }
 
 fn path_contains_forbidden_alias_descendant(
@@ -1639,36 +1631,41 @@ fn path_contains_forbidden_alias_descendant(
     alias_scopes: &LayerAliasScopes,
     root_module_aliases: &HashSet<Vec<String>>,
 ) -> bool {
-    let root_route = if matches!(
-        segments.first().map(String::as_str),
-        Some("crate" | "$crate")
-    ) {
-        Some(&segments[1..])
-    } else {
-        let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
-        let mut index = match segments.first().map(String::as_str) {
-            Some("super") => 0,
-            Some("self") => 1,
-            _ => return false,
-        };
-        while segments
-            .get(index)
-            .is_some_and(|segment| segment == "super")
-        {
-            if module_depth == 0 {
-                return false;
-            }
-            module_depth -= 1;
-            index += 1;
-        }
-        (module_depth == 0).then_some(&segments[index..])
-    };
-
-    root_route.is_some_and(|route| {
+    root_route_for_layer_path(segments, alias_scopes).is_some_and(|route| {
         root_module_aliases
             .iter()
-            .any(|alias| alias.starts_with(route))
+            .any(|alias| alias.starts_with(&route))
     })
+}
+
+fn root_route_for_layer_path(
+    segments: &[String],
+    alias_scopes: &LayerAliasScopes,
+) -> Option<Vec<String>> {
+    match segments.first().map(String::as_str) {
+        Some("crate" | "$crate") => Some(segments[1..].to_vec()),
+        Some("self" | "super") => {
+            let mut route = alias_scopes
+                .iter()
+                .rev()
+                .find_map(|scope| scope.module_path.clone())?;
+            let mut index = 0;
+            if segments.first().is_some_and(|segment| segment == "self") {
+                index = 1;
+            } else {
+                while segments
+                    .get(index)
+                    .is_some_and(|segment| segment == "super")
+                {
+                    route.pop()?;
+                    index += 1;
+                }
+            }
+            route.extend_from_slice(&segments[index..]);
+            Some(route)
+        }
+        _ => None,
+    }
 }
 
 fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
