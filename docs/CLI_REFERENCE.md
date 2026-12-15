@@ -288,11 +288,12 @@ record; check the exit status and diagnostic output. Plain `--json` and the
 legacy stderr stream continue to emit only their existing event types.
 
 For an ordinary standalone task with `--no-config --provider ollama` on the
-built-in loopback route, Ctrl+C requests cancellation rather than immediately
-terminating the process. Once cancellation settles, the CLI exits with status
-130 and includes the cancelled outcome if requested. Repeated Ctrl+C
-continues to request cancellation without bypassing supervised process cleanup.
-This does not change verified tasks, hosted providers, or embedded UIs.
+built-in loopback route, Ctrl+C requests cooperative cancellation in human-output
+mode. After cleanup the CLI returns status 130 and reports cancellation.
+Repeated Ctrl+C does not bypass supervised cleanup. JSON and streaming event
+modes retain their existing interrupt behavior: a blocked event writer cannot
+observe the cancellation flag, and a terminal event is not guaranteed. This
+also leaves verified tasks, hosted providers, and embedded UIs unchanged.
 
 Add `--task-history-events` to `--json` to also emit
 `task_lifecycle_changed` and `task_activity_recorded` at completed turn

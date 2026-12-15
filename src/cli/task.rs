@@ -324,6 +324,17 @@ where
         && host.pinned_session.is_none()
         && !host.workspace_reads_only
         && resolved.arguments.no_config
+        // Scripted output can block on a pipe before a cancellation check.
+        // Keep its original interrupt semantics rather than bypass cleanup.
+        && !resolved.arguments.json
+        && !resolved.arguments.activity_jsonl
+        && !resolved.arguments.stream_events_jsonl
+        && !resolved.arguments.stream_text_jsonl
+        && !resolved.arguments.task_start_event
+        && !resolved.arguments.task_outcome_events
+        && !resolved.arguments.task_history_events
+        && !resolved.arguments.model_usage_jsonl
+        && !resolved.arguments.task_model_usage_events
         && matches!(
             resolved.arguments.provider,
             Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
