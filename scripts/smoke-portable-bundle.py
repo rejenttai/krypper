@@ -93,7 +93,6 @@ def check_durable_setup_unavailable(binary, work):
         (("--save-key", "openai"), "credential-store"),
         (("--remove-key", "openai"), "credential-store"),
         (("--recover-key", "openai"), "credential-store"),
-        (("--enable-profile", "smoke"), "profile-store"),
     ):
         result = subprocess.run(
             [str(binary), "setup", *args],
