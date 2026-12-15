@@ -156,6 +156,11 @@ fn harness_guard_resolves_crate_root_aliases_to_agent_loop() {
     )
     .unwrap();
     fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
         harness_directory.join("mod.rs"),
         "use crate::turn_api::WorkspaceObservation;",
     )
@@ -168,5 +173,207 @@ fn harness_guard_resolves_crate_root_aliases_to_agent_loop() {
             .iter()
             .any(|violation| violation.contains("forbidden application module")),
         "crate-root re-exports of agent_loop must be rejected: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_agent_loop_reexports_inside_inline_root_modules() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub use crate::api as public_api;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::public_api::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "inline module re-exports of agent_loop must be rejected: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_does_not_treat_private_nested_imports_as_crate_root_reexports() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                use crate::agent_loop as turn_api;
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::api::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .all(|violation| !violation.contains("forbidden application module")),
+        "private imports from another module are not crate-root re-exports: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_agent_loop_reexports_in_external_root_modules() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; pub mod api; pub use crate::api as public_api;",
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("api.rs"),
+        "pub use crate::agent_loop as turn_api;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::public_api::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "external module re-exports of agent_loop must be rejected: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_crate_root_glob_reexports() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; pub use crate::agent_loop::*;",
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(harness_directory.join("mod.rs"), "pub fn safe() {} ").unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("crate-root module glob")),
+        "crate-root globs of forbidden modules must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_crate_root_wide_glob_reexports() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        "pub mod agent_loop; pub use crate::*;",
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(harness_directory.join("mod.rs"), "pub fn safe() {} ").unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("crate-root module glob")),
+        "crate-root-wide glob re-exports must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_globs_of_modules_with_forbidden_reexports() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub use crate::api::*;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(harness_directory.join("mod.rs"), "pub fn safe() {} ").unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("crate-root module glob")),
+        "globs of modules exposing forbidden aliases must fail closed: {violations:?}"
     );
 }
