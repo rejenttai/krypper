@@ -191,6 +191,7 @@ mod tests {
         let marker = paths
             .provider_profiles
             .with_file_name("provider-profiles.epoch");
+        std::fs::remove_file(&marker).unwrap();
         std::fs::create_dir(&marker).unwrap();
         for path in [&paths.credentials, &paths.nvidia_nim_credentials()] {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
