@@ -200,3 +200,154 @@ matched-model evaluation with controlled budgets and repeated runs.
 
 Environment: Rust `1.100.0`, Cargo `1.100.0`, Linux
 `6.8.0-147-generic x86_64`, run on 2026-11-23.
+
+## 2026-12-15: pinned external Rust repositories
+
+This records a small offline retrieval comparison of
+`rejentt context --repository-map` and existing bounded search on external Rust
+layouts. It is not a held-out evaluation or task-quality proof.
+
+### Inputs and provenance
+
+The Rejentt executable was built from Product
+`78a6d5dc36b398b19101f5d962fc81bf65683257`, the Product `main` revision at
+run time.
+
+The external repositories below were read from pinned commits and evaluated
+from isolated source snapshots. License values come from the pinned
+repository metadata or license files. No implementation was copied into the
+Rejentt tree.
+
+| Rust layout | Source commit | License provenance |
+| --- | --- | --- |
+| Serde multi-crate workspace, workspace root | [`serde-rs/serde` at `0233d417233589e5429d6235cacdb93d738d543a`](https://github.com/serde-rs/serde/tree/0233d417233589e5429d6235cacdb93d738d543a) | [`serde/Cargo.toml`](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/serde/Cargo.toml), [`serde_core/Cargo.toml`](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/serde_core/Cargo.toml), and [`serde_derive/Cargo.toml`](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/serde_derive/Cargo.toml) declare `MIT OR Apache-2.0`; [LICENSE-MIT](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/LICENSE-MIT) and [LICENSE-APACHE](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/LICENSE-APACHE) are present. |
+| Tokio multi-crate workspace, workspace root | [`tokio-rs/tokio` at `c0187b1b035d88c25f42d1fc3e60011791ad8196`](https://github.com/tokio-rs/tokio/tree/c0187b1b035d88c25f42d1fc3e60011791ad8196) | [`tokio/Cargo.toml`](https://github.com/tokio-rs/tokio/blob/c0187b1b035d88c25f42d1fc3e60011791ad8196/tokio/Cargo.toml) declares `MIT`; see the pinned [`LICENSE`](https://github.com/tokio-rs/tokio/blob/c0187b1b035d88c25f42d1fc3e60011791ad8196/LICENSE). |
+| ripgrep CLI workspace, repository root | [`BurntSushi/ripgrep` at `3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f`](https://github.com/BurntSushi/ripgrep/tree/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f) | Root [`Cargo.toml`](https://github.com/BurntSushi/ripgrep/blob/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f/Cargo.toml) declares `Unlicense OR MIT`; see [`COPYING`](https://github.com/BurntSushi/ripgrep/blob/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f/COPYING) and [`LICENSE-MIT`](https://github.com/BurntSushi/ripgrep/blob/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f/LICENSE-MIT). |
+| Official OpenAI Codex Rust workspace, `codex-rs/` | [`openai/codex` at `74d685f14c11ba00b6e2b53e727348cf23be168d`](https://github.com/openai/codex/tree/74d685f14c11ba00b6e2b53e727348cf23be168d) | The pinned repository root [`LICENSE`](https://github.com/openai/codex/blob/74d685f14c11ba00b6e2b53e727348cf23be168d/LICENSE) is Apache License 2.0. |
+
+### Method
+
+- Compare the default `context` bounded-search output with the same command
+  plus `--repository-map`, using the same workspace and literal goal for each
+  pair. Run each pair three times and alternate which mode runs first.
+- Hand-label one expected path per goal after inspecting the pinned source
+  layout. A search hit means an exact path in a returned snippet; a map hit
+  means an exact path among a returned module entry's conventional candidates.
+  The labelled paths were checked to exist in the pinned trees.
+- Record the serialized entry-array byte count from each result, compact full
+  result JSON byte count, module-map source bytes read and files examined,
+  process wall time, stale and oversized omission counters, and the truncation
+  flag. The array serialization was checked against the CLI `bytes` counter.
+  Full result JSON bytes were measured by compact re-serialization with Python
+  3.12. Wall time is the whole CLI process, including startup and JSON output;
+  it is not directly comparable with the earlier in-process collector timings.
+- [`scripts/repository_map_eval.py`](../scripts/repository_map_eval.py) verifies
+  each pinned Git tree, snapshots its tracked blobs into an isolated temporary
+  directory, builds the CLI offline from the Product snapshot, runs the paired
+  commands, and emits binary/toolchain provenance, every per-run metric, and
+  the aggregates as JSON. It validates archived paths and blob contents, so
+  working-tree, ignored, or concurrent edits cannot affect a run. The build
+  uses an isolated Cargo home with only cached registry/Git sources and no user
+  Cargo config or build flags. The recorded output is
+  retained in [`repository-map-evaluation-2026-12-15.json`](repository-map-evaluation-2026-12-15.json).
+- Invoke only local `context` commands in a clean environment. The retrieval
+  commands made no model or provider request and wrote no workspace files. The
+  pinned source checkouts were acquired before the offline measurements.
+
+Set `PRODUCT_ROOT` and each external repository root to a local Git checkout
+containing the pinned commit listed in the source table. `HARNESS_ROOT` points
+to a checkout containing this document and the evaluation script; `CODEX_ROOT`
+is the repository root containing `codex-rs/`. The harness uses Python 3.12's
+standard library only and reads pinned Git objects rather than working trees.
+
+```sh
+WORKDIR="$(mktemp -d)"
+python3 "$HARNESS_ROOT/scripts/repository_map_eval.py" \
+  --product-root "$PRODUCT_ROOT" \
+  --target-dir "$WORKDIR/target" \
+  --serde-root "$SERDE_ROOT" \
+  --tokio-root "$TOKIO_ROOT" \
+  --ripgrep-root "$RIPGREP_ROOT" \
+  --codex-root "$CODEX_ROOT" \
+  > "$WORKDIR/results.json"
+```
+
+The literal goals and expected paths used were:
+
+| Workspace | Goal | Hand-labelled expected path |
+| --- | --- | --- |
+| Serde repository root | `Locate Serde derive AST container representation` | [`serde_derive/src/internals/ast.rs`](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/serde_derive/src/internals/ast.rs) |
+| Serde repository root | `Locate Serialize for Vec and slice collections` | [`serde_core/src/ser/impls.rs`](https://github.com/serde-rs/serde/blob/0233d417233589e5429d6235cacdb93d738d543a/serde_core/src/ser/impls.rs) |
+| Tokio repository root | `Locate runtime builder and scheduler configuration` | [`tokio/src/runtime/mod.rs`](https://github.com/tokio-rs/tokio/blob/c0187b1b035d88c25f42d1fc3e60011791ad8196/tokio/src/runtime/mod.rs) |
+| Tokio repository root | `Locate task spawning and JoinHandle APIs` | [`tokio/src/task/mod.rs`](https://github.com/tokio-rs/tokio/blob/c0187b1b035d88c25f42d1fc3e60011791ad8196/tokio/src/task/mod.rs) |
+| ripgrep repository root | `Parse option flags and arguments` | [`crates/core/flags/parse.rs`](https://github.com/BurntSushi/ripgrep/blob/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f/crates/core/flags/parse.rs) |
+| ripgrep repository root | `Flag definitions default values` | [`crates/core/flags/defs.rs`](https://github.com/BurntSushi/ripgrep/blob/3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f/crates/core/flags/defs.rs) |
+| Codex `codex-rs/` workspace | `Locate session startup and input preparation` | [`core/src/session/startup.rs`](https://github.com/openai/codex/blob/74d685f14c11ba00b6e2b53e727348cf23be168d/codex-rs/core/src/session/startup.rs) |
+| Codex `codex-rs/` workspace | `Locate session daemon recovery` | [`core/src/session/daemon_recovery.rs`](https://github.com/openai/codex/blob/74d685f14c11ba00b6e2b53e727348cf23be168d/codex-rs/core/src/session/daemon_recovery.rs) |
+
+### Results
+
+`S` is bounded search; `M` is module map. `n/3` counts outputs that reached
+that exact expected path. “Stale / oversized; truncated” gives the average skip
+counters per successful output and truncated outputs out of three. A CLI error
+has no output counters and is reported as an error, not as a zero-hit result.
+The timing table retains failed-call medians, labeled with the error status.
+
+| Source / goal | Search path hits | Map path hits | Search stale / oversized; truncated | Map stale / oversized; truncated |
+| --- | ---: | ---: | --- | --- |
+| Serde / derive AST | 0/3 | 3/3 | 0 / 0; 3/3 | 4 / 0; 3/3 |
+| Serde / serializer implementations | 0/3 | 3/3 | 0 / 0; 3/3 | 4 / 0; 3/3 |
+| Tokio / runtime builder and scheduler | 0/3 | 0/3 | 0 / 0; 3/3 | 5 / 0; 3/3 |
+| Tokio / task spawning and handles | 0/3 | 3/3 | 0 / 0; 3/3 | 5 / 0; 3/3 |
+| ripgrep / argument parsing | error 3/3 | 3/3 | error; counters unavailable | 8 / 0; 3/3 |
+| ripgrep / flag definitions | error 3/3 | 3/3 | error; counters unavailable | 8 / 0; 3/3 |
+| Codex / session startup | 0/3 | 0/3 | 0 / 3; 3/3 | 0 / 1; 3/3 |
+| Codex / daemon recovery | 0/3 | 0/3 | 0 / 3; 3/3 | 0 / 1; 3/3 |
+
+| Source / goal | Entry-array bytes, S / M | Compact result JSON bytes, S / M | Map source bytes read / files examined | Median CLI wall time, S / M (error calls include elapsed time) |
+| --- | ---: | ---: | ---: | ---: |
+| Serde / derive AST | 993 / 4,001 | 1,132 / 4,130 | 804,706 B / 42 | 51,843 / 117,777 µs |
+| Serde / serializer implementations | 1,158 / 4,013 | 1,301 / 4,142 | 804,706 B / 42 | 52,524 / 97,925 µs |
+| Tokio / runtime builder and scheduler | 1,022 / 4,051 | 1,171 / 4,180 | 670,747 B / 64 | 200,691 / 248,754 µs |
+| Tokio / task spawning and handles | 932 / 3,935 | 1,079 / 4,064 | 670,747 B / 64 | 206,371 / 229,383 µs |
+| ripgrep / argument parsing | error / 3,921 | error / 4,051 | 1,467,611 B / 53 | error (34,639 µs) / 199,984 µs |
+| ripgrep / flag definitions | error / 3,935 | error / 4,065 | 1,467,611 B / 53 | error (31,534 µs) / 189,152 µs |
+| Codex / session startup | 2 / 2 | 144 / 122 | 0 B / 0 | 1,434,893 / 419,270 µs |
+| Codex / daemon recovery | 2 / 2 | 146 / 122 | 0 B / 0 | 1,397,405 / 454,586 µs |
+
+The ripgrep repository-root bounded-search calls all exited with
+`file is not valid UTF-8`; their path reachability, byte and omission fields
+are therefore unavailable. The map completed and returned the labelled
+candidates, with incomplete coverage. This is a demonstrated difference in
+output availability for this pinned tree, not a successful-output recall
+comparison.
+
+For both Codex goals, both successful commands returned empty arrays and
+marked the result truncated. Bounded search reported three oversized
+omissions; the map reported one, examined no candidate files and read zero map
+source bytes. Those empty results do not establish that the workspace lacks
+the labelled modules.
+
+On these hand-picked outputs, the map reached both Serde labels and one of two
+Tokio labels; bounded search reached none of the labels in its successful
+outputs. The ripgrep search error and empty Codex outputs limit that summary.
+The map also returned a larger entry array and took longer in the successful
+Serde and Tokio cases. The Codex timings are for empty early results. With only
+three whole-process runs per goal, none of these timings establish a general
+performance effect.
+
+### Limits
+
+This is a small diagnostic, not a held-out dataset. Goals and expected paths
+were authored after inspecting the same pinned source trees. Candidate-path
+reachability does not prove that a model would select a file, that a candidate
+exists in a different checkout, or that a task can be completed. The map's
+source-byte counter excludes its initial workspace search; bounded search does
+not report equivalent source-read totals. Full result JSON byte counts are not
+prompt bytes or token counts. The external repositories are four convenient
+source layouts, not a representative sample of Rust repositories. No product
+retrieval limits, ignore rules, dependencies or runtime code were changed, and
+no model or provider was contacted.
+
+Environment: Rust `1.89.0`, Cargo `1.89.0`, Python `3.12`, Linux `x86_64`,
+2026-12-15.
