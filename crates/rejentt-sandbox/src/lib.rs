@@ -336,6 +336,7 @@ pub enum NetworkRequirement {
 pub enum SyscallRequirement {
     OfflineCargoTestV1,
     OfflineReadOnlyExecV1,
+    GitStatusV1,
     IsolatedLoopbackReadOnlyExecV1,
     ManagedConnectReadOnlyExecV1,
 }
@@ -467,7 +468,7 @@ impl ValidatedExecutionRequirements {
                 .collect(),
             GIT_STATUS_PROFILE_LIMITS,
             NetworkRequirement::DenyAll,
-            SyscallRequirement::OfflineReadOnlyExecV1,
+            SyscallRequirement::GitStatusV1,
             ProcessTreeRequirement::EphemeralTree,
         )
         .expect("fixed Git status requirements are valid")
@@ -828,7 +829,7 @@ impl ValidatedExecutionRequirements {
             && self.network == NetworkRequirement::DenyAll
             && self.managed_connect.is_none()
             && self.workspace == WorkspaceRequirement::ReadOnly
-            && self.syscall == SyscallRequirement::OfflineReadOnlyExecV1
+            && self.syscall == SyscallRequirement::GitStatusV1
             && self.process_tree == ProcessTreeRequirement::EphemeralTree
     }
 }
@@ -2278,6 +2279,11 @@ mod execution_contract_tests {
             ProcessTreeRequirement::EphemeralTree
         );
         assert!(requirements.has_supported_shape());
+        assert_eq!(requirements.syscall(), SyscallRequirement::GitStatusV1);
+
+        let mut generic_filter = requirements;
+        generic_filter.syscall = SyscallRequirement::OfflineReadOnlyExecV1;
+        assert!(!generic_filter.has_supported_shape());
 
         assert!(OfflineReadOnlyExecRequest::new(
             SandboxExecutable::Git,

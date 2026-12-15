@@ -754,6 +754,7 @@ fn syscall_tag(syscall: SyscallRequirement) -> u8 {
         SyscallRequirement::OfflineReadOnlyExecV1 => 2,
         SyscallRequirement::IsolatedLoopbackReadOnlyExecV1 => 3,
         SyscallRequirement::ManagedConnectReadOnlyExecV1 => 4,
+        SyscallRequirement::GitStatusV1 => 5,
     }
 }
 
