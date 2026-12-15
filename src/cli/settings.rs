@@ -94,6 +94,7 @@ pub(super) enum CredentialStoreError {
 pub(super) enum SettingsIoAction {
     Inspect,
     Read,
+    SyncParent,
 }
 
 impl SettingsIoAction {
@@ -101,6 +102,7 @@ impl SettingsIoAction {
         match self {
             Self::Inspect => "inspect",
             Self::Read => "read",
+            Self::SyncParent => "synchronize the parent directory of the",
         }
     }
 }
@@ -619,7 +621,17 @@ pub(super) fn recover_confirmed_credentials(
     if !same_recovery_journal(path, expected)? {
         return Err(CredentialStoreError::StaleStore(path.to_owned()));
     }
-    let outcome = recover_settings_credential(path, &*key_store, writer)?;
+    let mut outcome = recover_settings_credential(path, &*key_store, writer)?;
+    if !load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
+        // A sync-only retry cannot infer a rollback from an absent journal.
+        // Inspect only the document format, without loading any vault key.
+        if let Ok(ExistingCredentialDocument::Legacy(mut values)) =
+            inspect_existing_document(path, open_private_file)
+        {
+            zeroize_values(&mut values);
+            outcome = CredentialRecoveryOutcome::LegacyMigrationRequired;
+        }
+    }
     // A rolled-back migration intentionally leaves the plaintext document in
     // place. Report recovery without reopening that document for a key edit.
     let store = if load_store && outcome != CredentialRecoveryOutcome::LegacyMigrationRolledBack {
@@ -968,6 +980,7 @@ pub(super) fn save_credentials(
 pub(super) fn save_direct_credentials(
     path: &Path,
     credentials: &mut CredentialStore,
+    sync_parent_before_rotation: impl FnOnce() -> io::Result<()>,
 ) -> Result<(), CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
     save_credentials_with_precommit(
@@ -976,7 +989,11 @@ pub(super) fn save_direct_credentials(
         &*key_store,
         &PrivateCredentialFileWriter,
         CredentialWriteMode::Direct,
-        || Ok(()),
+        || {
+            sync_parent_before_rotation().map_err(|cause| {
+                CredentialStoreError::io(SettingsIoAction::SyncParent, path, cause)
+            })
+        },
     )
 }
 

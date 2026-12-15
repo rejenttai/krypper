@@ -967,41 +967,59 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
 
 #[cfg(unix)]
 #[test]
-fn dedicated_saved_key_requires_fresh_confirmation_after_reset() {
+fn dedicated_saved_key_requires_fresh_confirmation_after_settings_change() {
     use saved_key::Change;
-    struct ResetOnRead<'a> {
+    struct ChangeOnRead<'a> {
         paths: &'a UserSettingsPaths,
         reply: &'a [u8],
         reset: bool,
+        changed: bool,
     }
-    impl Read for ResetOnRead<'_> {
+    impl Read for ChangeOnRead<'_> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            if !self.reset {
-                self.reset = true;
-                crate::cli::settings::remove_settings(self.paths).unwrap();
+            if !self.changed {
+                self.changed = true;
+                if self.reset {
+                    crate::cli::settings::remove_settings(self.paths).unwrap();
+                } else {
+                    assert_eq!(
+                        add_profile::run(
+                            self.paths,
+                            &mut &b"fixture-stale-confirmation\nollama-chat\nhttp://127.0.0.1:11434\ny\n"[..],
+                            &mut Vec::new(),
+                            &mut Vec::new(),
+                        )
+                        .unwrap(),
+                        0
+                    );
+                }
             }
             self.reply.read(buf)
         }
     }
-    let directory = crate::test_support::TempDir::new();
-    let paths = settings_paths(&directory);
-    let mut input = ResetOnRead {
-        paths: &paths,
-        reply: b"y\n",
-        reset: false,
-    };
-    let mut error = Vec::new();
-    let code = Change::resolve("openai", false)
-        .unwrap()
-        .run(&paths, &mut input, &mut Vec::new(), &mut error, |_, _| {
-            Ok("synthetic-never-saved".to_owned())
-        })
-        .unwrap();
-    assert!(input.reset);
-    assert_ne!(code, 0);
-    assert!(String::from_utf8_lossy(&error).contains("reset during confirmation"));
-    assert!(!paths.credentials.exists());
-    assert!(!paths.model.exists());
+    for reset in [true, false] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = settings_paths(&directory);
+        let mut input = ChangeOnRead {
+            paths: &paths,
+            reply: b"y\n",
+            reset,
+            changed: false,
+        };
+        let mut error = Vec::new();
+        let code = Change::resolve("openai", false)
+            .unwrap()
+            .run(&paths, &mut input, &mut Vec::new(), &mut error, |_, _| {
+                Ok("synthetic-never-saved".to_owned())
+            })
+            .unwrap();
+        assert!(input.changed);
+        assert_ne!(code, 0);
+        assert!(String::from_utf8_lossy(&error).contains("settings changed during confirmation"));
+        assert!(!paths.credentials.exists());
+        assert!(!paths.model.exists());
+        assert_eq!(paths.provider_profiles.exists(), !reset);
+    }
 }
 
 #[cfg(unix)]

@@ -23,18 +23,26 @@ fn persist_key_change(
     paths: &UserSettingsPaths,
     path: &Path,
     store: &mut CredentialStore,
-    sync_config_directory: impl FnOnce(&Path) -> io::Result<()>,
+    mut sync_config_directory: impl FnMut(&Path) -> io::Result<()>,
 ) -> Result<(), String> {
-    save_direct_credentials(path, store).map_err(|cause| match cause {
+    let isolated = path == paths.nvidia_nim_credentials().as_path();
+    let removes_last_key = store.is_empty();
+    save_direct_credentials(path, store, || {
+        // Runs under the credential lock, after the isolated directory exists
+        // and before either the journal or vault key can be stored.
+        if isolated {
+            sync_config_directory(&paths.model)?;
+        }
+        Ok(())
+    }).map_err(|cause| match cause {
         CredentialStoreError::TransactionInterrupted(_) | CredentialStoreError::JournalWrite(_, _) => {
             let selector = if path == paths.nvidia_nim_credentials() { "nvidia_nim" } else { "openai" };
             format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
         }
         _ => cause.to_string(),
     })?;
-    if path == paths.nvidia_nim_credentials().as_path() {
-        // The vault syncs its own directory, not that directory's entry in config.
-        // Retry this on every direct change so a failed first sync is not skipped.
+    if isolated && removes_last_key {
+        // Last-key removal does not invoke the rotation hook.
         sync_config_directory(&paths.model).map_err(|cause| {
             format!("isolated credential change is visible, but the configuration directory could not be synchronized: {cause}")
         })?;
@@ -77,7 +85,7 @@ fn lock_unchanged_settings(
 ) -> Result<crate::cli::settings::CredentialFileLock, String> {
     let guard = lock_provider_settings(paths).map_err(|cause| cause.to_string())?;
     if provider_profile_epoch(paths).map_err(|cause| cause.to_string())? != epoch {
-        return Err("settings were reset during confirmation; retry setup".into());
+        return Err("settings changed during confirmation; retry setup".into());
     }
     Ok(guard)
 }
@@ -213,6 +221,12 @@ impl Change {
         match outcome {
             CredentialRecoveryOutcome::LegacyMigrationRolledBack => {
                 writeln!(output, "{LEGACY_ROLLBACK_GUIDANCE}",)?
+            }
+            CredentialRecoveryOutcome::LegacyMigrationRequired => {
+                writeln!(
+                    output,
+                    "Credential store cleanup is durable. Run `rejentt setup` to approve migration before using the plaintext credential store."
+                )?
             }
             CredentialRecoveryOutcome::NoPending | CredentialRecoveryOutcome::Completed => {
                 writeln!(
@@ -380,7 +394,7 @@ impl Change {
 
 #[cfg(all(test, unix))]
 #[test]
-fn isolated_key_sync_failure_is_reported_without_changing_model_defaults() {
+fn isolated_key_parent_sync_precedes_journal_and_vault_write() {
     let directory = crate::test_support::TempDir::new();
     let paths = super::tests::settings_paths(&directory);
     std::fs::create_dir_all(paths.model.parent().unwrap()).unwrap();
@@ -392,11 +406,18 @@ fn isolated_key_sync_failure_is_reported_without_changing_model_defaults() {
 
     let error = persist_key_change(&paths, &isolated, &mut store, |config_file| {
         assert_eq!(config_file, paths.model.as_path());
-        assert!(isolated.is_file());
+        assert!(isolated.with_file_name("credentials.json.lock").is_file());
+        assert!(!isolated.is_file());
+        assert!(!isolated.with_file_name("credentials.json.pending").exists());
         Err(io::Error::other("synthetic config sync failure"))
     })
     .unwrap_err();
-    assert!(error.contains("visible") && error.contains("could not be synchronized"));
+    assert!(
+        error.contains("synchronize the parent directory"),
+        "{error}"
+    );
+    assert!(!isolated.exists());
+    assert!(!isolated.with_file_name("credentials.json.pending").exists());
     assert!(!error.contains("synthetic-isolated-key"));
     assert_eq!(std::fs::read(&paths.model).unwrap(), b"unchanged model");
     assert!(!paths.credentials.exists());
@@ -404,11 +425,14 @@ fn isolated_key_sync_failure_is_reported_without_changing_model_defaults() {
     let mut retried_sync = false;
     persist_key_change(&paths, &isolated, &mut store, |config_file| {
         assert_eq!(config_file, paths.model);
+        assert!(!isolated.exists());
+        assert!(!isolated.with_file_name("credentials.json.pending").exists());
         retried_sync = true;
-        Ok(())
+        sync_provider_profile_directory(config_file)
     })
     .unwrap();
     assert!(retried_sync);
+    assert!(isolated.is_file());
 }
 
 #[cfg(all(test, unix))]
@@ -651,8 +675,11 @@ fn recovery_only_reports_legacy_rollback_without_reloading_credentials() {
         assert!(!out.contains("synthetic-plaintext"));
         if pending {
             assert!(out.contains("Interrupted migration rolled back."));
-            assert!(out.contains("Run `rejentt setup` to approve migration"));
+        } else {
+            assert!(out.contains("Credential store cleanup is durable."));
+            assert!(!out.contains("rolled back"));
         }
+        assert!(out.contains("Run `rejentt setup` to approve migration"));
         assert!(!journal.exists());
         assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
         assert!(!paths.model.exists());

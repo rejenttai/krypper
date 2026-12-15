@@ -102,6 +102,7 @@ pub(in crate::cli) enum CredentialRecoveryOutcome {
     NoPending,
     Completed,
     LegacyMigrationRolledBack,
+    LegacyMigrationRequired,
 }
 
 pub(super) fn recover_credential_transaction(
