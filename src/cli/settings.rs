@@ -1049,16 +1049,23 @@ fn save_credentials_with_precommit(
 
 fn remove_credentials(path: &Path) -> Result<(), CredentialStoreError> {
     let key_store = credential_vault::default_master_key_store();
+    remove_credentials_using(path, &*key_store, &PrivateCredentialFileWriter)
+}
+
+fn remove_credentials_using(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+) -> Result<(), CredentialStoreError> {
     let _lock = CredentialFileLock::acquire(path)?;
-    recover_credential_transaction(
-        path,
-        &*key_store,
-        open_private_file,
-        &PrivateCredentialFileWriter,
-    )?;
+    recover_credential_transaction(path, key_store, open_private_file, writer)?;
     let existing = inspect_existing_document(path, open_private_file)?;
     match existing {
-        ExistingCredentialDocument::Missing => Ok(()),
+        // The journal unlink can be visible after a failed final sync.
+        // Verify durable absence before reporting that reset succeeded.
+        ExistingCredentialDocument::Missing => writer
+            .sync_document_directory(path)
+            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned())),
         ExistingCredentialDocument::Legacy(mut values) => {
             zeroize_values(&mut values);
             remove_file_if_present(path, "credential store")
@@ -1083,25 +1090,15 @@ fn remove_credentials(path: &Path) -> Result<(), CredentialStoreError> {
                 old_key_reference: Some(old_key_reference),
                 new_key_reference: None,
             };
-            write_credential_journal(path, &journal, &PrivateCredentialFileWriter)?;
+            write_credential_journal(path, &journal, writer)?;
             if remove_file_if_present(path, "credential store").is_err() {
-                recover_credential_transaction(
-                    path,
-                    &*key_store,
-                    open_private_file,
-                    &PrivateCredentialFileWriter,
-                )?;
+                recover_credential_transaction(path, key_store, open_private_file, writer)?;
                 return Err(CredentialStoreError::TransactionInterrupted(
                     path.to_owned(),
                 ));
             }
-            recover_credential_transaction(
-                path,
-                &*key_store,
-                open_private_file,
-                &PrivateCredentialFileWriter,
-            )
-            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+            recover_credential_transaction(path, key_store, open_private_file, writer)
+                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
         }
     }
 }

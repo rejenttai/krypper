@@ -1249,6 +1249,55 @@ fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
 
 #[cfg(unix)]
 #[test]
+fn reset_retries_sync_of_an_already_absent_isolated_store_under_its_lock() {
+    struct RetrySync {
+        calls: std::cell::Cell<usize>,
+        fail: bool,
+    }
+    impl CredentialFileWriter for RetrySync {
+        fn write_document(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("reset must not write an absent credential document")
+        }
+        fn write_journal(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("reset must not write a journal for an already absent credential document")
+        }
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let lock = open_private_file(&path.with_file_name(CREDENTIAL_LOCK_FILE))?;
+            let error = FileExt::try_lock_exclusive(&lock).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            self.calls.set(self.calls.get() + 1);
+            if self.fail {
+                return Err(io::Error::other("synthetic reset cleanup sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+    let dir = TempDir::new();
+    let isolated = dir.path().join("nvidia-nim").join(CREDENTIALS_FILE);
+    drop(CredentialFileLock::acquire(&isolated).unwrap());
+    let keys = TestKeyStore::default();
+    let mut sync = RetrySync {
+        calls: std::cell::Cell::new(0),
+        fail: true,
+    };
+    assert!(matches!(
+        remove_credentials_using(&isolated, &keys, &sync),
+        Err(CredentialStoreError::TransactionInterrupted(path)) if path == isolated
+    ));
+    assert_eq!(sync.calls.get(), 1);
+    sync.fail = false;
+    remove_credentials_using(&isolated, &keys, &sync).unwrap();
+    assert_eq!(sync.calls.get(), 2);
+    assert!(!isolated.exists());
+    assert!(!credential_journal_path(&isolated).exists());
+    assert_eq!(keys.key_count(), 0);
+}
+
+#[cfg(unix)]
+#[test]
 fn saved_credentials_and_parent_directory_have_private_permissions() {
     use std::os::unix::fs::PermissionsExt;
     let directory = TempDir::new();
