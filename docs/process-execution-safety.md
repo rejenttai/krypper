@@ -49,18 +49,26 @@ The `git_status` workspace action has no model-selected executable, argv,
 working directory, environment, or limits. `TaskSession::run_git_status`
 checks the running task, captured workspace identity, registered revision fence,
 and task cancellation state before the fixed Git profile reaches the supervisor.
-It requires the Linux sandbox and does not fall back to host execution.
+The application host installs the task permission snapshot. A standalone
+embedding cannot grant this authority through the public API. The action
+requires the Linux sandbox and does not fall back to host execution. Successful
+execution on a supported Linux host is not yet established.
 
 Git can invoke repository-configured clean filters while checking modified
 files. The Git status Landlock policy allows executable access only to the
 pinned Git binary and its ELF interpreter; direct execution of other helper
 paths is denied. A repository may still direct the allowed interpreter to load
-native code from the workspace. That code remains in the same network-isolated
-sandbox, with the workspace read-only and writes limited to private scratch
-space. This profile processes untrusted repository metadata and does not prove
-that repository-controlled code never runs. Git output is parsed from
+native code from the workspace. The required boundary is a network-isolated
+sandbox with a read-only workspace and writes limited to private scratch space.
+Native Git execution and that boundary have not been verified on a supported
+host for this profile. Do not treat repository-controlled code as impossible.
+Git output is parsed from
 NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
-incomplete runs discard raw output and return a typed non-success result.
+incomplete runs discard raw output and return a typed non-success result, as do
+paths that cannot be represented exactly as UTF-8. A version 3 checkpoint
+containing the new failed `git_status` activity is not readable by older binaries
+that do not know that action. Keep an earlier compatible checkpoint if rollback
+is needed.
 
 Sandbox leases and recovery belong to the effective Linux user and its runtime
 state, not to the binary's install directory. First-time sandbox use requires

@@ -141,6 +141,10 @@ fn git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects
     let workspace = TempDir::with_prefix("rejentt-git-status-");
     let run_git = |arguments: &[&str]| {
         let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", workspace.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args(arguments)
             .current_dir(workspace.path())
             .output()

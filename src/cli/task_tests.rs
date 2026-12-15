@@ -2257,7 +2257,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
         let mut output = Vec::new();
         let mut error = Vec::new();
         let mut input = Cursor::new(STDIN.as_bytes());
-        let result = super::run_task_impl(
+        let result = super::runner::run_task_impl(
             &args,
             &mut input,
             &mut output,

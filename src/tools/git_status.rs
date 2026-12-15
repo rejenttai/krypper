@@ -30,6 +30,7 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
 
     let mut branch_oid = None;
     let mut branch_name = None;
+    let mut stash_header_seen = false;
     let mut entries = Vec::new();
     for record in output[..output.len() - 1].split(|byte| *byte == 0) {
         if record.is_empty() {
@@ -39,7 +40,7 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
             if value.is_empty() {
                 return Err(GitStatusParseError::MalformedRecord);
             }
-            if branch_oid.replace(decode_path(value)).is_some() {
+            if branch_oid.replace(decode_utf8(value)?).is_some() {
                 return Err(GitStatusParseError::DuplicateBranchMetadata);
             }
             continue;
@@ -48,9 +49,18 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
             if value.is_empty() {
                 return Err(GitStatusParseError::MalformedRecord);
             }
-            if branch_name.replace(decode_path(value)).is_some() {
+            if branch_name.replace(decode_utf8(value)?).is_some() {
                 return Err(GitStatusParseError::DuplicateBranchMetadata);
             }
+            continue;
+        }
+        // Git can emit this optional count when status.showStash is configured.
+        // It has no effect on the branch or worktree snapshot.
+        if let Some(value) = record.strip_prefix(b"# stash ") {
+            if stash_header_seen || value.is_empty() || !value.iter().all(u8::is_ascii_digit) {
+                return Err(GitStatusParseError::MalformedRecord);
+            }
+            stash_header_seen = true;
             continue;
         }
         if record.starts_with(b"# branch.upstream ") || record.starts_with(b"# branch.ab ") {
@@ -64,7 +74,7 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
             GitStatusEntry {
                 index_status: '?',
                 worktree_status: '?',
-                path: decode_path(path),
+                path: decode_utf8(path)?,
             }
         } else if record.starts_with(b"1 ") {
             let fields = split_ordinary_record(record)?;
@@ -75,7 +85,7 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
             GitStatusEntry {
                 index_status: status[0] as char,
                 worktree_status: status[1] as char,
-                path: decode_path(fields[8]),
+                path: decode_utf8(fields[8])?,
             }
         } else if record.starts_with(b"u ") {
             let fields = split_unmerged_record(record)?;
@@ -86,7 +96,7 @@ pub(crate) fn parse_porcelain_v2(output: &[u8]) -> Result<GitStatusSnapshot, Git
             GitStatusEntry {
                 index_status: status[0] as char,
                 worktree_status: status[1] as char,
-                path: decode_path(fields[10]),
+                path: decode_utf8(fields[10])?,
             }
         } else {
             return Err(GitStatusParseError::MalformedRecord);
@@ -146,13 +156,54 @@ fn valid_status_byte(value: u8) -> bool {
     matches!(value, b'.' | b'A' | b'M' | b'D' | b'R' | b'C' | b'T' | b'U')
 }
 
-fn decode_path(value: &[u8]) -> String {
-    String::from_utf8_lossy(value).into_owned()
+fn decode_utf8(value: &[u8]) -> Result<String, GitStatusParseError> {
+    std::str::from_utf8(value)
+        .map(str::to_owned)
+        .map_err(|_| GitStatusParseError::MalformedRecord)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{parse_porcelain_v2, GitStatusParseError};
+
+    #[test]
+    fn rejects_non_utf8_path_records_without_substituting_filenames() {
+        let headers = b"# branch.oid (initial)\0# branch.head main\0";
+        for record in [
+            b"? bad\xff\0".as_slice(),
+            b"1 .M N... 100644 100644 100644 0000 0000 bad\xfe\0",
+            b"u UU N... 100644 100644 100644 100644 0000 0000 0000 bad\xff\0",
+        ] {
+            assert_eq!(
+                parse_porcelain_v2(&[headers.as_slice(), record].concat()),
+                Err(GitStatusParseError::MalformedRecord)
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_one_numeric_stash_header_without_changing_the_snapshot() {
+        let headers = b"# branch.oid (initial)\0# branch.head main\0";
+        let tracked = b"? new.txt\0";
+        let with_header = |stash: &[u8]| [headers.as_slice(), stash, tracked].concat();
+        let expected = parse_porcelain_v2(&with_header(b"")).unwrap();
+
+        assert_eq!(
+            parse_porcelain_v2(&with_header(b"# stash 12\0")),
+            Ok(expected)
+        );
+        for malformed in [
+            b"# stash \0".as_slice(),
+            b"# stash -1\0",
+            b"# stash 1a\0",
+            b"# stash 1\0# stash 2\0",
+        ] {
+            assert_eq!(
+                parse_porcelain_v2(&with_header(malformed)),
+                Err(GitStatusParseError::MalformedRecord)
+            );
+        }
+    }
 
     #[test]
     fn preserves_staged_unstaged_and_untracked_state_with_newline_paths() {

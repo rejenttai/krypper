@@ -648,7 +648,9 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 || result.profile
                     == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
                 || result.profile
-                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 =>
+                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
+                || result.profile
+                    == crate::contracts::process_execution::ProcessExecutionProfile::GitStatusV1 =>
         {
             TurnActivitySummary::OfflineReadOnlyExecFinished {
                 succeeded: result.succeeded(),

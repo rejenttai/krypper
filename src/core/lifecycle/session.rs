@@ -653,6 +653,9 @@ impl TaskSession {
     }
 
     /// Reads the current workspace Git status through the fixed read-only sandbox profile.
+    ///
+    /// The application host must install the task's permission snapshot. A standalone
+    /// session created by an embedder has no such snapshot and receives a denied result.
     pub fn run_git_status(
         &self,
         task_id: Uuid,
@@ -693,22 +696,30 @@ impl TaskSession {
         let root = Arc::clone(root);
         let revision = Arc::clone(&task.workspace_revision);
         let gate_cancellation = Arc::clone(&cancellation);
+        let cancelled_at_gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate_cancelled = Arc::clone(&cancelled_at_gate);
         let gate_root = Arc::clone(&root);
         let spawn_gate: SpawnAuthorizationGate = Box::new(move |command, spawn_action| {
-            if gate_cancellation.load(Ordering::SeqCst)
-                || gate_root.identity().ok() != Some(expected_identity)
+            if gate_root.identity().ok() != Some(expected_identity)
                 || !workspace_revision_fence_is_registered_for_root(&revision, &gate_root)
             {
+                return Err(SpawnGateError::Denied);
+            }
+            if gate_cancellation.load(Ordering::SeqCst) {
+                gate_cancelled.store(true, Ordering::SeqCst);
                 return Err(SpawnGateError::Denied);
             }
             spawn_action(command).map_err(SpawnGateError::Spawn)
         });
 
-        Ok(crate::tools::process::run_git_status(
-            &root,
-            cancellation,
-            spawn_gate,
-        ))
+        let mut result = crate::tools::process::run_git_status(&root, cancellation, spawn_gate);
+        result.outcome = git_status_gate_outcome(
+            result.outcome,
+            cancelled_at_gate.load(Ordering::SeqCst),
+            result.cleanup_confirmed,
+            result.recovery_hold,
+        );
+        Ok(result)
     }
 
     /// Executes the fixed process profile and synchronously forwards bounded output chunks.
@@ -1266,3 +1277,40 @@ mod process_grant_tests;
 #[cfg(test)]
 #[path = "full_access_host_authorization_tests.rs"]
 mod full_access_host_authorization_tests;
+
+fn git_status_gate_outcome(
+    outcome: crate::ProcessOutcome,
+    cancelled_at_gate: bool,
+    cleanup_confirmed: bool,
+    recovery_hold: bool,
+) -> crate::ProcessOutcome {
+    use crate::ProcessOutcome;
+
+    if outcome == ProcessOutcome::Denied && cancelled_at_gate && cleanup_confirmed && !recovery_hold
+    {
+        ProcessOutcome::Cancelled
+    } else {
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod git_status_gate_outcome_tests {
+    use super::git_status_gate_outcome;
+    use crate::ProcessOutcome::{Cancelled, Denied, OutcomeUnknown};
+
+    #[test]
+    fn only_cancellation_at_an_authorized_gate_with_confirmed_cleanup_is_relabelled() {
+        assert_eq!(
+            git_status_gate_outcome(Denied, true, true, false),
+            Cancelled
+        );
+        assert_eq!(git_status_gate_outcome(Denied, false, true, false), Denied);
+        assert_eq!(git_status_gate_outcome(Denied, true, false, false), Denied);
+        assert_eq!(git_status_gate_outcome(Denied, true, true, true), Denied);
+        assert_eq!(
+            git_status_gate_outcome(OutcomeUnknown, true, false, true),
+            OutcomeUnknown
+        );
+    }
+}
