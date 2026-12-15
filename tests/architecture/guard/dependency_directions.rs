@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
-use syn::{Item, Path as RustPath, UseTree};
+use syn::{Attribute, Item, Meta, Path as RustPath, UseTree};
 
 #[derive(Clone, Copy)]
 pub(super) struct LayerBoundary {
@@ -151,6 +151,15 @@ fn collect_layer_module_items(
         let Item::Mod(module) = item else {
             continue;
         };
+        if module.attrs.iter().any(attribute_has_conditional_path) {
+            collection.violations.push(format!(
+                "{}: unable to inspect conditional path for production {} module `{}`",
+                context.file_path.display(),
+                collection.boundary.name,
+                module.ident
+            ));
+            continue;
+        }
         if let Some((_, nested)) = &module.content {
             let nested_dir = context.module_dir.join(ident_name(&module.ident));
             let mut nested_alias_scopes = alias_scopes.clone();
@@ -186,6 +195,33 @@ fn collect_layer_module_items(
                 module.ident
             ));
         }
+    }
+}
+
+fn attribute_has_conditional_path(attribute: &Attribute) -> bool {
+    if !path_is_ident(attribute.path(), "cfg_attr") {
+        return false;
+    }
+    let Meta::List(list) = &attribute.meta else {
+        return true;
+    };
+    let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+    let Ok(items) = syn::parse::Parser::parse2(parser, list.tokens.clone()) else {
+        return true;
+    };
+    items.iter().skip(1).any(meta_declares_path_attribute)
+}
+
+fn meta_declares_path_attribute(meta: &Meta) -> bool {
+    match meta {
+        Meta::NameValue(value) => path_is_ident(&value.path, "path"),
+        Meta::List(list) if path_is_ident(&list.path, "cfg_attr") => {
+            let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+            syn::parse::Parser::parse2(parser, list.tokens.clone())
+                .map(|items| items.iter().skip(1).any(meta_declares_path_attribute))
+                .unwrap_or(true)
+        }
+        Meta::Path(_) | Meta::List(_) => false,
     }
 }
 
@@ -433,6 +469,7 @@ fn macro_references_forbidden_layer_alias(
         path_resolves_to_forbidden_dependency(&path, alias_scopes, forbidden_root_modules)
             || (is_glob
                 && path_resolves_to_forbidden_module(&path, alias_scopes, forbidden_root_modules))
+            || (is_glob && path_resolves_to_crate_root(&path, alias_scopes))
     })
 }
 
@@ -494,7 +531,8 @@ fn inspect_layer_use_tree(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
-            ) {
+            ) || path_resolves_to_crate_root(prefix, alias_scopes)
+            {
                 violations.push(format!(
                     "{origin}: production {} glob import uses a forbidden application module",
                     boundary.name
@@ -507,6 +545,63 @@ fn inspect_layer_use_tree(
             }
         }
     }
+}
+
+fn path_resolves_to_crate_root(segments: &[String], alias_scopes: &LayerAliasScopes) -> bool {
+    fn resolve(
+        segments: &[String],
+        alias_scopes: &LayerAliasScopes,
+        seen: &mut HashSet<(usize, String)>,
+    ) -> bool {
+        if matches!(
+            segments.first().map(String::as_str),
+            Some("crate" | "$crate")
+        ) {
+            return segments.len() == 1;
+        }
+
+        let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
+        let mut index = match segments.first().map(String::as_str) {
+            Some("super") => 0,
+            Some("self") => 1,
+            _ => segments.len(),
+        };
+        while segments
+            .get(index)
+            .is_some_and(|segment| segment == "super")
+        {
+            if module_depth == 0 {
+                return false;
+            }
+            module_depth -= 1;
+            index += 1;
+        }
+        if module_depth == 0 && index == segments.len() {
+            return true;
+        }
+
+        let Some((alias_index, scope_index)) = alias_binding_location(segments, alias_scopes)
+        else {
+            return false;
+        };
+        let alias = &segments[alias_index];
+        let Some(targets) = alias_scopes[scope_index].aliases.get(alias) else {
+            return false;
+        };
+        let key = (scope_index, alias.clone());
+        if !seen.insert(key.clone()) {
+            return false;
+        }
+        let found = targets.iter().any(|target| {
+            let mut expanded = target.clone();
+            expanded.extend_from_slice(&segments[alias_index + 1..]);
+            resolve(&expanded, alias_scopes, &mut seen.clone())
+        });
+        seen.remove(&key);
+        found
+    }
+
+    resolve(segments, alias_scopes, &mut HashSet::new())
 }
 
 fn path_contains_forbidden_dependency(

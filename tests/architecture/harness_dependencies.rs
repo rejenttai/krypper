@@ -36,6 +36,22 @@ fn harness_guard_rejects_agent_loop_paths_aliases_globs_reexports_and_macros() {
 }
 
 #[test]
+fn harness_guard_rejects_root_globs_that_can_import_agent_loop() {
+    let source = r#"
+        use crate::*;
+        use crate as root_api;
+        use root_api::*;
+        macro_rules! hidden_root_glob {
+            () => { use crate::*; };
+        }
+    "#;
+
+    let violations = scan_harness_layer_source(source, "harness_root_glob_fixture.rs");
+
+    assert!(violations.len() >= 3, "{violations:?}");
+}
+
+#[test]
 fn harness_guard_ignores_agent_loop_dependencies_under_cfg_test() {
     let source = r#"
         #[cfg(test)]
@@ -63,4 +79,32 @@ fn harness_guard_allows_other_product_layers() {
     let violations = scan_harness_layer_source(source, "harness_allowed_dependencies_fixture.rs");
 
     assert!(violations.is_empty(), "{violations:?}");
+}
+
+#[test]
+fn harness_guard_fails_closed_on_conditional_path_modules() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src/harness");
+    fs::create_dir_all(&source_directory).unwrap();
+    let root = source_directory.join("mod.rs");
+    fs::write(
+        &root,
+        r#"#[cfg_attr(any(unix, windows), path = "alternate.rs")] mod optional;"#,
+    )
+    .unwrap();
+    fs::write(source_directory.join("optional.rs"), "pub fn safe() {}").unwrap();
+    fs::write(
+        source_directory.join("alternate.rs"),
+        "use crate::agent_loop::GoalTurnResult;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&root);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("conditional path")),
+        "conditional module paths must fail closed: {violations:?}"
+    );
 }
