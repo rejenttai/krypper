@@ -343,6 +343,41 @@ impl CredentialFileLock {
         file_name: &str,
         description: &str,
     ) -> Result<Self, CredentialStoreError> {
+        let (file, lock_path) = Self::open_named(path, file_name, description)?;
+        FileExt::lock_exclusive(&file).map_err(|cause| {
+            CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, cause)
+        })?;
+        Ok(Self(file))
+    }
+
+    #[cfg(feature = "tui")]
+    fn try_acquire_named(
+        path: &Path,
+        file_name: &str,
+        description: &str,
+    ) -> Result<Option<Self>, CredentialStoreError> {
+        let (file, lock_path) = Self::open_named(path, file_name, description)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(cause)
+                if cause.raw_os_error().is_some()
+                    && cause.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                Ok(None)
+            }
+            Err(cause) => Err(CredentialStoreError::io(
+                SettingsIoAction::Inspect,
+                &lock_path,
+                cause,
+            )),
+        }
+    }
+
+    fn open_named(
+        path: &Path,
+        file_name: &str,
+        description: &str,
+    ) -> Result<(File, PathBuf), CredentialStoreError> {
         let parent = path
             .parent()
             .ok_or_else(|| CredentialStoreError::InvalidValue(path.to_owned()))?;
@@ -370,10 +405,7 @@ impl CredentialFileLock {
         }
         ensure_private_permissions_with_source(&lock_path, &metadata, description)
             .map_err(CredentialStoreError::Permissions)?;
-        FileExt::lock_exclusive(&file).map_err(|cause| {
-            CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, cause)
-        })?;
-        Ok(Self(file))
+        Ok((file, lock_path))
     }
 }
 
@@ -1089,6 +1121,18 @@ pub(super) fn lock_provider_settings(
     )
 }
 
+/// Attempt the same provider settings lock without blocking the terminal UI.
+#[cfg(feature = "tui")]
+pub(super) fn try_lock_provider_settings(
+    paths: &UserSettingsPaths,
+) -> Result<Option<CredentialFileLock>, CredentialStoreError> {
+    CredentialFileLock::try_acquire_named(
+        &paths.model,
+        "provider-settings.lock",
+        "provider settings lock",
+    )
+}
+
 // Read while holding the provider settings lock. Missing is the legacy epoch.
 pub(super) fn provider_profile_epoch(paths: &UserSettingsPaths) -> io::Result<Option<uuid::Uuid>> {
     let recovery = provider_profile_recovery_epoch_path(paths);
@@ -1164,6 +1208,30 @@ fn persist_provider_profile_epoch(path: &Path) -> Result<(), PrivateFileWriteErr
         uuid::Uuid::new_v4().to_string().as_bytes(),
         "provider profile epoch",
     )
+}
+
+// A file sync within the configuration directory does not commit that
+// directory's own entry. Retry the parent sync even when the directory is
+// already visible; a previous attempt may have failed after creating it.
+pub(super) fn sync_provider_settings_entry(paths: &UserSettingsPaths) -> io::Result<()> {
+    sync_provider_settings_entry_using(paths, sync_parent_directory)
+}
+
+fn sync_provider_settings_entry_using(
+    paths: &UserSettingsPaths,
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    let directory = paths
+        .model
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing settings directory"))?;
+    let parent = directory.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "missing settings parent directory",
+        )
+    })?;
+    sync_directory(parent)
 }
 
 pub(super) fn sync_provider_profile_directory(path: &Path) -> io::Result<()> {

@@ -1878,3 +1878,38 @@ fn credential_browse_does_not_create_settings_or_recover_an_interrupted_write() 
     assert_eq!(saved.get("OPENAI_API_KEY"), Some("synthetic-browse-test"));
     assert_eq!(fs::read(&path).unwrap(), original_document);
 }
+
+#[cfg(unix)]
+#[test]
+fn settings_directory_entry_sync_targets_the_config_root_and_retries_visible_directory() {
+    let root = TempDir::new();
+    let config_root = root.path().join("xdg-config");
+    let directory = config_root.join("rejentt");
+    let paths = UserSettingsPaths {
+        model: directory.join("config.toml"),
+        credentials: directory.join("credentials.json"),
+        permission_mode: directory.join("permission-mode"),
+        provider_profiles: directory.join("provider-profiles.json"),
+        model_evidence: directory.join("model-evidence.json"),
+        model_evidence_key: directory.join("model-evidence.key"),
+        offline_process: directory.join("offline-process.json"),
+    };
+    let lock = lock_provider_settings(&paths).unwrap();
+    let error = sync_provider_settings_entry_using(&paths, |parent| {
+        assert_eq!(parent, config_root);
+        assert!(directory.is_dir());
+        Err(io::Error::other("synthetic settings root sync failure"))
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+
+    sync_provider_settings_entry_using(&paths, |parent| {
+        assert_eq!(parent, config_root);
+        sync_parent_directory(parent)
+    })
+    .unwrap();
+    assert!(!paths.model.exists());
+    assert!(!paths.credentials.exists());
+    assert!(!paths.provider_profiles.exists());
+    drop(lock);
+}

@@ -1,7 +1,7 @@
 //! Native first-time setup using an existing environment credential.
 use super::{
-    has_config_override, input, lock_provider_settings, save_model_configuration,
-    user_settings_paths, RoutingMode, UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    has_config_override, input, save_model_configuration, user_settings_paths, RoutingMode,
+    UserSettingsPaths, NVIDIA_NIM_API_KEY,
 };
 use crate::brain::{
     provider_descriptor_by_selector, provider_descriptors, AuthFieldRole,
@@ -9,8 +9,8 @@ use crate::brain::{
 };
 use crate::catalog_data::{embedded_model_index, ModelSpec};
 use crate::cli::settings::{
-    credential_file_or_journal_exists, provider_profile_epoch, valid_credential,
-    ModelConfigurationWriteError, PrivateFileWriteError,
+    credential_file_or_journal_exists, provider_profile_epoch, try_lock_provider_settings,
+    valid_credential, ModelConfigurationWriteError, PrivateFileWriteError,
 };
 use std::collections::BTreeMap;
 use std::{fs, io};
@@ -21,6 +21,8 @@ use zeroize::Zeroizing;
 pub enum FirstConnectionSave {
     Saved,
     CommittedWithoutSync,
+    /// No preference was written; retry requires another explicit confirmation.
+    Busy,
 }
 
 fn model_save_outcome(
@@ -178,9 +180,12 @@ impl FirstConnection {
 
     /// Save the reviewed preference only on a fresh, explicit confirmation.
     /// Existing settings must be managed through normal interactive setup.
-    pub fn confirm(self) -> io::Result<FirstConnectionSave> {
+    pub fn confirm(&self) -> io::Result<FirstConnectionSave> {
         self.check()?;
-        let _lock = lock_provider_settings(&self.paths).map_err(|_| unavailable())?;
+        let Some(_lock) = try_lock_provider_settings(&self.paths).map_err(|_| unavailable())?
+        else {
+            return Ok(FirstConnectionSave::Busy);
+        };
         if provider_profile_epoch(&self.paths).map_err(|_| unavailable())? != self.epoch {
             return Err(unavailable());
         }
@@ -349,6 +354,35 @@ mod tests {
             );
             assert!(second.confirm().is_err());
             assert_eq!(fs::read_to_string(paths.model).unwrap(), contents);
+        });
+    }
+
+    #[test]
+    fn contention_does_not_write_or_queue_a_preference() {
+        fixture(|paths| {
+            let cancelled = openai().unwrap();
+            let pending = openai().unwrap();
+            let lock = crate::cli::settings::lock_provider_settings(&paths).unwrap();
+            assert_eq!(cancelled.confirm().unwrap(), FirstConnectionSave::Busy);
+            assert_eq!(pending.confirm().unwrap(), FirstConnectionSave::Busy);
+            drop(cancelled);
+            drop(lock);
+            assert!(!paths.model.exists());
+            assert!(!paths.credentials.exists());
+            assert_eq!(pending.confirm().unwrap(), FirstConnectionSave::Saved);
+        });
+    }
+
+    #[test]
+    fn retry_after_contention_rechecks_the_epoch() {
+        fixture(|paths| {
+            let pending = openai().unwrap();
+            let lock = crate::cli::settings::lock_provider_settings(&paths).unwrap();
+            assert_eq!(pending.confirm().unwrap(), FirstConnectionSave::Busy);
+            drop(lock);
+            crate::cli::settings::remove_settings(&paths).unwrap();
+            assert!(pending.confirm().is_err());
+            assert!(!paths.model.exists());
         });
     }
 

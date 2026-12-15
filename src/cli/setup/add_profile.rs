@@ -9,6 +9,7 @@ use crate::cli::provider_profiles::{
 };
 use crate::cli::settings::{
     advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
+    sync_provider_settings_entry,
 };
 use std::io::{self, Read, Write};
 
@@ -115,6 +116,12 @@ fn save(
             return Err("choose a new ID without a pre-existing credential".into());
         }
     }
+    sync_provider_settings_entry(paths).map_err(|e| {
+        format!(
+            "could not synchronize the settings directory entry: {}",
+            e.kind()
+        )
+    })?;
     // The first profile after an absent document starts a new generation,
     // including after an incomplete reset that could not replace its marker.
     if !has_profiles {

@@ -41,15 +41,17 @@ pub(super) enum Step {
 pub(super) struct Review {
     pending: Box<FirstConnection>,
     label: String,
+    busy: bool,
 }
 
 const SAVE: &str = "Y: save default | Esc: cancel";
+const BUSY: &str = "Busy. Y: retry | Esc: cancel";
 const SCOPE: &str = "Default for chat & CLI tasks.";
 
 impl Review {
     fn fits(label: &str, (width, height): (u16, u16)) -> bool {
         height >= 5
-            && [label, SAVE, SCOPE]
+            && [label, SAVE, BUSY, SCOPE]
                 .iter()
                 .all(|s| usize::from(s.cell_width()) + 2 <= usize::from(width))
     }
@@ -65,8 +67,9 @@ impl Review {
             .borders(Borders::ALL);
         let inner = block.inner(area);
         frame.render_widget(block, area);
+        let hint = if self.busy { BUSY } else { SAVE };
         frame.render_widget(
-            Paragraph::new(format!("{}\n{SCOPE}\n{SAVE}", self.label)),
+            Paragraph::new(format!("{}\n{SCOPE}\n{hint}", self.label)),
             inner,
         );
     }
@@ -112,6 +115,7 @@ impl ModelMenu {
                 self.connection = Some(Step::Confirm(Review {
                     pending: Box::new(pending),
                     label: format!("{provider} / {model}"),
+                    busy: false,
                 }));
             }
             _ => return MenuEffect::Close,
@@ -153,6 +157,7 @@ impl ModelMenu {
         self.connection = Some(Step::Confirm(Review {
             pending: Box::new(pending),
             label: format!("ollama / {model}"),
+            busy: false,
         }));
         self.rendered_size = (0, 0);
         MenuEffect::Redraw
@@ -181,16 +186,23 @@ impl ModelMenu {
         {
             return MenuEffect::Unchanged;
         }
-        let Some(Step::Confirm(review)) = self.connection.take() else {
+        let Some(Step::Confirm(review)) = self.connection.as_mut() else {
             return MenuEffect::Close;
         };
-        MenuEffect::Notice(match review.pending.confirm() {
+        let outcome = review.pending.confirm();
+        if matches!(outcome, Ok(FirstConnectionSave::Busy)) {
+            review.busy = true;
+            return MenuEffect::Redraw;
+        }
+        self.connection = None;
+        MenuEffect::Notice(match outcome {
             Ok(FirstConnectionSave::Saved) => {
                 "Chat and CLI default saved. Not verified. Start a new chat to use it."
             }
             Ok(FirstConnectionSave::CommittedWithoutSync) => {
                 "Default written; sync failed. Check rejentt setup --status. Start a new chat."
             }
+            Ok(FirstConnectionSave::Busy) => unreachable!("busy keeps confirmation open"),
             Err(_) => "Could not save. Check rejentt setup --status.",
         })
     }
