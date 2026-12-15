@@ -666,7 +666,10 @@ fn setup_status_reports_readiness_for_a_saved_provider_profile() {
     .unwrap();
     fs::write(
         &profiles_path,
-        r#"{"version":1,"profiles":[{"id":"my-worker","label":"My Worker","enabled":true,"protocol":"openai-compatible-chat","endpoint":"https://example.invalid/v1/chat/completions","credential_ref":"profile:my-worker:api-key"}]}"#,
+        r#"{"version":1,"profiles":[
+          {"id":"my-worker","label":"My Worker","enabled":true,"protocol":"openai-compatible-chat","endpoint":"https://example.invalid/v1/chat/completions","credential_ref":"profile:my-worker:api-key"},
+          {"id":"blocked-worker","label":"Blocked Worker","enabled":true,"protocol":"openai-compatible-chat","endpoint":"http://127.0.0.1:8080/v1/chat/completions","credential_ref":"profile:blocked-worker:api-key"}
+        ]}"#,
     )
     .unwrap();
     #[cfg(unix)]
@@ -693,6 +696,11 @@ fn setup_status_reports_readiness_for_a_saved_provider_profile() {
     assert_eq!(status["provider_readiness"]["configured"], true);
     assert_eq!(status["provider_readiness"]["verification"], "unknown");
     assert_eq!(status["route"]["reason"], "manual_override");
+    let profiles = status["provider_profiles"].as_array().unwrap();
+    assert_eq!(profiles[0]["id"], "blocked-worker");
+    assert_eq!(profiles[0]["blocked_reason"], "https_required");
+    assert_eq!(profiles[1]["id"], "my-worker");
+    assert!(profiles[1].get("blocked_reason").is_none());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("private-profile-secret"));
 }
 

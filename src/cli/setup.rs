@@ -1,5 +1,7 @@
 //! Interactive, per-user model and provider configuration.
 
+mod activation;
+mod add_profile;
 mod input;
 mod local_models;
 mod modes;
@@ -80,6 +82,10 @@ pub(super) fn run(
         [option, runtime] if option == "--list-local-models" => {
             return local_models::list(runtime, output, error);
         }
+        [option] if option == "--add-profile" => (SetupMode::AddProfile, false),
+        [option, _] if option == "--enable-profile" || option == "--disable-profile" => {
+            (SetupMode::Activation(option == "--enable-profile"), false)
+        }
         [option, selector]
             if option == "--save-key" || option == "--remove-key" || option == "--recover-key" =>
         {
@@ -108,6 +114,9 @@ pub(super) fn run(
     if !cfg!(unix) && matches!(mode, SetupMode::SavedKey(_) | SetupMode::RecoverKey(_)) {
         return usage_error(error, Some("setup"), saved_key::PLATFORM_UNAVAILABLE);
     }
+    if !cfg!(unix) && matches!(mode, SetupMode::AddProfile | SetupMode::Activation(_)) {
+        return usage_error(error, Some("setup"), "guided provider profile changes are unavailable on this platform because profile-store durability cannot be verified; no settings changed");
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return usage_error(
             error,
@@ -127,6 +136,12 @@ pub(super) fn run(
         }
     };
 
+    if let SetupMode::Activation(enabled) = mode {
+        return activation::run(&paths, &arguments[1], enabled, input, output, error);
+    }
+    if mode == SetupMode::AddProfile {
+        return add_profile::run(&paths, input, output, error);
+    }
     if let SetupMode::SavedKey(change) = mode {
         return change.run(&paths, input, output, error, input::prompt_required_secret);
     }

@@ -150,9 +150,8 @@ pub(super) fn prepare_model_source_for_selection(
                 user_settings_paths().ok_or("per-user provider profiles are unavailable")?;
             let profiles = load_provider_profiles(&paths.provider_profiles)
                 .map_err(|_| "cannot load per-user provider profiles; inspect per-user settings")?;
-            let (protocol, endpoint, credential_name) =
-                selected_profile(&profiles, &profile_id, &model)?;
-            let credentials = match credential_name {
+            let selected = selected_profile(&profiles, &profile_id, model)?;
+            let credentials = match selected.credential_name() {
                 Some(name) => ProviderSourceCredentials::HostedApiKey(hosted_api_key(
                     &name,
                     "provider profile API key must be set and nonempty",
@@ -160,6 +159,7 @@ pub(super) fn prepare_model_source_for_selection(
                 )?),
                 None => ProviderSourceCredentials::None,
             };
+            let (protocol, endpoint, model) = selected.into_target();
             let registry = ProviderDecisionSourceRegistry::with_builtins();
             registry
                 .create(ProviderSourceConfig::for_profile(

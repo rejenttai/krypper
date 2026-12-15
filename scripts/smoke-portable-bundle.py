@@ -93,6 +93,9 @@ def check_durable_setup_unavailable(binary, work):
         (("--save-key", "openai"), "credential-store"),
         (("--remove-key", "openai"), "credential-store"),
         (("--recover-key", "openai"), "credential-store"),
+        (("--add-profile",), "profile-store"),
+        (("--enable-profile", "smoke"), "profile-store"),
+        (("--disable-profile", "smoke"), "profile-store"),
     ):
         result = subprocess.run(
             [str(binary), "setup", *args],
@@ -107,7 +110,7 @@ def check_durable_setup_unavailable(binary, work):
             or any(workspace.iterdir())
         ):
             raise RuntimeError(f"extracted CLI did not stop {args[0]} before user input or writes")
-    print("Extracted Windows CLI rejects unverified key changes before prompting or writing")
+    print("Extracted Windows CLI rejects unverified key and profile changes before prompting or writing")
 
 
 def check_workspace_unavailable(binary, work):

@@ -299,16 +299,19 @@ fn provider_readiness_for_default(
             return Ok(None);
         };
         let selected = selected_profile(std::slice::from_ref(profile), provider, &defaults.model);
-        let mut configured = selected.is_ok();
-        if let Ok((_, _, Some(name))) = selected {
-            configured &=
-                match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
-                    EffectiveCredentialValue::Configured(value) => valid_credential(&value),
-                    EffectiveCredentialValue::Missing
-                    | EffectiveCredentialValue::InvalidEnvironment => false,
-                };
-        }
-        let adapter_id = profile.protocol.decision_protocol().adapter_id();
+        let (adapter_id, configured) = match selected {
+            Ok(route) => {
+                let configured = route.credential_name().is_none_or(|name| {
+                    match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
+                        EffectiveCredentialValue::Configured(value) => valid_credential(&value),
+                        EffectiveCredentialValue::Missing
+                        | EffectiveCredentialValue::InvalidEnvironment => false,
+                    }
+                });
+                (route.protocol().adapter_id(), configured)
+            }
+            Err(_) => (profile.protocol.decision_protocol().adapter_id(), false),
+        };
         return Ok(Some(resolve_provider_readiness(
             true,
             ProviderDecisionSourceRegistry::with_builtins().contains(adapter_id),

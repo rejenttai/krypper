@@ -1,7 +1,7 @@
 use super::super::config::{ModelDefaults, RoutingMode};
 use super::super::model_catalog::{cache_path_for_user_settings, load_catalog, CatalogOrigin};
 use super::super::model_routing::{ModelRoutingError, ModelRoutingService};
-use super::super::provider_profiles::load_provider_profiles;
+use super::super::provider_profiles::{load_provider_profiles, validate_profile};
 #[cfg(target_os = "linux")]
 use super::super::settings::load_offline_process_configuration;
 use super::super::settings::{
@@ -79,13 +79,15 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             return Ok(2);
         }
     };
-    let profile_count = match load_provider_profiles(&paths.provider_profiles) {
-        Ok(profiles) => profiles.len(),
+    let profiles = match load_provider_profiles(&paths.provider_profiles) {
+        Ok(profiles) => profiles,
         Err(message) => {
             writeln!(output, "rejentt setup: {message}")?;
             return Ok(2);
         }
     };
+    let profile_count = profiles.len();
+    let enabled_count = profiles.iter().filter(|p| p.enabled).count();
     #[cfg(target_os = "linux")]
     let offline_process_configured =
         match load_offline_process_configuration(&paths.offline_process) {
@@ -143,6 +145,13 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             },
             "credential_count": shared_count + isolated_count,
             "provider_profile_count": profile_count,
+            "provider_profiles": profiles.iter().map(|p| {
+                let mut item = serde_json::json!({"id":p.id,"protocol":p.protocol,"enabled":p.enabled});
+                if validate_profile(p).is_err() {
+                    item["blocked_reason"] = serde_json::json!("https_required");
+                }
+                item
+            }).collect::<Vec<_>>(),
             "permission_mode": permission_mode.as_str(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
@@ -171,6 +180,28 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
         &paths,
         has_config_override(),
     )?;
+    if profile_count != 0 {
+        writeln!(
+            output,
+            "Provider profile flags: {enabled_count} enabled, {} disabled",
+            profile_count - enabled_count
+        )?;
+        for p in &profiles {
+            writeln!(
+                output,
+                "  {} ({:?}): {}",
+                p.id,
+                p.protocol,
+                if !p.enabled {
+                    "disabled"
+                } else if validate_profile(p).is_err() {
+                    "blocked: API-key profiles require HTTPS"
+                } else {
+                    "enabled"
+                }
+            )?;
+        }
+    }
     if isolated_unavailable {
         writeln!(output, "Saved NVIDIA NIM credentials: unavailable")?;
     }
@@ -309,7 +340,7 @@ pub(super) fn write_status(
     } else {
         writeln!(
             output,
-            "Provider profiles: {profile_count} configured ({})",
+            "Provider profiles: {profile_count} stored ({})",
             paths.provider_profiles.display()
         )?;
     }
@@ -325,6 +356,81 @@ mod tests {
     use super::*;
     use crate::cli::settings::write_private_file;
     use crate::test_support::{lock_environment, RestoreEnvironmentVariable as Env, TempDir};
+
+    #[test]
+    fn stored_profile_flags_do_not_imply_configured_credentials() {
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let _missing = Env::remove("REJENTT_PROVIDER_ENABLED_API_KEY");
+        let _disabled = Env::set("REJENTT_PROVIDER_DISABLED_API_KEY", "synthetic-hidden-key");
+        let paths = user_settings_paths().unwrap();
+        assert!(paths.model.starts_with(home.path()));
+        let profiles = ["enabled", "disabled"].map(|id| {
+            serde_json::json!({
+                "id": id,
+                "enabled": id == "enabled",
+                "label": "private-label",
+                "protocol": "openai-compatible-chat",
+                "endpoint": "https://example.invalid/private-path",
+                "credential_ref": format!("profile:{id}:api-key")
+            })
+        });
+        let document =
+            serde_json::to_vec(&serde_json::json!({"version":1, "profiles":profiles})).unwrap();
+        write_private_file(&paths.provider_profiles, &document, "test profiles").unwrap();
+
+        for id in ["enabled", "disabled"] {
+            let defaults = format!("provider = {id:?}\nmodel = \"fixture\"\n");
+            write_private_file(&paths.model, defaults.as_bytes(), "test defaults").unwrap();
+            for json in [false, true] {
+                let mut out = Vec::new();
+                assert_eq!(show_status(&mut out, json).unwrap(), 0);
+                let output = String::from_utf8(out).unwrap();
+                for hidden in [
+                    "private-label",
+                    "example.invalid",
+                    "private-path",
+                    "synthetic-hidden-key",
+                    "profile:disabled:api-key",
+                ] {
+                    assert!(!output.contains(hidden));
+                }
+                if json {
+                    let status: serde_json::Value = serde_json::from_str(&output).unwrap();
+                    assert_eq!(status["provider_profile_count"], 2);
+                    assert_eq!(
+                        status["provider_profiles"],
+                        serde_json::json!([
+                            {"id":"disabled","protocol":"openai-compatible-chat","enabled":false},
+                            {"id":"enabled","protocol":"openai-compatible-chat","enabled":true}
+                        ])
+                    );
+                    assert_eq!(status["provider_readiness"]["configured"], false);
+                } else {
+                    assert!(output.contains("Provider profiles: 2 stored"));
+                    assert!(output.contains("Provider profile flags: 1 enabled, 1 disabled"));
+                    assert!(output.contains("configured=false"));
+                }
+            }
+            for value in ["synthetic-hidden-key", "invalid\nsynthetic-hidden-key"] {
+                let _key = Env::set("REJENTT_PROVIDER_ENABLED_API_KEY", value);
+                let mut out = Vec::new();
+                assert_eq!(show_status(&mut out, true).unwrap(), 0);
+                assert!(!String::from_utf8_lossy(&out).contains("synthetic-hidden-key"));
+                let status: serde_json::Value = serde_json::from_slice(&out).unwrap();
+                assert_eq!(
+                    status["provider_readiness"]["configured"],
+                    id == "enabled" && value == "synthetic-hidden-key"
+                );
+                assert_eq!(status["provider_readiness"]["verification"], "unknown");
+            }
+            assert_eq!(std::fs::read_to_string(&paths.model).unwrap(), defaults);
+        }
+        assert_eq!(std::fs::read(&paths.provider_profiles).unwrap(), document);
+        assert!(!paths.credentials.exists());
+    }
 
     #[test]
     fn status_never_recovers_shared_or_isolated_pending_transactions() {
