@@ -463,7 +463,9 @@ where
         let Some(cancellation) = task_cancellation.as_ref().cloned() else {
             return Err(io::Error::other("task cancellation state was unavailable"));
         };
-        let registration = if bounded_fallback_enabled || local_interrupt_enabled {
+        // Only the existing bounded fallback path owns the forced-exit mode.
+        // Local interruption must leave any supervised host cleanup in charge.
+        let registration = if bounded_fallback_enabled {
             TaskCancellationSignal::register_with_conditional_shutdown(cancellation)
         } else {
             TaskCancellationSignal::register(cancellation)

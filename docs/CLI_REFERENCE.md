@@ -290,9 +290,9 @@ legacy stderr stream continue to emit only their existing event types.
 For an ordinary standalone task with `--no-config --provider ollama` on the
 built-in loopback route, Ctrl+C requests cancellation rather than immediately
 terminating the process. Once cancellation settles, the CLI exits with status
-130 and includes the cancelled outcome if requested. If it has not settled,
-a second Ctrl+C exits immediately; the final event may not be written in that
-case. This does not change verified tasks, hosted providers, or embedded UIs.
+130 and includes the cancelled outcome if requested. Repeated Ctrl+C
+continues to request cancellation without bypassing supervised process cleanup.
+This does not change verified tasks, hosted providers, or embedded UIs.
 
 Add `--task-history-events` to `--json` to also emit
 `task_lifecycle_changed` and `task_activity_recorded` at completed turn
