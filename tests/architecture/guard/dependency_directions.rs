@@ -1,6 +1,6 @@
 use super::{
     ident_name, item_attrs, item_is_test_only, module_directory, module_has_path_attribute,
-    path_is_ident, resolve_module,
+    path_is_ident, path_label, resolve_module,
 };
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::HashSet;
@@ -8,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 use syn::{Attribute, Item, Meta, Path as RustPath, UseTree, Visibility};
+
+const MAX_CRATE_ROOT_ALIAS_RESOLUTION_PASSES: usize = 64;
 
 #[derive(Clone, Copy)]
 pub(super) struct LayerBoundary {
@@ -133,6 +135,8 @@ fn scan_crate_root_module_aliases(
         aliases: HashSet::new(),
         relations: HashSet::new(),
         glob_targets: Vec::new(),
+        macro_definitions: Vec::new(),
+        macro_invocations: Vec::new(),
         violations,
     };
     let module_dir = module_directory(crate_root);
@@ -145,7 +149,10 @@ fn scan_crate_root_module_aliases(
         &mut scan,
     );
 
-    loop {
+    let maximum_alias_routes = scan.relations.len().saturating_mul(16).max(64);
+    let mut stabilized = false;
+    let mut exceeded_route_bound = false;
+    for _ in 0..MAX_CRATE_ROOT_ALIAS_RESOLUTION_PASSES {
         let previous_count = scan.aliases.len();
         for (binding, target) in &scan.relations {
             if root_route_is_forbidden(target, forbidden_root_modules, &scan.aliases) {
@@ -163,10 +170,28 @@ fn scan_crate_root_module_aliases(
                 })
                 .collect::<Vec<_>>();
             scan.aliases.extend(descendants);
+            if scan.aliases.len() > maximum_alias_routes {
+                exceeded_route_bound = true;
+                break;
+            }
         }
-        if scan.aliases.len() == previous_count {
+        if exceeded_route_bound {
+            scan.violations.push(format!(
+                "{}: crate-root module alias graph exceeded its bounded route count; Harness dependency scan fails closed",
+                crate_root.display()
+            ));
             break;
         }
+        if scan.aliases.len() == previous_count {
+            stabilized = true;
+            break;
+        }
+    }
+    if !stabilized && !exceeded_route_bound {
+        scan.violations.push(format!(
+            "{}: crate-root module alias graph did not stabilize; Harness dependency scan fails closed",
+            crate_root.display()
+        ));
     }
 
     for target in &scan.glob_targets {
@@ -184,6 +209,45 @@ fn scan_crate_root_module_aliases(
             ));
         }
     }
+    let mut protected_macro_names = forbidden_root_modules
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<HashSet<_>>();
+    protected_macro_names.extend(scan.aliases.iter().flat_map(|route| route.iter().cloned()));
+    let macro_item_keywords = ["mod", "type", "use"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let unsafe_macro_definitions = scan
+        .macro_definitions
+        .iter()
+        .filter_map(|(name, tokens)| {
+            (macro_tokens_contain_any_identifier(tokens, &macro_item_keywords)
+                || macro_tokens_contain_any_identifier(tokens, &protected_macro_names))
+            .then_some(name.clone())
+        })
+        .collect::<HashSet<_>>();
+    for name in &unsafe_macro_definitions {
+        scan.violations.push(format!(
+            "{}: crate-root macro `{name}` may generate a forbidden Harness dependency and is not expanded",
+            crate_root.display()
+        ));
+    }
+    for (origin, name, tokens) in &scan.macro_invocations {
+        let is_known_definition = scan
+            .macro_definitions
+            .iter()
+            .any(|(definition, _)| definition == name);
+        if !is_known_definition
+            || unsafe_macro_definitions.contains(name)
+            || macro_tokens_contain_any_identifier(tokens, &protected_macro_names)
+        {
+            scan.violations.push(format!(
+                "{}: crate-root macro invocation `{name}` may generate a forbidden Harness dependency and is not inspected",
+                origin.display()
+            ));
+        }
+    }
     scan.aliases
 }
 
@@ -193,7 +257,22 @@ struct CrateRootAliasScan<'a> {
     aliases: HashSet<Vec<String>>,
     relations: HashSet<(Vec<String>, Vec<String>)>,
     glob_targets: Vec<Vec<String>>,
+    macro_definitions: Vec<(String, TokenStream)>,
+    macro_invocations: Vec<(PathBuf, String, TokenStream)>,
     violations: &'a mut Vec<String>,
+}
+
+fn macro_tokens_contain_any_identifier(
+    tokens: &TokenStream,
+    identifiers: &HashSet<String>,
+) -> bool {
+    tokens.clone().into_iter().any(|token| match token {
+        TokenTree::Ident(ident) => identifiers.contains(&ident_name(&ident)),
+        TokenTree::Group(group) => {
+            macro_tokens_contain_any_identifier(&group.stream(), identifiers)
+        }
+        TokenTree::Punct(_) | TokenTree::Literal(_) => false,
+    })
 }
 
 fn collect_crate_root_module_aliases(
@@ -212,9 +291,46 @@ fn collect_crate_root_module_aliases(
             Item::Use(item_use)
                 if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) =>
             {
-                collect_crate_root_use_aliases(&item_use.tree, &mut Vec::new(), module_path, scan)
+                if crate_root_alias_attributes_are_inspected(&item_use.attrs) {
+                    collect_crate_root_use_aliases(
+                        &item_use.tree,
+                        &mut Vec::new(),
+                        module_path,
+                        scan,
+                    );
+                } else {
+                    scan.violations.push(format!(
+                        "{}: crate-root import attributes are not inspected for Harness dependencies",
+                        file_path.display()
+                    ));
+                }
+            }
+            Item::Type(item_type)
+                if crate_root_alias_is_visible_from_harness(&item_type.vis, module_path) =>
+            {
+                if !crate_root_alias_attributes_are_inspected(&item_type.attrs) {
+                    scan.violations.push(format!(
+                        "{}: crate-root type alias attributes are not inspected for Harness dependencies",
+                        file_path.display()
+                    ));
+                    continue;
+                }
+                let mut collector = CrateRootTypePathCollector::default();
+                collector.visit_type(&item_type.ty);
+                let binding = ident_name(&item_type.ident);
+                for target in collector.paths {
+                    add_crate_root_alias_relation(&target, &binding, module_path, scan);
+                }
             }
             Item::Mod(module) => {
+                if !crate_root_alias_attributes_are_inspected(&module.attrs) {
+                    scan.violations.push(format!(
+                        "{}: crate-root module `{}` has an uninspected attribute",
+                        file_path.display(),
+                        module.ident
+                    ));
+                    continue;
+                }
                 let has_conditional_path = module.attrs.iter().any(attribute_has_conditional_path);
                 let has_unresolved_inline_path =
                     module.content.is_some() && module_has_path_attribute(&module.attrs);
@@ -260,7 +376,109 @@ fn collect_crate_root_module_aliases(
                 }
                 module_path.pop();
             }
+            Item::Macro(item_macro) => {
+                if let Some(name) = &item_macro.ident {
+                    scan.macro_definitions
+                        .push((ident_name(name), item_macro.mac.tokens.clone()));
+                } else if let Some(name) = item_macro.mac.path.segments.last() {
+                    scan.macro_invocations.push((
+                        file_path.to_path_buf(),
+                        ident_name(&name.ident),
+                        item_macro.mac.tokens.clone(),
+                    ));
+                } else {
+                    scan.violations.push(format!(
+                        "{}: crate-root macro invocation has no inspectable path",
+                        file_path.display()
+                    ));
+                }
+            }
+            Item::Verbatim(_) => scan.violations.push(format!(
+                "{}: uninspected crate-root Rust syntax may affect Harness dependency aliases",
+                file_path.display()
+            )),
             _ => {}
+        }
+    }
+}
+
+#[derive(Default)]
+struct CrateRootTypePathCollector {
+    paths: Vec<Vec<String>>,
+}
+
+impl Visit<'_> for CrateRootTypePathCollector {
+    fn visit_type_path(&mut self, type_path: &syn::TypePath) {
+        self.paths.push(
+            type_path
+                .path
+                .segments
+                .iter()
+                .map(|segment| ident_name(&segment.ident))
+                .collect(),
+        );
+        syn::visit::visit_type_path(self, type_path);
+    }
+}
+
+fn crate_root_alias_attributes_are_inspected(attributes: &[Attribute]) -> bool {
+    attributes.iter().all(|attribute| {
+        let name = path_label(attribute.path());
+        match name.as_str() {
+            "allow" | "cfg" | "deprecated" | "deny" | "doc" | "expect" | "forbid" | "path"
+            | "warn" => true,
+            "cfg_attr" => {
+                let Meta::List(list) = &attribute.meta else {
+                    return false;
+                };
+                let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+                syn::parse::Parser::parse2(parser, list.tokens.clone())
+                    .is_ok_and(|items| items.iter().skip(1).all(crate_root_meta_is_inspected))
+            }
+            _ => false,
+        }
+    })
+}
+
+fn crate_root_meta_is_inspected(meta: &Meta) -> bool {
+    match meta {
+        Meta::Path(path) => matches!(
+            path.segments
+                .last()
+                .map(|segment| ident_name(&segment.ident))
+                .as_deref(),
+            Some("allow" | "cfg" | "deprecated" | "deny" | "doc" | "expect" | "forbid" | "warn")
+        ),
+        Meta::NameValue(value) => matches!(
+            value
+                .path
+                .segments
+                .last()
+                .map(|segment| ident_name(&segment.ident))
+                .as_deref(),
+            Some("deprecated" | "doc")
+        ),
+        Meta::List(list) => {
+            if list
+                .path
+                .segments
+                .last()
+                .is_some_and(|segment| ident_name(&segment.ident) == "cfg_attr")
+            {
+                let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
+                return syn::parse::Parser::parse2(parser, list.tokens.clone())
+                    .is_ok_and(|items| items.iter().skip(1).all(crate_root_meta_is_inspected));
+            }
+            matches!(
+                list.path
+                    .segments
+                    .last()
+                    .map(|segment| ident_name(&segment.ident))
+                    .as_deref(),
+                Some(
+                    "allow" | "cfg" | "deprecated" | "deny" | "doc" | "expect" | "forbid" | "warn"
+                )
+            )
         }
     }
 }
@@ -763,6 +981,8 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
 
     fn visit_macro(&mut self, mac: &syn::Macro) {
         if path_is_ident(&mac.path, "include")
+            || (self.boundary.inspect_crate_root_aliases
+                && self.macro_tokens_may_hide_forbidden_dependency(&mac.tokens))
             || macro_references_forbidden_layer_alias(
                 &mac.tokens,
                 &self.alias_scopes,
@@ -776,6 +996,27 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
             ));
         }
         syn::visit::visit_macro(self, mac);
+    }
+
+    fn visit_item_macro(&mut self, item: &syn::ItemMacro) {
+        if !self.boundary.inspect_crate_root_aliases {
+            syn::visit::visit_item_macro(self, item);
+            return;
+        }
+        let macro_keywords = ["mod", "type", "use"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<HashSet<_>>();
+        if item.ident.is_none()
+            || macro_tokens_contain_any_identifier(&item.mac.tokens, &macro_keywords)
+            || self.macro_tokens_may_hide_forbidden_dependency(&item.mac.tokens)
+        {
+            self.violations.push(format!(
+                "{}: production {} item macro may hide a forbidden dependency and is not expanded",
+                self.origin, self.boundary.name
+            ));
+        }
+        syn::visit::visit_item_macro(self, item);
     }
 
     fn visit_item_mod(&mut self, module: &syn::ItemMod) {
@@ -799,6 +1040,37 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
             )));
         syn::visit::visit_block(self, block);
         self.alias_scopes.pop();
+    }
+}
+
+impl LayerDependencyVisitor<'_> {
+    fn macro_tokens_may_hide_forbidden_dependency(&self, tokens: &TokenStream) -> bool {
+        let mut protected_names = self
+            .boundary
+            .forbidden_root_modules
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<HashSet<_>>();
+        protected_names.extend(
+            self.root_module_aliases
+                .iter()
+                .filter_map(|route| route.last().cloned()),
+        );
+        for scope in &self.alias_scopes {
+            for (name, targets) in &scope.aliases {
+                if targets.iter().any(|target| {
+                    path_resolves_to_forbidden_dependency(
+                        target,
+                        &self.alias_scopes,
+                        self.boundary.forbidden_root_modules,
+                        self.root_module_aliases,
+                    )
+                }) {
+                    protected_names.insert(name.clone());
+                }
+            }
+        }
+        macro_tokens_contain_any_identifier(tokens, &protected_names)
     }
 }
 
