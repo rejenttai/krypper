@@ -248,6 +248,91 @@ fn harness_guard_resolves_agent_loop_reexports_inside_inline_root_modules() {
 }
 
 #[test]
+fn harness_guard_resolves_grouped_self_reexports_to_agent_loop() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub mod facade {
+                pub use crate::api::{self};
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::facade::api::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "grouped `self` re-exports must preserve the exported prefix route: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_grouped_self_import_aliases_to_agent_loop() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub mod facade {
+                pub use crate::api::{self};
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        r#"
+            use crate::facade::{self};
+            fn use_facade() {
+                let _: facade::api::turn_api::WorkspaceObservation;
+            }
+        "#,
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "grouped `self` imports must preserve their binding and source prefix: {violations:?}"
+    );
+}
+
+#[test]
 fn harness_guard_does_not_treat_private_nested_imports_as_crate_root_reexports() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src");
@@ -396,6 +481,44 @@ fn harness_guard_fails_closed_on_macros_that_generate_crate_root_facades() {
             .iter()
             .any(|violation| violation.contains("macro")),
         "macro-generated crate-root re-exports must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_opaque_macro_calls_inside_macro_definitions() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            macro_rules! emit_facade {
+                () => { opaque_macros::emit_facade!(); };
+            }
+            emit_facade!();
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("crate-root macro `emit_facade`")),
+        "a locally defined macro that calls an uninspected macro may generate a crate-root facade: {violations:?}"
     );
 }
 

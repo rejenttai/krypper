@@ -242,7 +242,8 @@ fn scan_crate_root_module_aliases(
         .iter()
         .filter_map(|(module_path, name, tokens)| {
             (macro_tokens_contain_any_identifier(tokens, &macro_item_keywords)
-                || macro_tokens_contain_any_identifier(tokens, &protected_macro_names))
+                || macro_tokens_contain_any_identifier(tokens, &protected_macro_names)
+                || macro_tokens_contain_uninspected_invocation(tokens))
             .then_some((module_path.clone(), name.clone()))
         })
         .collect::<HashSet<_>>();
@@ -308,6 +309,54 @@ fn macro_tokens_contain_any_identifier(
         }
         TokenTree::Punct(_) | TokenTree::Literal(_) => false,
     })
+}
+
+fn macro_tokens_contain_uninspected_invocation(tokens: &TokenStream) -> bool {
+    let tokens = tokens.clone().into_iter().collect::<Vec<_>>();
+    tokens.iter().enumerate().any(|(index, token)| {
+        if let TokenTree::Group(group) = token {
+            if macro_tokens_contain_uninspected_invocation(&group.stream()) {
+                return true;
+            }
+        }
+        if !matches!(token, TokenTree::Punct(punct) if punct.as_char() == '!')
+            || !matches!(tokens.get(index + 1), Some(TokenTree::Group(_)))
+        {
+            return false;
+        }
+        macro_path_before_bang(&tokens, index)
+            .is_some_and(|path| !macro_is_inspected(&path, &HashSet::new()))
+    })
+}
+
+fn macro_path_before_bang(tokens: &[TokenTree], bang_index: usize) -> Option<RustPath> {
+    let mut start = bang_index.checked_sub(1)?;
+    if !matches!(tokens.get(start), Some(TokenTree::Ident(_))) {
+        return None;
+    }
+    loop {
+        if start >= 3
+            && token_is_colon(tokens.get(start - 2))
+            && token_is_colon(tokens.get(start - 1))
+            && matches!(tokens.get(start - 3), Some(TokenTree::Ident(_)))
+        {
+            start -= 3;
+        } else if start >= 2
+            && token_is_colon(tokens.get(start - 2))
+            && token_is_colon(tokens.get(start - 1))
+        {
+            start -= 2;
+            break;
+        } else {
+            break;
+        }
+    }
+    let path_tokens = tokens[start..bang_index].iter().cloned().collect();
+    syn::parse2(path_tokens).ok()
+}
+
+fn token_is_colon(token: Option<&TokenTree>) -> bool {
+    matches!(token, Some(TokenTree::Punct(punct)) if punct.as_char() == ':')
 }
 
 fn macro_definition_scope_matches_invocation(
@@ -751,9 +800,21 @@ fn collect_crate_root_use_aliases(
             prefix.pop();
         }
         UseTree::Name(name) => {
-            prefix.push(ident_name(&name.ident));
-            add_crate_root_alias_relation(prefix, &ident_name(&name.ident), module_path, scan);
-            prefix.pop();
+            let binding = ident_name(&name.ident);
+            if binding == "self" {
+                if let Some(binding) = prefix.last() {
+                    add_crate_root_alias_relation(prefix, binding, module_path, scan);
+                } else {
+                    scan.violations.push(
+                        "crate-root self re-export has no source path; Harness dependency scan fails closed"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                prefix.push(binding.clone());
+                add_crate_root_alias_relation(prefix, &binding, module_path, scan);
+                prefix.pop();
+            }
         }
         UseTree::Rename(rename) => {
             prefix.push(ident_name(&rename.ident));
@@ -1399,19 +1460,25 @@ fn inspect_layer_use_tree(
             prefix.pop();
         }
         UseTree::Name(name) => {
-            prefix.push(ident_name(&name.ident));
-            if path_resolves_to_forbidden_dependency(
+            let is_self = ident_name(&name.ident) == "self";
+            if !is_self {
+                prefix.push(ident_name(&name.ident));
+            }
+            let forbidden = path_resolves_to_forbidden_dependency(
                 prefix,
                 alias_scopes,
                 boundary.forbidden_root_modules,
                 root_module_aliases,
-            ) {
+            );
+            if forbidden {
                 violations.push(format!(
                     "{origin}: production {} import uses a forbidden application module",
                     boundary.name
                 ));
             }
-            prefix.pop();
+            if !is_self {
+                prefix.pop();
+            }
         }
         UseTree::Rename(rename) => {
             prefix.push(ident_name(&rename.ident));
@@ -1602,9 +1669,15 @@ fn collect_layer_import_aliases(
         }
         UseTree::Name(name) => {
             let binding = ident_name(&name.ident);
-            let mut target = prefix.clone();
-            target.push(binding.clone());
-            aliases.entry(binding).or_default().push(target);
+            if binding == "self" {
+                if let Some(binding) = prefix.last().cloned() {
+                    aliases.entry(binding).or_default().push(prefix.clone());
+                }
+            } else {
+                let mut target = prefix.clone();
+                target.push(binding.clone());
+                aliases.entry(binding).or_default().push(target);
+            }
         }
         UseTree::Rename(rename) => {
             let mut target = prefix.clone();
