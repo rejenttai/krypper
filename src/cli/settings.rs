@@ -1143,7 +1143,8 @@ fn save_credentials_with_precommit(
         .store(&new_key_reference, new_key.as_slice())
         .is_err()
     {
-        let _ = recover_credential_transaction(path, key_store, open_private_file, writer);
+        recover_credential_transaction(path, key_store, open_private_file, writer)
+            .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
         return Err(CredentialStoreError::VaultUnavailable);
     }
     let envelope = match credential_vault::encrypt(
@@ -1154,14 +1155,16 @@ fn save_credentials_with_precommit(
     ) {
         Ok(envelope) => envelope,
         Err(cause) => {
-            let _ = recover_credential_transaction(path, key_store, open_private_file, writer);
+            recover_credential_transaction(path, key_store, open_private_file, writer)
+                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
             return Err(map_vault_error(path, cause));
         }
     };
     let bytes = match credential_vault::serialize_envelope(&envelope) {
         Ok(bytes) => bytes,
         Err(cause) => {
-            recover_credential_transaction(path, key_store, open_private_file, writer)?;
+            recover_credential_transaction(path, key_store, open_private_file, writer)
+                .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
             return Err(map_vault_error(path, cause));
         }
     };

@@ -7,8 +7,8 @@ use super::settings::{
 #[cfg(test)]
 use super::settings::{load_credentials, save_credentials, write_private_file, CredentialStore};
 use crate::brain::{
-    provider_descriptor_by_selector, validate_model_name_for_provider, validate_profile_endpoint,
-    DecisionProtocol, ModelProvider,
+    provider_descriptor_by_selector, validate_endpoint, validate_model_name_for_provider,
+    validate_profile_endpoint, DecisionProtocol, ModelProvider,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -283,6 +283,9 @@ pub(super) fn set_profile_enabled(path: &Path, id: &str, enabled: bool) -> Resul
     let Some(profile) = profiles.iter_mut().find(|profile| profile.id == id) else {
         return Err("provider profile ID does not exist".to_owned());
     };
+    if enabled {
+        validate_profile(profile).map_err(str::to_owned)?;
+    }
     profile.enabled = enabled;
     save_provider_profiles(path, &profiles)
 }
@@ -373,7 +376,7 @@ fn validate_profiles(profiles: &[ProviderProfile]) -> Result<(), &'static str> {
     }
     let mut ids = BTreeSet::new();
     for profile in profiles {
-        validate_profile(profile)?;
+        validate_stored_profile(profile)?;
         if !ids.insert(profile.id.as_str()) {
             return Err("duplicate provider profile ID");
         }
@@ -382,6 +385,13 @@ fn validate_profiles(profiles: &[ProviderProfile]) -> Result<(), &'static str> {
 }
 
 pub(super) fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static str> {
+    validate_stored_profile(profile)?;
+    validate_profile_transport(&profile.endpoint, profile.protocol)
+}
+
+// The file can retain a structurally valid blocked entry for inspection or
+// disabling. Creation, enabling, selection and transport independently check HTTPS.
+fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str> {
     let id = profile.id.as_str();
     validate_profile_id(id)?;
     if profile.label.trim().is_empty()
@@ -395,7 +405,7 @@ pub(super) fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static
     {
         return Err("invalid provider profile endpoint");
     }
-    validate_profile_transport(&profile.endpoint, profile.protocol)?;
+    validate_endpoint(&profile.endpoint).map_err(|_| "invalid provider profile endpoint")?;
     let expected_reference = format!("profile:{id}:api-key");
     match (
         profile.protocol.has_api_key(),
@@ -456,42 +466,52 @@ mod tests {
     }
 
     #[test]
-    fn api_key_profiles_require_https_when_saved_loaded_or_selected() {
+    fn noncompliant_keyed_http_entry_does_not_block_other_profiles() {
         let root = TempDir::new();
         let path = root.path().join("rejentt/provider-profiles.json");
+        let allowed = compatible_profile("alpha", "https://127.0.0.1:8080/v1");
         for protocol in [
             ProfileProtocol::OpenAiCompatibleChat,
             ProfileProtocol::OpenAiResponses,
             ProfileProtocol::AnthropicMessages,
             ProfileProtocol::GeminiGenerateContent,
         ] {
-            let mut profile = compatible_profile("alpha", "http://127.0.0.1:8080/v1");
-            profile.protocol = protocol;
-            assert!(validate_profile(&profile)
+            let mut blocked = compatible_profile("blocked", "http://127.0.0.1:8080/v1");
+            blocked.protocol = protocol;
+            assert!(validate_profile(&blocked)
                 .unwrap_err()
                 .contains("require HTTPS"));
-            assert!(
-                selected_profile(std::slice::from_ref(&profile), "alpha", "test-model").is_err()
-            );
-            assert!(save_provider_profiles(&path, std::slice::from_ref(&profile)).is_err());
+            assert!(add_profile(&path, blocked.clone()).is_err());
             assert!(!path.exists());
-            let manually_configured = serde_json::json!({"version": 1, "profiles": [&profile]});
+            let stored = serde_json::json!({"version":1,"profiles":[&blocked, &allowed]});
             write_private_file(
                 &path,
-                &serde_json::to_vec(&manually_configured).unwrap(),
+                &serde_json::to_vec(&stored).unwrap(),
                 "fixture profile",
             )
             .unwrap();
-            assert!(load_provider_profiles(&path).is_err());
+            let profiles = load_provider_profiles(&path).unwrap();
+            assert_eq!(profiles.len(), 2);
+            assert!(
+                matches!(selected_profile(&profiles, "blocked", "test-model"), Err(cause) if cause.contains("require HTTPS"))
+            );
+            assert!(selected_profile(&profiles, "alpha", "test-model").is_ok());
+
+            let mut local = compatible_profile("local", "http://127.0.0.1:11434");
+            local.protocol = ProfileProtocol::OllamaChat;
+            local.credential_ref = None;
+            add_profile(&path, local).unwrap();
+            set_profile_enabled(&path, "blocked", false).unwrap();
+            assert!(set_profile_enabled(&path, "blocked", true).is_err());
+            let current = load_provider_profiles(&path).unwrap();
+            assert_eq!(current.len(), 3);
+            assert_eq!(current[1].endpoint, blocked.endpoint);
+            assert!(!current[1].enabled);
+            assert!(selected_profile(&current, "local", "qwen3").is_ok());
+            assert!(selected_profile(&current, "alpha", "test-model").is_ok());
+            assert!(selected_profile(&current, "blocked", "test-model").is_err());
             fs::remove_file(&path).unwrap();
-            profile.endpoint = "https://127.0.0.1:8080/v1".into();
-            validate_profile(&profile).unwrap();
         }
-        let mut local = compatible_profile("alpha", "http://127.0.0.1:11434");
-        local.protocol = ProfileProtocol::OllamaChat;
-        local.credential_ref = None;
-        assert!(validate_profile(&local).is_ok());
-        assert!(selected_profile(&[local], "alpha", "qwen3").is_ok());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{
     UserSettingsPaths,
 };
 use crate::cli::provider_profiles::{
-    load_provider_profiles, save_provider_profiles, ProviderProfile,
+    load_provider_profiles, save_provider_profiles, validate_profile, ProviderProfile,
 };
 use crate::cli::settings::{provider_profile_epoch, sync_provider_profile_directory};
 use std::io::{self, Read, Write};
@@ -27,6 +27,9 @@ fn commit(
         .iter_mut()
         .find(|p| **p == *expected)
         .ok_or_else(|| "profile changed during confirmation; retry setup".to_owned())?;
+    if enabled {
+        validate_profile(profile).map_err(str::to_owned)?;
+    }
     if profile.enabled == enabled {
         return sync(&paths.provider_profiles).map_err(|e| {
             format!("profile setting is visible, but could not sync its parent directory: {e}")
@@ -66,6 +69,11 @@ pub(super) fn run(
             "unknown provider profile; inspect setup --status",
         );
     };
+    if enabled {
+        if let Err(cause) = validate_profile(profile) {
+            return usage_error(error, Some("setup"), cause);
+        }
+    }
     if profile.enabled == enabled {
         if let Err(e) = commit(
             paths,
@@ -245,4 +253,74 @@ mod tests {
         assert!(synced);
         assert_eq!(std::fs::read(&paths.provider_profiles).unwrap(), before);
     }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn activation_can_disable_blocked_http_profile_and_enable_unrelated_https_profile() {
+    let root = crate::test_support::TempDir::new();
+    let paths = super::tests::settings_paths(&root);
+    let make = |id: &str, endpoint: &str, enabled| ProviderProfile {
+        id: id.to_owned(),
+        label: id.to_owned(),
+        enabled,
+        protocol: crate::cli::provider_profiles::ProfileProtocol::OpenAiCompatibleChat,
+        endpoint: endpoint.to_owned(),
+        credential_ref: Some(format!("profile:{id}:api-key")),
+    };
+    let blocked = make("blocked-http", "http://127.0.0.1:8765/v1", true);
+    let compliant = make("valid-https", "https://fixture.invalid/v1", false);
+    save_provider_profiles(
+        &paths.provider_profiles,
+        &[blocked.clone(), compliant.clone()],
+    )
+    .unwrap();
+    let call = |id: &str, enabled, reply: &[u8]| {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &paths,
+            std::ffi::OsStr::new(id),
+            enabled,
+            &mut &reply[..],
+            &mut out,
+            &mut err,
+        )
+        .unwrap();
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    };
+    let rejected = call("blocked-http", true, b"http://127.0.0.1:8765/v1\ny\n");
+    assert_ne!(rejected.0, 0);
+    assert!(rejected.2.contains("require HTTPS"));
+    assert!(!rejected.1.contains("Re-enter"));
+    assert_eq!(call("blocked-http", false, b"y\n").0, 0);
+    assert_ne!(
+        call("blocked-http", true, b"http://127.0.0.1:8765/v1\ny\n").0,
+        0
+    );
+    assert_eq!(
+        call("valid-https", true, b"https://fixture.invalid/v1\ny\n").0,
+        0
+    );
+    let profiles = load_provider_profiles(&paths.provider_profiles).unwrap();
+    assert_eq!(profiles.len(), 2);
+    assert_eq!(
+        profiles[0],
+        ProviderProfile {
+            enabled: false,
+            ..blocked
+        }
+    );
+    assert_eq!(
+        profiles[1],
+        ProviderProfile {
+            enabled: true,
+            ..compliant
+        }
+    );
+    assert!(!paths.credentials.exists() && !paths.model.exists());
 }

@@ -1092,10 +1092,11 @@ interactive `rejentt setup` instead. For a custom profile, change its
 
 If removing a key does not disconnect the provider, check for a matching
 environment variable. If a write was interrupted on Unix, unlock the vault
-and run `rejentt setup --recover-key openai` with the version that wrote the
-transaction. Substitute the affected built-in provider (use `nvidia_nim` for
-the isolated NVIDIA NIM store). Confirm to retry recovery even if the journal
-unlink is already visible. The command does not load model defaults, ask for
+and use the version that wrote the transaction. Run
+`rejentt setup --recover-key openai` for the shared credential store (even if
+the interrupted change was for another provider), or
+`rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
+Confirm to retry recovery even if the journal unlink is already visible. The command does not load model defaults, ask for
 a new key, or contact the provider. Do not downgrade if recovery fails.
 A normal read or successful `setup --status` does not confirm durable cleanup. Older binaries reject a pending transaction with an
 unsupported version; do not work around that error. Status reports unavailable or interrupted
@@ -1222,7 +1223,10 @@ adapter adds the validated model route. Ollama uses its server base, such as
 API key require HTTPS, including endpoints on the same machine. Keyless Ollama
 profiles may use HTTPS or HTTP on a loopback host. Endpoints cannot contain
 userinfo, query strings, fragments, or control characters. Proxies are disabled
-and redirects are not followed.
+and redirects are not followed. A stored API-key profile with a loopback HTTP
+endpoint remains visible for inspection and disabling, but cannot be selected
+or enabled. Use a trusted HTTPS endpoint for that profile before selecting it.
+Other compliant profiles remain available.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the

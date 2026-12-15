@@ -2259,3 +2259,71 @@ fn confirmed_key_write_does_not_recover_a_later_pending_change() {
         assert_eq!(fs::read(&path).unwrap(), document);
     }
 }
+
+#[test]
+fn key_store_failure_distinguishes_rolled_back_and_interrupted_writes() {
+    struct RejectStore;
+    impl MasterKeyStore for RejectStore {
+        fn store(&self, _: &str, _: &[u8]) -> Result<(), VaultError> {
+            Err(VaultError::Unavailable)
+        }
+        fn retrieve(&self, _: &str) -> Result<SecretBytes, VaultError> {
+            Err(VaultError::MissingKey)
+        }
+        fn delete(&self, _: &str) -> Result<(), VaultError> {
+            Ok(())
+        }
+    }
+
+    struct RollbackWriter {
+        fail_sync: bool,
+    }
+    impl CredentialFileWriter for RollbackWriter {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("a failed vault store must not publish the document")
+        }
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            if self.fail_sync {
+                Err(io::Error::other("synthetic rollback sync failure"))
+            } else {
+                PrivateCredentialFileWriter.sync_document_directory(path)
+            }
+        }
+    }
+
+    let root = TempDir::new();
+    for fail_sync in [false, true] {
+        let path = root
+            .path()
+            .join(if fail_sync {
+                "interrupted"
+            } else {
+                "rolled-back"
+            })
+            .join(CREDENTIALS_FILE);
+        let mut store = credentials_with_secret("synthetic-key");
+        let result = save_credentials_with_precommit(
+            &path,
+            &mut store,
+            &RejectStore,
+            &RollbackWriter { fail_sync },
+            CredentialWriteMode::Direct,
+            || Ok(()),
+        );
+        if fail_sync {
+            assert!(
+                matches!(result, Err(CredentialStoreError::TransactionInterrupted(cause)) if cause == path)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(CredentialStoreError::VaultUnavailable)
+            ));
+        }
+        assert_eq!(credential_journal_path(&path).exists(), fail_sync);
+        assert!(!path.exists());
+    }
+}

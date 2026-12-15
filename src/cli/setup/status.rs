@@ -1,7 +1,7 @@
 use super::super::config::{ModelDefaults, RoutingMode};
 use super::super::model_catalog::{cache_path_for_user_settings, load_catalog, CatalogOrigin};
 use super::super::model_routing::{ModelRoutingError, ModelRoutingService};
-use super::super::provider_profiles::load_provider_profiles;
+use super::super::provider_profiles::{load_provider_profiles, validate_profile};
 #[cfg(target_os = "linux")]
 use super::super::settings::load_offline_process_configuration;
 use super::super::settings::{
@@ -119,7 +119,13 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             },
             "credential_count": shared_count + isolated_count,
             "provider_profile_count": profile_count,
-            "provider_profiles":profiles.iter().map(|p|serde_json::json!({"id":p.id,"protocol":p.protocol,"enabled":p.enabled})).collect::<Vec<_>>(),
+            "provider_profiles": profiles.iter().map(|p| {
+                let mut item = serde_json::json!({"id":p.id,"protocol":p.protocol,"enabled":p.enabled});
+                if validate_profile(p).is_err() {
+                    item["blocked_reason"] = serde_json::json!("https_required");
+                }
+                item
+            }).collect::<Vec<_>>(),
             "permission_mode": permission_mode.as_str(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
@@ -160,7 +166,13 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
                 "  {} ({:?}): {}",
                 p.id,
                 p.protocol,
-                if p.enabled { "enabled" } else { "disabled" }
+                if !p.enabled {
+                    "disabled"
+                } else if validate_profile(p).is_err() {
+                    "blocked: API-key profiles require HTTPS"
+                } else {
+                    "enabled"
+                }
             )?;
         }
     }

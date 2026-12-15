@@ -24,7 +24,8 @@ fn persist_key_change(
 ) -> Result<(), String> {
     save_direct_credentials(path, store).map_err(|cause| match cause {
         CredentialStoreError::TransactionInterrupted(_) | CredentialStoreError::JournalWrite(_, _) => {
-            format!("{cause}; run `rejentt setup --recover-key PROVIDER` for the selected store before retrying the key change")
+            let selector = if path == paths.nvidia_nim_credentials() { "nvidia_nim" } else { "openai" };
+            format!("{cause}; run `rejentt setup --recover-key {selector}` before retrying the key change")
         }
         _ => cause.to_string(),
     })?;
