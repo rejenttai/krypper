@@ -105,7 +105,8 @@ token counts only when the selected provider returns them.
   collection-level `truncated` flag.
 - At this pin, exceeding the 4 KiB encoded-snippet budget removes the last candidate and sets
   `truncated`. Reaching the four-snippet cap also sets it when that leaves an unexamined file hit or
-  an unrun selected query. Filling exactly four slots does not set the flag when no such work remains.
+  an unrun selected query. Filling four slots alone does not set the flag; other causes, such as an
+  omitted oversized query, can still set it.
   The flag is not a count of valid omitted matches or a statement that the entire repository was
   covered. More than 10,000 search result locations is still an error, not a truncated result.
 - The module map independently reports stale, oversized and truncated sources. It parses only
@@ -148,8 +149,8 @@ versions 1 through 3 on restore. Its bounded record contains task descriptions/s
 events and history, turn outcomes, metadata-only activity summaries, and canonical workspace path
 plus device/inode identity. It excludes workspace action inputs and observations. Serialization
 stops at the 1 MiB encoded-output bound. Restore validates the workspace binding and reconstructs
-state without repeating a workspace action. CLI resume requires exactly one running task and
-creates a fresh running turn; the next model prompt and retrieval context are built again from that
+state without repeating a workspace action. CLI resume requires the checkpoint to contain exactly one task, and that task must be running.
+It creates a fresh running turn; the next model prompt and retrieval context are built again from that
 turn's inputs. Consequently, observation compaction and repository excerpts are not persisted across
 resumes.
 
@@ -200,7 +201,7 @@ the Rust test suite.
   [guidance ordering and recheck cases](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/src/tools/workspace_safety/tests/guidance.rs#L90-L220).
 - CLI summary and resume behavior: [context summary integration cases](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/tests/context_summary.rs#L67-L148),
   [resume prompt/guidance cases](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/tests/context_resume.rs#L183-L253),
-  [external context contract cases](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/tests/context_contract.rs#L6-L166),
+  [external JSON loader contract cases](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/src/cli/task_tests.rs#L194-L275),
   [duplicate accounting-field checks](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/src/cli/task/repository_context.rs#L155-L180),
   [module-map bounds and omissions](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/src/harness/repository_map.rs#L1012-L1082).
 - Checkpoint size, metadata and recovery: [metadata-only activity test](https://github.com/rejenttai/rejentt/blob/d7b18f0becbaab194d71599d4b83b0c46b37eecc/src/core/lifecycle/checkpoint_tests.rs#L18-L70),
