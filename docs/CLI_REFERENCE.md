@@ -1102,6 +1102,12 @@ of an interrupted directory sync. Make that directory readable before retrying
 setup; do not delete transaction files to get around a durability error. Do not delete lock
 or pending files. A configured provider is not a verified connection.
 
+Before switching between Rejentt development builds that share a settings
+directory, finish or cancel pending setup confirmations. These checks coordinate
+with other setup processes using the same confirmation protocol; older builds
+do not necessarily invalidate a confirmation before changing settings.
+
+
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
 from a different file. Rejentt does not move existing settings directories.
 

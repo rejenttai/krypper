@@ -2036,8 +2036,7 @@ fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failu
     });
     fs::set_permissions(&expected[1], original_mode).unwrap();
     retry.unwrap();
-    assert!(attempted.starts_with(&expected[..2]));
-    assert!(expected.starts_with(&attempted));
+    assert_eq!(attempted, expected);
     assert!(!paths.model.exists());
     assert!(!paths.credentials.exists());
     assert!(!paths.provider_profiles.exists());

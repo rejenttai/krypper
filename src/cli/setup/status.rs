@@ -148,9 +148,15 @@ fn show_status_with_readiness(
             return Ok(2);
         }
     };
-    let route: Option<Result<crate::routing::RoutingSelection, ModelRoutingError>> = defaults
+    let route = match defaults
         .as_ref()
-        .map(|defaults| model_routing.configured_route(defaults));
+        .map(|defaults| model_routing.configured_route(defaults))
+    {
+        Some(Err(ModelRoutingError::Credentials(message))) => {
+            return write_shared_credential_error(output, json, &message);
+        }
+        route => route,
+    };
 
     if json {
         let route_value = route.as_ref().map(|route| match route {
@@ -416,6 +422,66 @@ mod tests {
                 .exists());
             assert!(!journal.exists());
             assert_eq!(std::fs::read(&paths.model).unwrap(), defaults);
+        }
+    }
+
+    #[test]
+    fn automatic_status_redacts_a_shared_journal_that_appears_after_readiness() {
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let paths = user_settings_paths().unwrap();
+        let defaults =
+            b"provider = \"openai\"\nmodel = \"fixture\"\nrouting_mode = \"automatic\"\n";
+        write_private_file(&paths.model, defaults, "test defaults").unwrap();
+        let pending = br#"{"version":1,"old_key_reference":null,"new_key_reference":null}"#;
+        let journal = paths.credentials.with_file_name("credentials.json.pending");
+        let lock = paths.credentials.with_file_name("credentials.json.lock");
+
+        // Ordinary automatic route diagnostics remain nested and nonfatal.
+        let mut without_journal = Vec::new();
+        assert_eq!(show_status(&mut without_journal, true).unwrap(), 0);
+        let baseline: serde_json::Value = serde_json::from_slice(&without_journal).unwrap();
+        assert!(baseline["route"]["error"].is_string());
+        assert!(baseline.get("error").is_none());
+        assert!(!journal.exists());
+        assert!(!lock.exists());
+
+        for json in [false, true] {
+            let mut output = Vec::new();
+            let code = show_status_with_readiness(&mut output, json, |service, defaults| {
+                let readiness = service.provider_readiness_for_default(defaults)?;
+                // Deliver benign fixture state after both preceding reads.
+                write_private_file(&lock, b"", "test lock").unwrap();
+                write_private_file(&journal, pending, "test pending").unwrap();
+                Ok(readiness)
+            })
+            .unwrap();
+            assert_eq!(code, 2);
+            let output = String::from_utf8(output).unwrap();
+            if json {
+                let result: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(result["error"]["code"], "credential_recovery_required");
+                assert_eq!(result["error"]["store"], "shared");
+                assert_eq!(
+                    result["error"]["message"],
+                    shared_recovery_guidance(cfg!(unix))
+                );
+                assert!(result.get("route").is_none());
+                assert!(!output.contains("credentials.json"));
+                assert!(!output.contains(&paths.model.display().to_string()));
+            } else {
+                assert!(output.starts_with("rejentt setup: "));
+                assert!(output.contains("interrupted update"));
+                assert!(!output.contains("Selected route:"));
+            }
+            assert_eq!(std::fs::read(&journal).unwrap(), pending);
+            assert_eq!(std::fs::read(&lock).unwrap(), b"");
+            assert!(!paths.credentials.exists());
+            assert_eq!(std::fs::read(&paths.model).unwrap(), defaults);
+            std::fs::remove_file(&journal).unwrap();
+            std::fs::remove_file(&lock).unwrap();
         }
     }
 

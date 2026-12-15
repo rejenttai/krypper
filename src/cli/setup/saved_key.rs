@@ -268,6 +268,13 @@ impl Change {
         };
         let mut store = match load_credentials_for_browse(&path) {
             Ok(value) => value.unwrap_or_else(CredentialStore::empty),
+            Err(CredentialStoreError::MissingBrowseLock(_)) => {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    &format!("the credential inspection lock is missing; run `rejentt setup --recover-key {}` before retrying the key change", self.selector),
+                );
+            }
             Err(CredentialStoreError::TransactionInterrupted(_)) => {
                 let checkpoint = match credential_recovery_checkpoint(&path) {
                     Ok(checkpoint) => checkpoint,
@@ -536,6 +543,63 @@ fn interrupted_isolated_remove_recovers_only_with_consent_and_without_model_setu
         std::fs::read(&paths.credentials).unwrap(),
         b"untouched shared store"
     );
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_key_edit_guides_missing_locks_to_the_selected_store_without_model_defaults() {
+    use crate::cli::settings::{save_credentials, write_private_file};
+
+    for (selector, key_name) in [
+        ("openai", "OPENAI_API_KEY"),
+        ("nvidia_nim", NVIDIA_NIM_API_KEY),
+    ] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = super::tests::settings_paths(&directory);
+        let change = Change::resolve(selector, false).unwrap();
+        let path = change.store_path(&paths);
+        let lock = path.with_file_name("credentials.json.lock");
+        let journal = path.with_file_name("credentials.json.pending");
+        let mut store = CredentialStore::empty();
+        store.insert(key_name, "synthetic-restored-key".into());
+        save_credentials(&path, &mut store).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let document = std::fs::read(&path).unwrap();
+        let defaults = b"[[malformed default";
+        write_private_file(&paths.model, defaults, "fixture default").unwrap();
+
+        for remove in [false, true] {
+            let mut output = Vec::new();
+            let mut error = Vec::new();
+            let code = Change::resolve(selector, remove)
+                .unwrap()
+                .run(&paths, &mut io::empty(), &mut output, &mut error, |_, _| {
+                    panic!("key entry must not run without the inspection lock")
+                })
+                .unwrap();
+            assert_eq!(code, 2);
+            assert!(output.is_empty());
+            let guidance = String::from_utf8(error).unwrap();
+            assert!(guidance.contains(&format!("rejentt setup --recover-key {selector}")));
+            assert!(!guidance.contains("approve migration"));
+            assert!(!guidance.contains("synthetic-restored-key"));
+            assert!(!lock.exists() && !journal.exists());
+            assert_eq!(std::fs::read(&path).unwrap(), document);
+        }
+
+        let mut output = Vec::new();
+        let mut error = Vec::new();
+        assert_eq!(
+            change
+                .recover(&paths, &mut &b"y\n"[..], &mut output, &mut error)
+                .unwrap(),
+            0
+        );
+        assert!(error.is_empty());
+        assert!(lock.exists() && !journal.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), document);
+        assert_eq!(std::fs::read(&paths.model).unwrap(), defaults);
+    }
 }
 
 #[cfg(all(test, unix))]
