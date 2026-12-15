@@ -649,6 +649,87 @@ fn harness_guard_resolves_parent_relative_aliases_in_child_modules() {
 }
 
 #[test]
+fn harness_guard_resolves_chained_parent_relative_aliases_in_child_modules() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod facade {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub mod harness;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use super::facade as facade_alias; mod nested;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("nested.rs"),
+        "use super::facade_alias as child_facade; fn observe() { let _: child_facade::turn_api::WorkspaceObservation; }",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "a chained parent-relative alias must resolve through its declaration scopes: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_resolves_self_aliases_through_existing_imports() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod facade {
+                pub use crate::agent_loop as turn_api;
+            }
+            pub mod harness;
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use super::facade as facade_alias; use self::facade_alias as facade_alias2; fn observe() { let _: facade_alias2::turn_api::WorkspaceObservation; }",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("forbidden application module")),
+        "a self-relative alias must resolve through an existing import in its declaration scope: {violations:?}"
+    );
+}
+
+#[test]
 fn harness_guard_does_not_trust_interpolated_macros_named_after_prelude_macros() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src");

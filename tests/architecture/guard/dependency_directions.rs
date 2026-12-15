@@ -1923,6 +1923,25 @@ fn alias_binding_location(
     segments: &[String],
     alias_scopes: &LayerAliasScopes,
 ) -> Option<(usize, usize)> {
+    if matches!(
+        segments.first().map(String::as_str),
+        Some("crate" | "$crate")
+    ) {
+        return alias_scopes
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(scope_index, scope)| {
+                let module_path = scope.module_path.as_ref()?;
+                let alias_index = module_path.len() + 1;
+                (segments.get(1..alias_index) == Some(module_path.as_slice())
+                    && segments
+                        .get(alias_index)
+                        .is_some_and(|alias| scope.aliases.contains_key(alias)))
+                .then_some((alias_index, scope_index))
+            });
+    }
+
     let qualifier_count = segments
         .iter()
         .take_while(|segment| *segment == "self" || *segment == "super")
