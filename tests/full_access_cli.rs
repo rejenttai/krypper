@@ -116,9 +116,8 @@ fn write_fixture_provider_profile(config_home: &Path, provider_address: SocketAd
             "id": "fixture",
             "label": "Local Full Access fixture",
             "enabled": true,
-            "protocol": "openai-compatible-chat",
-            "endpoint": format!("http://{provider_address}/v1/chat/completions"),
-            "credential_ref": "profile:fixture:api-key"
+            "protocol": "ollama-chat",
+            "endpoint": format!("http://{provider_address}")
         }]
     });
     let profiles_path = profile_directory.join("provider-profiles.json");
@@ -321,7 +320,6 @@ fn configured_full_access_cli(fixture: &FullAccessCliFixture<'_>, goal: &str) ->
             "REJENTT_CONFIG",
             fixture.root.path().join("unused-model-config.toml"),
         )
-        .env("REJENTT_PROVIDER_FIXTURE_API_KEY", "local-test-key")
         .env(FULL_ACCESS_LEADER_PID, fixture.leader_pid_path)
         .env(FULL_ACCESS_DESCENDANT_PID, fixture.descendant_pid_path)
         .env(FULL_ACCESS_OUTSIDE_FILE, fixture.outside_file)
@@ -1377,17 +1375,14 @@ fn write_http_response(stream: &mut TcpStream, body: String) {
 
 fn tool_call_response(name: &str, arguments: Value) -> String {
     json!({
-        "choices": [{
-            "finish_reason": "tool_calls",
-            "message": {
-                "role": "assistant",
-                "tool_calls": [{
-                    "id": "full_access_fixture_call",
-                    "type": "function",
-                    "function": {"name": name, "arguments": arguments.to_string()}
-                }]
-            }
-        }]
+        "message": {
+            "role": "assistant",
+            "tool_calls": [{
+                "id": "full_access_fixture_call",
+                "function": {"name": name, "arguments": arguments}
+            }]
+        },
+        "done": true
     })
     .to_string()
 }
