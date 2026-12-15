@@ -1093,9 +1093,10 @@ interactive `rejentt setup` instead. For a custom profile, change its
 If removing a key does not disconnect the provider, check for a matching
 environment variable. If a write was interrupted, unlock the vault and
 retry through normal setup using the version that wrote the pending
-transaction before opening the shared store with an older binary. Older
-binaries reject a pending transaction with an unsupported version; do not
-work around that error. Status reports unavailable or interrupted
+transaction before opening the shared store with an older binary. Do not
+downgrade if recovery reports a synchronization error, even when the journal
+is no longer visible. Older binaries reject a pending transaction with an
+unsupported version; do not work around that error. Status reports unavailable or interrupted
 credential stores without attempting journal recovery. Do not delete lock
 or pending files. A configured provider is not a verified connection.
 

@@ -185,9 +185,11 @@ impl ModelMenu {
             return MenuEffect::Close;
         };
         MenuEffect::Notice(match review.pending.confirm() {
-            Ok(FirstConnectionSave::Saved) => "Chat and CLI default saved. Not verified.",
+            Ok(FirstConnectionSave::Saved) => {
+                "Chat and CLI default saved. Not verified. Start a new chat to use it."
+            }
             Ok(FirstConnectionSave::CommittedWithoutSync) => {
-                "Default written; disk sync failed. Check rejentt setup --status."
+                "Default written; sync failed. Check rejentt setup --status. Start a new chat."
             }
             Err(_) => "Could not save. Check rejentt setup --status.",
         })

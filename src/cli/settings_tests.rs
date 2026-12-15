@@ -1148,6 +1148,62 @@ fn credential_recovery_retains_keys_until_directory_sync_succeeds() {
     assert!(!credential_journal_path(&path).exists());
 }
 
+#[test]
+fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
+    struct FailRemovalSync(std::cell::Cell<usize>);
+    impl CredentialFileWriter for FailRemovalSync {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+
+        fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_document(path, bytes)
+        }
+
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let count = self.0.get() + 1;
+            self.0.set(count);
+            assert_eq!(credential_journal_path(path).exists(), count == 1);
+            if count == 2 {
+                return Err(io::Error::other("synthetic journal removal sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+
+    let directory = TempDir::new();
+    let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let mut store = credentials_with_secret("old-fixture-token");
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    store.insert("OPENAI_API_KEY", "new-fixture-token".to_owned());
+    assert!(save_credentials_using(
+        &path,
+        &mut store,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+
+    let sync = FailRemovalSync(std::cell::Cell::new(0));
+    let result = recover_credential_transaction(&path, &keys, open_private_file, &sync);
+    assert!(matches!(
+        result,
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(sync.0.get(), 2);
+    assert_eq!(keys.key_count(), 1);
+    assert_eq!(
+        load_credentials_using(&path, &keys, open_private_file, &writer)
+            .unwrap()
+            .unwrap()
+            .get("OPENAI_API_KEY"),
+        Some("new-fixture-token")
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn saved_credentials_and_parent_directory_have_private_permissions() {

@@ -149,7 +149,12 @@ pub(super) fn recover_credential_transaction(
         &credential_journal_path(path),
         "credential transaction journal",
     )
-    .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+    .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    // Persist the unlink too: a resurrected v2 journal would block an older reader
+    // even though the credential document and its active key are already durable.
+    writer
+        .sync_document_directory(path)
+        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
 }
 
 pub(super) fn verify_existing_document(
