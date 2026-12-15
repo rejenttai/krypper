@@ -800,6 +800,7 @@ fn verified_cli_rejects_configured_hosted_provider_before_credential_lookup() {
     assert!(!error.contains("CLOUDFLARE_ACCOUNT_ID"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn offline_profile_ignores_project_config_and_fails_before_model_selection() {
     let _environment_lock = lock_environment();

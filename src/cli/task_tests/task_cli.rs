@@ -622,7 +622,6 @@ fn task_without_verified_mode_keeps_the_existing_caller_directed_flow() {
     );
 }
 
-#[cfg(target_os = "linux")]
 #[cfg(unix)]
 #[test]
 fn repeated_task_cancellation_signal_only_sets_its_task_flag() {
