@@ -10,7 +10,7 @@ use super::context::{
     build_plan_prompt_with_project_guidance_and_targets, build_task_prompt_with_project_guidance,
     ContextError, RepositoryContext,
 };
-use crate::agent_loop::WorkspaceObservation;
+use crate::contracts::goal_turn::WorkspaceObservation;
 use crate::tools::skills::SkillContext;
 use serde_json::json;
 use std::path::PathBuf;
