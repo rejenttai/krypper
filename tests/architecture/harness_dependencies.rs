@@ -367,6 +367,45 @@ fn harness_guard_fails_closed_on_macros_that_generate_crate_root_facades() {
 }
 
 #[test]
+fn harness_guard_does_not_trust_same_named_macro_definitions_in_other_scopes() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {}
+            pub mod local_macros {
+                macro_rules! emit_facade { () => {} }
+            }
+            external_macros::emit_facade!();
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::api::turn_api::WorkspaceObservation;",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| { violation.contains("crate-root macro invocation `emit_facade`") }),
+        "a macro invocation must match its scoped definition before being trusted: {violations:?}"
+    );
+}
+
+#[test]
 fn harness_guard_fails_closed_on_macro_metavariables_for_forbidden_modules() {
     let source = r#"
         macro_rules! import_from {
@@ -451,6 +490,52 @@ fn harness_guard_fails_closed_on_module_attribute_macros_in_crate_root_graph() {
             .iter()
             .any(|violation| violation.contains("uninspected attribute")),
         "unknown module attribute macros must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_attributes_that_can_rewrite_private_aliases() {
+    let temporary = tempfile::tempdir().unwrap();
+    let source_directory = temporary.path().join("src");
+    let harness_directory = source_directory.join("harness");
+    fs::create_dir_all(&harness_directory).unwrap();
+    fs::write(
+        source_directory.join("lib.rs"),
+        r#"
+            pub mod agent_loop;
+            pub mod api {
+                #[opaque::make_public]
+                use crate::agent_loop as turn_api;
+                #[opaque::expose]
+                type TurnObservation = crate::agent_loop::WorkspaceObservation;
+            }
+        "#,
+    )
+    .unwrap();
+    fs::write(
+        source_directory.join("agent_loop.rs"),
+        "pub struct WorkspaceObservation;",
+    )
+    .unwrap();
+    fs::write(
+        harness_directory.join("mod.rs"),
+        "use crate::api::{turn_api::WorkspaceObservation, TurnObservation};",
+    )
+    .unwrap();
+
+    let violations = scan_harness_layer_dependencies(&harness_directory);
+
+    assert!(
+        violations.iter().any(|violation| {
+            violation.contains("crate-root import attributes are not inspected")
+        }),
+        "private use-item attribute macros must fail closed: {violations:?}"
+    );
+    assert!(
+        violations.iter().any(|violation| {
+            violation.contains("crate-root type alias attributes are not inspected")
+        }),
+        "private type-alias attribute macros must fail closed: {violations:?}"
     );
 }
 

@@ -221,25 +221,41 @@ fn scan_crate_root_module_aliases(
     let unsafe_macro_definitions = scan
         .macro_definitions
         .iter()
-        .filter_map(|(name, tokens)| {
+        .filter_map(|(module_path, name, tokens)| {
             (macro_tokens_contain_any_identifier(tokens, &macro_item_keywords)
                 || macro_tokens_contain_any_identifier(tokens, &protected_macro_names))
-            .then_some(name.clone())
+            .then_some((module_path.clone(), name.clone()))
         })
         .collect::<HashSet<_>>();
-    for name in &unsafe_macro_definitions {
+    for (_, name) in &unsafe_macro_definitions {
         scan.violations.push(format!(
             "{}: crate-root macro `{name}` may generate a forbidden Harness dependency and is not expanded",
             crate_root.display()
         ));
     }
-    for (origin, name, tokens) in &scan.macro_invocations {
-        let is_known_definition = scan
+    for (origin, module_path, path, tokens) in &scan.macro_invocations {
+        let Some(name) = path.last() else {
+            continue;
+        };
+        let matching_definitions = scan
             .macro_definitions
             .iter()
-            .any(|(definition, _)| definition == name);
-        if !is_known_definition
-            || unsafe_macro_definitions.contains(name)
+            .filter(|(definition_module, definition, _)| {
+                definition == name
+                    && macro_definition_scope_matches_invocation(
+                        path,
+                        module_path,
+                        definition_module,
+                    )
+            })
+            .collect::<Vec<_>>();
+        if matching_definitions.is_empty()
+            || matching_definitions
+                .iter()
+                .any(|(definition_module, definition, _)| {
+                    unsafe_macro_definitions
+                        .contains(&(definition_module.clone(), definition.clone()))
+                })
             || macro_tokens_contain_any_identifier(tokens, &protected_macro_names)
         {
             scan.violations.push(format!(
@@ -257,8 +273,8 @@ struct CrateRootAliasScan<'a> {
     aliases: HashSet<Vec<String>>,
     relations: HashSet<(Vec<String>, Vec<String>)>,
     glob_targets: Vec<Vec<String>>,
-    macro_definitions: Vec<(String, TokenStream)>,
-    macro_invocations: Vec<(PathBuf, String, TokenStream)>,
+    macro_definitions: Vec<(Vec<String>, String, TokenStream)>,
+    macro_invocations: Vec<(PathBuf, Vec<String>, Vec<String>, TokenStream)>,
     violations: &'a mut Vec<String>,
 }
 
@@ -275,6 +291,40 @@ fn macro_tokens_contain_any_identifier(
     })
 }
 
+fn macro_definition_scope_matches_invocation(
+    invocation_path: &[String],
+    invocation_module: &[String],
+    definition_module: &[String],
+) -> bool {
+    let Some((_name, prefix)) = invocation_path.split_last() else {
+        return false;
+    };
+    match prefix {
+        [] => invocation_module.starts_with(definition_module),
+        [root, rest @ ..] if matches!(root.as_str(), "crate" | "$crate") => {
+            definition_module == rest
+        }
+        [self_keyword, rest @ ..] if self_keyword == "self" => {
+            let mut resolved = invocation_module.to_vec();
+            resolved.extend_from_slice(rest);
+            definition_module == resolved
+        }
+        [first, ..] if first == "super" => {
+            let mut resolved = invocation_module.to_vec();
+            let mut index = 0;
+            while prefix.get(index).is_some_and(|segment| segment == "super") {
+                if resolved.pop().is_none() {
+                    return false;
+                }
+                index += 1;
+            }
+            resolved.extend_from_slice(&prefix[index..]);
+            definition_module == resolved
+        }
+        _ => false,
+    }
+}
+
 fn collect_crate_root_module_aliases(
     items: &[Item],
     file_path: &Path,
@@ -288,31 +338,30 @@ fn collect_crate_root_module_aliases(
             continue;
         }
         match item {
-            Item::Use(item_use)
-                if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) =>
-            {
-                if crate_root_alias_attributes_are_inspected(&item_use.attrs) {
+            Item::Use(item_use) => {
+                if !crate_root_alias_attributes_are_inspected(&item_use.attrs) {
+                    scan.violations.push(format!(
+                        "{}: crate-root import attributes are not inspected for Harness dependencies",
+                        file_path.display()
+                    ));
+                } else if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) {
                     collect_crate_root_use_aliases(
                         &item_use.tree,
                         &mut Vec::new(),
                         module_path,
                         scan,
                     );
-                } else {
-                    scan.violations.push(format!(
-                        "{}: crate-root import attributes are not inspected for Harness dependencies",
-                        file_path.display()
-                    ));
                 }
             }
-            Item::Type(item_type)
-                if crate_root_alias_is_visible_from_harness(&item_type.vis, module_path) =>
-            {
+            Item::Type(item_type) => {
                 if !crate_root_alias_attributes_are_inspected(&item_type.attrs) {
                     scan.violations.push(format!(
                         "{}: crate-root type alias attributes are not inspected for Harness dependencies",
                         file_path.display()
                     ));
+                    continue;
+                }
+                if !crate_root_alias_is_visible_from_harness(&item_type.vis, module_path) {
                     continue;
                 }
                 let mut collector = CrateRootTypePathCollector::default();
@@ -378,12 +427,22 @@ fn collect_crate_root_module_aliases(
             }
             Item::Macro(item_macro) => {
                 if let Some(name) = &item_macro.ident {
-                    scan.macro_definitions
-                        .push((ident_name(name), item_macro.mac.tokens.clone()));
-                } else if let Some(name) = item_macro.mac.path.segments.last() {
+                    scan.macro_definitions.push((
+                        module_path.clone(),
+                        ident_name(name),
+                        item_macro.mac.tokens.clone(),
+                    ));
+                } else if !item_macro.mac.path.segments.is_empty() {
                     scan.macro_invocations.push((
                         file_path.to_path_buf(),
-                        ident_name(&name.ident),
+                        module_path.clone(),
+                        item_macro
+                            .mac
+                            .path
+                            .segments
+                            .iter()
+                            .map(|segment| ident_name(&segment.ident))
+                            .collect(),
                         item_macro.mac.tokens.clone(),
                     ));
                 } else {
