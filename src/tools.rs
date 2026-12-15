@@ -1,6 +1,7 @@
 pub mod capability_policy;
 pub(crate) mod extension_authorization;
 pub mod extension_contract;
+pub(crate) mod git_status;
 // The MCP transport is not wired into the CLI or harness yet; it is exercised by its tests.
 #[allow(dead_code, unused_imports)]
 pub mod mcp_transport;

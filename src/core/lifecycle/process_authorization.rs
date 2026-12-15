@@ -734,6 +734,7 @@ fn executable_tag(executable: SandboxExecutable) -> u8 {
     match executable {
         SandboxExecutable::Cargo => 1,
         SandboxExecutable::Rustc => 2,
+        SandboxExecutable::Git => 3,
     }
 }
 

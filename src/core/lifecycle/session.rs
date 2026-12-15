@@ -652,6 +652,65 @@ impl TaskSession {
         )
     }
 
+    /// Reads the current workspace Git status through the fixed read-only sandbox profile.
+    pub fn run_git_status(
+        &self,
+        task_id: Uuid,
+        turn_id: Uuid,
+    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
+        use crate::contracts::process_execution::{ProcessExecutionProfile, ProcessOutcome};
+
+        let empty = |outcome| {
+            crate::ProcessResult::empty_for_profile(outcome, ProcessExecutionProfile::GitStatusV1)
+        };
+        let task = self.running_workspace_task(task_id, turn_id)?;
+        let root = task
+            .workspace_root
+            .as_ref()
+            .map_err(|error| WorkspaceReadError::File {
+                message: error.message().to_owned(),
+            })?;
+        let Ok(expected_identity) = root.identity() else {
+            return Ok(empty(ProcessOutcome::SandboxSetupFailed));
+        };
+        if !workspace_revision_fence_is_registered_for_root(&task.workspace_revision, root) {
+            return Ok(empty(ProcessOutcome::Denied));
+        }
+        let (revision_guard, _) =
+            task.workspace_revision
+                .begin_read()
+                .map_err(|_| WorkspaceReadError::File {
+                    message: "workspace revision state is unavailable".into(),
+                })?;
+        let _revision_guard = revision_guard;
+        let Some(cancellation) = self.task_cancellation_flag(task_id) else {
+            return Ok(empty(ProcessOutcome::Denied));
+        };
+        if cancellation.load(Ordering::SeqCst) {
+            return Ok(empty(ProcessOutcome::Cancelled));
+        }
+
+        let root = Arc::clone(root);
+        let revision = Arc::clone(&task.workspace_revision);
+        let gate_cancellation = Arc::clone(&cancellation);
+        let gate_root = Arc::clone(&root);
+        let spawn_gate: SpawnAuthorizationGate = Box::new(move |command, spawn_action| {
+            if gate_cancellation.load(Ordering::SeqCst)
+                || gate_root.identity().ok() != Some(expected_identity)
+                || !workspace_revision_fence_is_registered_for_root(&revision, &gate_root)
+            {
+                return Err(SpawnGateError::Denied);
+            }
+            spawn_action(command).map_err(SpawnGateError::Spawn)
+        });
+
+        Ok(crate::tools::process::run_git_status(
+            &root,
+            cancellation,
+            spawn_gate,
+        ))
+    }
+
     /// Executes the fixed process profile and synchronously forwards bounded output chunks.
     pub fn run_offline_cargo_tests_with_output_observer(
         &self,

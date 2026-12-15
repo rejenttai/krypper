@@ -43,6 +43,25 @@ The sandbox crate is a private Cargo workspace member. It accepts only captured 
 - **Limits and output:** fixed public limits are 180 wall seconds, 120 aggregate CPU seconds, 3 GiB memory, 128 processes, 256 descriptors, 64 MiB per file, 256 KiB combined raw stdout/stderr and a transient-unit bound 15 seconds above the wall limit. The per-process CPU soft limit follows the profile ceiling, with a one-second hard-limit grace when the inherited host limit permits it; stricter inherited CPU limits remain in force. Output retains stream identity, is lossily decoded and is marked truncated when the cap is reached. Aggregate CPU accounting is poll-based and can overshoot slightly.
 - **Outcomes and cleanup:** typed results distinguish denial, sandbox/setup failure, spawn failure, signals, timeouts, cancellation, resource/output limits, zero matches and unknown outcomes. Results also carry bounded audit metadata (elapsed milliseconds, retained raw pipe bytes and enforced output byte count, ordered kernel limit events and a recovery-hold flag) in the existing process observation. Outcome selection is deterministic: unconfirmed cleanup outranks known kernel limit events, which outrank the observed stop condition. Linux memory OOM kill counters cannot identify whether the sandbox memory limit caused a kill. The ambiguity is retained as a diagnostic; when it is the only possible explanation for the stop, the result is unknown rather than a memory-limit failure, while an independently confirmed stop or resource event remains the outcome. Cleanup uses whole-cgroup termination plus direct-child reaping; uncertain cleanup latches further runs, marks results with the recovery hold and preserves the lease. The versioned approval digest is an internal consistency binding, not an authenticated token. The C3 direct-argv profile below adds the request and workspace-revision binding for its exact one-shot grant.
 
+### Fixed read-only Git status
+
+The `git_status` workspace action has no model-selected executable, argv,
+working directory, environment, or limits. `TaskSession::run_git_status`
+checks the running task, captured workspace identity, registered revision fence,
+and task cancellation state before the fixed Git profile reaches the supervisor.
+It requires the Linux sandbox and does not fall back to host execution.
+
+Git can invoke repository-configured clean filters while checking modified
+files. The Git status Landlock policy allows executable access only to the
+pinned Git binary and its ELF interpreter; direct execution of other helper
+paths is denied. A repository may still direct the allowed interpreter to load
+native code from the workspace. That code remains in the same network-isolated
+sandbox, with the workspace read-only and writes limited to private scratch
+space. This profile processes untrusted repository metadata and does not prove
+that repository-controlled code never runs. Git output is parsed from
+NUL-delimited porcelain v2 records before it is returned as JSON. Failed or
+incomplete runs discard raw output and return a typed non-success result.
+
 Sandbox leases and recovery belong to the effective Linux user and its runtime
 state, not to the binary's install directory. First-time sandbox use requires
 clean runtime state for that user. A different prefix does not provide that
