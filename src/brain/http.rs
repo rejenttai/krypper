@@ -187,6 +187,19 @@ pub(crate) fn validate_endpoint(endpoint: &str) -> Result<(), ModelError> {
     Err(ModelError::InvalidEndpoint)
 }
 
+/// Custom profiles that send a key must authenticate the peer, even on loopback.
+pub(crate) fn validate_profile_endpoint(endpoint: &str, uses_key: bool) -> Result<(), ModelError> {
+    validate_endpoint(endpoint)?;
+    if uses_key
+        && !endpoint
+            .split_once("://")
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+    {
+        return Err(ModelError::InvalidEndpoint);
+    }
+    Ok(())
+}
+
 fn valid_endpoint_port(port: &str) -> bool {
     !port.is_empty()
         && port.bytes().all(|byte| byte.is_ascii_digit())
@@ -608,7 +621,7 @@ pub(crate) fn post_profile_with_bearer(
     api_key: &str,
     body: &[u8],
 ) -> Result<Vec<u8>, ModelError> {
-    validate_endpoint(endpoint)?;
+    validate_profile_endpoint(endpoint, true)?;
     if body.len() > MAX_MODEL_REQUEST_BYTES {
         return Err(ModelError::RequestTooLarge);
     }

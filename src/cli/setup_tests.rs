@@ -1097,6 +1097,7 @@ fn interactive_profile_requires_explicit_scope_and_preserves_existing_routes() {
     assert!(!paths.model.parent().unwrap().exists());
     for invalid in [
         "http://example.invalid/chat",
+        "http://127.0.0.1:8080/v1/chat/completions",
         "https://user@example.invalid/chat",
         "https://example.invalid?key=secret",
         "https://example.invalid/#token",

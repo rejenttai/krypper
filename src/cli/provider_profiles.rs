@@ -7,7 +7,7 @@ use super::settings::{
 #[cfg(test)]
 use super::settings::{load_credentials, save_credentials, write_private_file, CredentialStore};
 use crate::brain::{
-    provider_descriptor_by_selector, validate_endpoint, validate_model_name_for_provider,
+    provider_descriptor_by_selector, validate_model_name_for_provider, validate_profile_endpoint,
     DecisionProtocol, ModelProvider,
 };
 use serde::{Deserialize, Serialize};
@@ -348,7 +348,7 @@ pub(super) fn selected_profile<'a>(
     let endpoint = profile
         .protocol
         .endpoint_for_model(&profile.endpoint, &model);
-    validate_endpoint(&endpoint).map_err(|_| "invalid provider profile endpoint")?;
+    validate_profile_transport(&endpoint, profile.protocol)?;
     Ok(SelectedProfile {
         profile,
         endpoint,
@@ -391,12 +391,11 @@ pub(super) fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static
     {
         return Err("invalid provider profile label");
     }
-    if profile.endpoint.len() > MAX_PROFILE_ENDPOINT_BYTES
-        || profile.endpoint.contains(['?', '#'])
-        || validate_endpoint(&profile.endpoint).is_err()
+    if profile.endpoint.len() > MAX_PROFILE_ENDPOINT_BYTES || profile.endpoint.contains(['?', '#'])
     {
         return Err("invalid provider profile endpoint");
     }
+    validate_profile_transport(&profile.endpoint, profile.protocol)?;
     let expected_reference = format!("profile:{id}:api-key");
     match (
         profile.protocol.has_api_key(),
@@ -407,6 +406,20 @@ pub(super) fn validate_profile(profile: &ProviderProfile) -> Result<(), &'static
         _ => return Err("invalid provider profile credential reference"),
     }
     Ok(())
+}
+
+fn validate_profile_transport(
+    endpoint: &str,
+    protocol: ProfileProtocol,
+) -> Result<(), &'static str> {
+    let uses_key = protocol.has_api_key();
+    validate_profile_endpoint(endpoint, uses_key).map_err(|_| {
+        if uses_key {
+            "invalid provider profile endpoint: API-key profiles require HTTPS"
+        } else {
+            "invalid provider profile endpoint"
+        }
+    })
 }
 
 fn validate_profile_id(id: &str) -> Result<(), &'static str> {
@@ -440,6 +453,45 @@ mod tests {
             endpoint: endpoint.to_owned(),
             credential_ref: Some(format!("profile:{id}:api-key")),
         }
+    }
+
+    #[test]
+    fn api_key_profiles_require_https_when_saved_loaded_or_selected() {
+        let root = TempDir::new();
+        let path = root.path().join("rejentt/provider-profiles.json");
+        for protocol in [
+            ProfileProtocol::OpenAiCompatibleChat,
+            ProfileProtocol::OpenAiResponses,
+            ProfileProtocol::AnthropicMessages,
+            ProfileProtocol::GeminiGenerateContent,
+        ] {
+            let mut profile = compatible_profile("alpha", "http://127.0.0.1:8080/v1");
+            profile.protocol = protocol;
+            assert!(validate_profile(&profile)
+                .unwrap_err()
+                .contains("require HTTPS"));
+            assert!(
+                selected_profile(std::slice::from_ref(&profile), "alpha", "test-model").is_err()
+            );
+            assert!(save_provider_profiles(&path, std::slice::from_ref(&profile)).is_err());
+            assert!(!path.exists());
+            let manually_configured = serde_json::json!({"version": 1, "profiles": [&profile]});
+            write_private_file(
+                &path,
+                &serde_json::to_vec(&manually_configured).unwrap(),
+                "fixture profile",
+            )
+            .unwrap();
+            assert!(load_provider_profiles(&path).is_err());
+            fs::remove_file(&path).unwrap();
+            profile.endpoint = "https://127.0.0.1:8080/v1".into();
+            validate_profile(&profile).unwrap();
+        }
+        let mut local = compatible_profile("alpha", "http://127.0.0.1:11434");
+        local.protocol = ProfileProtocol::OllamaChat;
+        local.credential_ref = None;
+        assert!(validate_profile(&local).is_ok());
+        assert!(selected_profile(&[local], "alpha", "qwen3").is_ok());
     }
 
     #[test]

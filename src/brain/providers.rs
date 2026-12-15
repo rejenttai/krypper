@@ -472,6 +472,16 @@ impl ProviderDecisionSourceRegistry {
         adapter_id: AdapterId,
         config: ProviderSourceConfig,
     ) -> Result<ModelDecisionSource, ProviderDecisionSourceRegistryError> {
+        if let Some(profile) = &config.profile {
+            let uses_key = profile.protocol != DecisionProtocol::OllamaChat;
+            super::validate_profile_endpoint(&profile.endpoint, uses_key).map_err(|_| {
+                ProviderDecisionSourceRegistryError::BuildFailed(if uses_key {
+                    "authenticated provider profile endpoint must use HTTPS"
+                } else {
+                    "invalid provider profile endpoint"
+                })
+            })?;
+        }
         let factory = self.factories.get(&adapter_id).ok_or(
             ProviderDecisionSourceRegistryError::MissingAdapter(adapter_id),
         )?;

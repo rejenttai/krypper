@@ -1218,10 +1218,11 @@ Profiles can use `openai-compatible-chat`, `openai-responses`,
 three hosted endpoint fields are complete request URLs. Gemini uses an API
 base ending at its version path, such as `https://example.invalid/v1beta`; the
 adapter adds the validated model route. Ollama uses its server base, such as
-`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Endpoints must use
-HTTPS or HTTP on a loopback host, and cannot contain userinfo, query strings,
-fragments, or control characters. Proxies are disabled and redirects are not
-followed.
+`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Profiles that send an
+API key require HTTPS, including endpoints on the same machine. Keyless Ollama
+profiles may use HTTPS or HTTP on a loopback host. Endpoints cannot contain
+userinfo, query strings, fragments, or control characters. Proxies are disabled
+and redirects are not followed.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the
