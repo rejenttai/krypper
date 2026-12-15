@@ -28,7 +28,7 @@ use status::show_status;
 use super::config::{load_model_defaults, RoutingMode};
 use super::help::{usage_error, write_setup_help};
 use super::settings::{
-    ensure_shared_credentials_unchanged, load_credentials, load_legacy_credentials,
+    ensure_shared_credentials_unchanged, load_credentials_for_setup, load_legacy_credentials,
     lock_provider_settings, save_credentials, save_credentials_after_approved_migration,
     save_model_configuration, save_nvidia_with_approved_migration, user_settings_paths,
     CredentialStore, CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
@@ -179,7 +179,7 @@ fn configure_with_credentials(
             Ok(defaults) => defaults,
             Err(message) => return usage_error(error, Some("setup"), &message),
         };
-    let mut credentials = match load_credentials(&paths.credentials) {
+    let mut credentials = match load_credentials_for_setup(&paths.credentials) {
         Ok(Some(credentials)) => credentials,
         Ok(None) => CredentialStore::empty(),
         Err(CredentialStoreError::LegacyPlaintext(_)) => {
@@ -246,7 +246,7 @@ fn configure_with_credentials(
         .any(|field| field.name == NVIDIA_NIM_API_KEY);
     let isolated_path = paths.nvidia_nim_credentials();
     let mut isolated = if nvidia_nim {
-        match load_credentials(&isolated_path) {
+        match load_credentials_for_setup(&isolated_path) {
             Ok(store) => store,
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }

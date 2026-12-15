@@ -579,6 +579,8 @@ fn setup_status_redacts_saved_credentials_and_writes_nothing_to_the_workspace() 
     assert_eq!(lockless.status.code(), Some(2), "{}", stderr(&lockless));
     let visible = format!("{}{}", stdout(&lockless), stderr(&lockless));
     assert!(visible.contains("credentials.json.lock"), "{visible}");
+    assert!(visible.contains("run `rejentt setup`"), "{visible}");
+    assert!(visible.contains("approve migration"), "{visible}");
     assert!(!visible.contains(secret), "{visible}");
     assert!(!lock.exists());
     assert_eq!(fs::read(&credentials).unwrap(), before);

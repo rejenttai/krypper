@@ -76,6 +76,7 @@ pub(super) enum CredentialStoreError {
     InvalidJson(PathBuf),
     InvalidValue(PathBuf),
     LegacyPlaintext(PathBuf),
+    MissingBrowseLock(PathBuf),
     UnsupportedVersion(PathBuf),
     InvalidEnvelope(PathBuf),
     MissingVaultKey(PathBuf),
@@ -196,6 +197,11 @@ impl fmt::Display for CredentialStoreError {
             Self::InvalidValue(path) => write!(
                 formatter,
                 "credential store '{}' contains an unsupported or invalid value",
+                path.display()
+            ),
+            Self::MissingBrowseLock(path) => write!(
+                formatter,
+                "credential lock '{}' is missing; run `rejentt setup` in a terminal and approve migration if prompted",
                 path.display()
             ),
             Self::LegacyPlaintext(path) => write!(
@@ -527,6 +533,47 @@ pub(super) fn load_credentials(
     )
 }
 
+/// Interactive setup is a recovery retry, even when the journal unlink is
+/// already visible. Ordinary routing and read-only status do not do this.
+pub(super) fn load_credentials_for_setup(
+    path: &Path,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    let key_store = credential_vault::default_master_key_store();
+    load_credentials_for_setup_using(path, &*key_store, &PrivateCredentialFileWriter)
+}
+
+fn load_credentials_for_setup_using(
+    path: &Path,
+    key_store: &dyn MasterKeyStore,
+    writer: &dyn CredentialFileWriter,
+) -> Result<Option<CredentialStore>, CredentialStoreError> {
+    if !cfg!(unix) {
+        return load_credentials_using(path, key_store, open_private_file, writer);
+    }
+    // A prior removal can leave neither the store nor its journal, but every
+    // transaction also holds a lock in the store directory.
+    if !credential_file_or_journal_exists(path)? {
+        let lock = path.with_file_name(CREDENTIAL_LOCK_FILE);
+        match fs::symlink_metadata(&lock) {
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(cause) => {
+                return Err(CredentialStoreError::io(
+                    SettingsIoAction::Inspect,
+                    &lock,
+                    cause,
+                ));
+            }
+            Ok(_) => {}
+        }
+    }
+    let _lock = CredentialFileLock::acquire(path)?;
+    recover_credential_transaction(path, key_store, open_private_file, writer)?;
+    writer
+        .sync_document_directory(path)
+        .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))?;
+    load_credentials_unlocked(path, key_store, open_private_file)
+}
+
 /// Inspect saved credentials for display only. Do not create or recover a
 /// transaction, even if opening the normal store would do so.
 pub(super) fn load_credentials_for_browse(
@@ -547,8 +594,13 @@ fn load_credentials_for_browse_using(
     // All writers use this same lock, exclusively. Open only an existing
     // private regular file rather than creating the lock or its directory.
     let lock_path = path.with_file_name(CREDENTIAL_LOCK_FILE);
-    let metadata = fs::symlink_metadata(&lock_path)
-        .map_err(|error| CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, error))?;
+    let metadata = fs::symlink_metadata(&lock_path).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            CredentialStoreError::MissingBrowseLock(lock_path.clone())
+        } else {
+            CredentialStoreError::io(SettingsIoAction::Inspect, &lock_path, error)
+        }
+    })?;
     if !metadata.is_file() {
         return Err(CredentialStoreError::NotRegularFile(lock_path));
     }

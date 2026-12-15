@@ -1194,6 +1194,49 @@ fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
         Err(CredentialStoreError::TransactionInterrupted(_))
     ));
     assert_eq!(sync.0.get(), 2);
+    assert!(!credential_journal_path(&path).exists());
+    #[cfg(unix)]
+    {
+        // The journal is no longer visible, but a recovery-only retry must
+        // still verify the cleanup. A failure does not rewrite the store.
+        let before = fs::read(&path).unwrap();
+        let retry = FailRemovalSync(std::cell::Cell::new(1));
+        assert!(matches!(
+            load_credentials_for_setup_using(&path, &keys, &retry),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(retry.0.get(), 2);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            load_credentials_for_setup_using(&path, &keys, &writer)
+                .unwrap()
+                .unwrap()
+                .get("OPENAI_API_KEY"),
+            Some("new-fixture-token")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // An absent document after removal still retries if the lock remains.
+        let absent = directory.path().join("absent").join(CREDENTIALS_FILE);
+        let never_used = FailRemovalSync(std::cell::Cell::new(1));
+        assert!(
+            load_credentials_for_setup_using(&absent, &keys, &never_used)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(never_used.0.get(), 1);
+        assert!(!absent.parent().unwrap().exists());
+        drop(CredentialFileLock::acquire(&absent).unwrap());
+        assert!(matches!(
+            load_credentials_for_setup_using(&absent, &keys, &never_used),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(never_used.0.get(), 2);
+        assert!(load_credentials_for_setup_using(&absent, &keys, &writer)
+            .unwrap()
+            .is_none());
+        assert!(!absent.exists());
+    }
     assert_eq!(keys.key_count(), 1);
     assert_eq!(
         load_credentials_using(&path, &keys, open_private_file, &writer)

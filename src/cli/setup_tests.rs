@@ -1,5 +1,6 @@
 use super::status::write_status;
 use super::*;
+use crate::cli::settings::load_credentials;
 #[cfg(target_os = "linux")]
 use crate::test_support::{lock_environment, RestoreEnvironmentVariable, TempDir};
 use std::fs;
