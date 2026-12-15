@@ -358,13 +358,13 @@ fn scan_crate_root_module_aliases(
     scan.aliases
         .retain(|route| module_route_is_visible(route, 0, &scan.module_visibility));
     for target in &scan.glob_targets {
-        if target.is_empty()
-            || root_route_is_forbidden(target, forbidden_root_modules, &scan.aliases)
-            || scan
-                .aliases
-                .iter()
-                .any(|alias| alias.starts_with(target.as_slice()))
-        {
+        if crate_root_glob_exposes_dependency(
+            target,
+            forbidden_root_modules,
+            &resolved_aliases,
+            &resolved_visible_aliases,
+            &scan.module_visibility,
+        ) {
             scan.violations.push(format!(
                 "{}: crate-root module glob re-exports a forbidden production {} dependency",
                 crate_root.display(),
@@ -1198,6 +1198,23 @@ fn normalize_crate_root_path(path: &[String], module_path: &[String]) -> Option<
         Some(_) => Some(path.to_vec()),
         None => None,
     }
+}
+
+fn crate_root_glob_exposes_dependency(
+    target: &[String],
+    forbidden_root_modules: &[&str],
+    internal_aliases: &HashSet<Vec<String>>,
+    exposed_members: &HashSet<Vec<String>>,
+    module_visibility: &HashMap<Vec<String>, bool>,
+) -> bool {
+    // A glob resolves its target inside the declaring module. An internal alias
+    // can name that target without making the alias itself visible to Harness.
+    target.is_empty()
+        || root_route_is_forbidden(target, forbidden_root_modules, internal_aliases)
+        || exposed_members.iter().any(|alias| {
+            alias.starts_with(target)
+                && module_route_is_visible(alias, target.len(), module_visibility)
+        })
 }
 
 fn root_route_is_forbidden(
@@ -2793,4 +2810,61 @@ fn path_module_children_resolve_beside_the_selected_source() {
     assert_eq!(parent.file_path, selected);
     let resolved = resolve_module(&parent.file_path, &parent.module_dir, &child, false).unwrap();
     assert_eq!(resolved.file_path, intended_child);
+}
+
+#[test]
+fn crate_root_glob_checks_internal_target_but_not_inaccessible_descendants() {
+    let route = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|part| (*part).to_owned())
+            .collect::<Vec<_>>()
+    };
+    let target = route(&["catalog", "source"]);
+    let internal_aliases = HashSet::from([target.clone()]);
+    let exposed = HashSet::new();
+    let scopes = HashMap::new();
+    assert!(crate_root_glob_exposes_dependency(
+        &target,
+        &[],
+        &internal_aliases,
+        &exposed,
+        &scopes
+    ));
+    assert!(!exposed.contains(&target));
+
+    let target = route(&["catalog"]);
+    let hidden = route(&["catalog", "hidden"]);
+    let member = route(&["catalog", "hidden", "Name"]);
+    let exposed = HashSet::from([member]);
+    let scopes = HashMap::from([(hidden.clone(), false)]);
+    assert!(!crate_root_glob_exposes_dependency(
+        &target,
+        &[],
+        &HashSet::new(),
+        &exposed,
+        &scopes
+    ));
+    assert!(crate_root_glob_exposes_dependency(
+        &hidden,
+        &[],
+        &HashSet::new(),
+        &exposed,
+        &scopes
+    ));
+}
+
+#[test]
+fn scanner_checks_protected_token_in_an_inspected_macro() {
+    let boundary = LayerBoundary {
+        forbidden_root_modules: &["reserved_fixture_marker"],
+        ..HARNESS_BOUNDARY
+    };
+    let ordinary = "fn display() { let _ = stringify!(ordinary_fixture_marker); }";
+    let protected = "fn display() { let _ = stringify!(reserved_fixture_marker); }";
+    assert!(scan_layer_source(ordinary, "ordinary fixture", boundary).is_empty());
+    assert_eq!(
+        scan_layer_source(protected, "protected fixture", boundary),
+        ["protected fixture: production Harness macro hides a forbidden application dependency"]
+    );
 }
