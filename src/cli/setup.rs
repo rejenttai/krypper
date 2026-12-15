@@ -1,6 +1,7 @@
 //! Interactive, per-user model and provider configuration.
 
 mod input;
+mod local_models;
 mod modes;
 mod status;
 
@@ -74,6 +75,9 @@ pub(super) fn run(
         [argument] if argument == "--status" => (SetupMode::Status, false),
         [status, json] if status == "--status" && json == "--json" => (SetupMode::Status, true),
         [argument] if argument == "--reset" => (SetupMode::Reset, false),
+        [option, runtime] if option == "--list-local-models" => {
+            return local_models::list(runtime, output, error);
+        }
         _ => return usage_error(error, Some("setup"), "unrecognized or duplicate option"),
     };
 
