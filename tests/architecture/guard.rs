@@ -1,5 +1,5 @@
-#[path = "guard/brain_dependencies.rs"]
-mod brain_dependencies;
+#[path = "guard/dependency_directions.rs"]
+mod dependency_directions;
 
 use proc_macro2::{Ident, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
@@ -450,11 +450,19 @@ pub(super) fn scan_source(source: &str, origin: &str) -> Vec<String> {
 }
 
 pub(super) fn scan_brain_layer_dependencies(root: &Path) -> Vec<String> {
-    brain_dependencies::scan_brain_layer_dependencies(root)
+    dependency_directions::scan_brain_layer_dependencies(root)
 }
 
 pub(super) fn scan_brain_layer_source(source: &str, origin: &str) -> Vec<String> {
-    brain_dependencies::scan_brain_layer_source(source, origin)
+    dependency_directions::scan_brain_layer_source(source, origin)
+}
+
+pub(super) fn scan_harness_layer_dependencies(root: &Path) -> Vec<String> {
+    dependency_directions::scan_harness_layer_dependencies(root)
+}
+
+pub(super) fn scan_harness_layer_source(source: &str, origin: &str) -> Vec<String> {
+    dependency_directions::scan_harness_layer_source(source, origin)
 }
 
 pub(super) fn scan_source_at_depth(source: &str, origin: &str, module_depth: usize) -> Vec<String> {

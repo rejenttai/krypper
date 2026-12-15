@@ -8,44 +8,79 @@ use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 use syn::{Item, Path as RustPath, UseTree};
 
+#[derive(Clone, Copy)]
+pub(super) struct LayerBoundary {
+    pub(super) name: &'static str,
+    pub(super) forbidden_root_modules: &'static [&'static str],
+}
+
+pub(super) const BRAIN_BOUNDARY: LayerBoundary = LayerBoundary {
+    name: "Brain",
+    forbidden_root_modules: &["harness", "agent_loop", "streaming"],
+};
+
+pub(super) const HARNESS_BOUNDARY: LayerBoundary = LayerBoundary {
+    name: "Harness",
+    forbidden_root_modules: &["agent_loop"],
+};
+
 pub(super) fn scan_brain_layer_dependencies(root: &Path) -> Vec<String> {
-    let mut sources = Vec::new();
-    let mut violations = Vec::new();
+    scan_layer_dependencies(root, BRAIN_BOUNDARY)
+}
+
+pub(super) fn scan_harness_layer_dependencies(root: &Path) -> Vec<String> {
+    scan_layer_dependencies(root, HARNESS_BOUNDARY)
+}
+
+fn scan_layer_dependencies(root: &Path, boundary: LayerBoundary) -> Vec<String> {
+    let mut collection = LayerModuleCollection {
+        boundary,
+        visited: HashSet::new(),
+        sources: Vec::new(),
+        violations: Vec::new(),
+    };
     let root_file = if root.is_dir() {
         root.join("mod.rs")
     } else {
         root.to_path_buf()
     };
     let root_module_dir = module_directory(&root_file);
-    collect_brain_module_files(
+    collect_layer_module_files(
         &root_file,
         &root_module_dir,
         false,
         Vec::new(),
-        &mut HashSet::new(),
-        &mut sources,
-        &mut violations,
+        &mut collection,
     );
-    sources.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+    collection
+        .sources
+        .sort_by(|left, right| left.file_path.cmp(&right.file_path));
+    let sources = std::mem::take(&mut collection.sources);
     for source in sources {
-        violations.extend(scan_brain_dependency_file(
+        collection.violations.extend(scan_layer_dependency_file(
             &source.file,
             &source.file_path.display().to_string(),
             source.alias_scopes,
+            collection.boundary,
         ));
     }
-    violations.sort();
-    violations
+    collection.violations.sort();
+    collection.violations
 }
 
-fn collect_brain_module_files(
+struct LayerModuleCollection {
+    boundary: LayerBoundary,
+    visited: HashSet<LayerModuleVisitKey>,
+    sources: Vec<LayerSource>,
+    violations: Vec<String>,
+}
+
+fn collect_layer_module_files(
     file_path: &Path,
     module_dir: &Path,
     inside_inline_module: bool,
-    parent_alias_scopes: BrainAliasScopes,
-    visited: &mut HashSet<BrainModuleVisitKey>,
-    sources: &mut Vec<BrainSource>,
-    violations: &mut Vec<String>,
+    parent_alias_scopes: LayerAliasScopes,
+    collection: &mut LayerModuleCollection,
 ) {
     let normalized_file = file_path
         .canonicalize()
@@ -53,21 +88,22 @@ fn collect_brain_module_files(
     let normalized_module_dir = module_dir
         .canonicalize()
         .unwrap_or_else(|_| module_dir.to_path_buf());
-    let visit_key = BrainModuleVisitKey {
+    let visit_key = LayerModuleVisitKey {
         file_path: normalized_file.clone(),
         module_dir: normalized_module_dir,
         inside_inline_module,
-        parent_alias_scopes: brain_alias_scopes_key(&parent_alias_scopes),
+        parent_alias_scopes: layer_alias_scopes_key(&parent_alias_scopes),
     };
-    if !visited.insert(visit_key) {
+    if !collection.visited.insert(visit_key) {
         return;
     }
     let source = match fs::read_to_string(file_path) {
         Ok(source) => source,
         Err(error) => {
-            violations.push(format!(
-                "{}: unable to read production Brain source: {error}",
-                file_path.display()
+            collection.violations.push(format!(
+                "{}: unable to read production {} source: {error}",
+                file_path.display(),
+                collection.boundary.name
             ));
             return;
         }
@@ -75,41 +111,38 @@ fn collect_brain_module_files(
     let file = match syn::parse_file(&source) {
         Ok(file) => file,
         Err(_) => {
-            violations.push(format!(
-                "{}: unable to parse Brain Rust source",
-                file_path.display()
+            collection.violations.push(format!(
+                "{}: unable to parse {} Rust source",
+                file_path.display(),
+                collection.boundary.name
             ));
             return;
         }
     };
     let mut alias_scopes = parent_alias_scopes;
-    alias_scopes.push(BrainAliasScope::module(brain_import_aliases(&file.items)));
-    sources.push(BrainSource {
+    alias_scopes.push(LayerAliasScope::module(layer_import_aliases(&file.items)));
+    collection.sources.push(LayerSource {
         file_path: file_path.to_path_buf(),
         file: file.clone(),
         alias_scopes: alias_scopes.clone(),
     });
-    collect_brain_module_items(
+    collect_layer_module_items(
         &file.items,
-        &BrainModuleContext {
+        &LayerModuleContext {
             file_path,
             module_dir,
             inside_inline_module,
         },
         &alias_scopes,
-        visited,
-        sources,
-        violations,
+        collection,
     );
 }
 
-fn collect_brain_module_items(
+fn collect_layer_module_items(
     items: &[Item],
-    context: &BrainModuleContext<'_>,
-    alias_scopes: &BrainAliasScopes,
-    visited: &mut HashSet<BrainModuleVisitKey>,
-    sources: &mut Vec<BrainSource>,
-    violations: &mut Vec<String>,
+    context: &LayerModuleContext<'_>,
+    alias_scopes: &LayerAliasScopes,
+    collection: &mut LayerModuleCollection,
 ) {
     for item in items {
         if item_is_test_only(item_attrs(item)) {
@@ -121,18 +154,16 @@ fn collect_brain_module_items(
         if let Some((_, nested)) = &module.content {
             let nested_dir = context.module_dir.join(ident_name(&module.ident));
             let mut nested_alias_scopes = alias_scopes.clone();
-            nested_alias_scopes.push(BrainAliasScope::module(brain_import_aliases(nested)));
-            collect_brain_module_items(
+            nested_alias_scopes.push(LayerAliasScope::module(layer_import_aliases(nested)));
+            collect_layer_module_items(
                 nested,
-                &BrainModuleContext {
+                &LayerModuleContext {
                     file_path: context.file_path,
                     module_dir: &nested_dir,
                     inside_inline_module: true,
                 },
                 &nested_alias_scopes,
-                visited,
-                sources,
-                violations,
+                collection,
             );
         } else if let Some(resolved) = resolve_module(
             context.file_path,
@@ -140,49 +171,48 @@ fn collect_brain_module_items(
             module,
             context.inside_inline_module,
         ) {
-            collect_brain_module_files(
+            collect_layer_module_files(
                 &resolved.file_path,
                 &resolved.module_dir,
                 false,
                 alias_scopes.clone(),
-                visited,
-                sources,
-                violations,
+                collection,
             );
         } else {
-            violations.push(format!(
-                "{}: unable to resolve production Brain module `{}`",
+            collection.violations.push(format!(
+                "{}: unable to resolve production {} module `{}`",
                 context.file_path.display(),
+                collection.boundary.name,
                 module.ident
             ));
         }
     }
 }
 
-struct BrainModuleContext<'a> {
+struct LayerModuleContext<'a> {
     file_path: &'a Path,
     module_dir: &'a Path,
     inside_inline_module: bool,
 }
 
-type BrainImportAliases = std::collections::HashMap<String, Vec<Vec<String>>>;
-type BrainAliasScopes = Vec<BrainAliasScope>;
+type LayerImportAliases = std::collections::HashMap<String, Vec<Vec<String>>>;
+type LayerAliasScopes = Vec<LayerAliasScope>;
 
 #[derive(Clone)]
-struct BrainAliasScope {
-    aliases: BrainImportAliases,
+struct LayerAliasScope {
+    aliases: LayerImportAliases,
     is_module: bool,
 }
 
-impl BrainAliasScope {
-    fn module(aliases: BrainImportAliases) -> Self {
+impl LayerAliasScope {
+    fn module(aliases: LayerImportAliases) -> Self {
         Self {
             aliases,
             is_module: true,
         }
     }
 
-    fn block(aliases: BrainImportAliases) -> Self {
+    fn block(aliases: LayerImportAliases) -> Self {
         Self {
             aliases,
             is_module: false,
@@ -191,20 +221,20 @@ impl BrainAliasScope {
 }
 
 #[derive(Hash, Eq, PartialEq)]
-struct BrainAliasScopeKey {
+struct LayerAliasScopeKey {
     is_module: bool,
     aliases: Vec<(String, Vec<Vec<String>>)>,
 }
 
 #[derive(Hash, Eq, PartialEq)]
-struct BrainModuleVisitKey {
+struct LayerModuleVisitKey {
     file_path: PathBuf,
     module_dir: PathBuf,
     inside_inline_module: bool,
-    parent_alias_scopes: Vec<BrainAliasScopeKey>,
+    parent_alias_scopes: Vec<LayerAliasScopeKey>,
 }
 
-fn brain_alias_scopes_key(scopes: &BrainAliasScopes) -> Vec<BrainAliasScopeKey> {
+fn layer_alias_scopes_key(scopes: &LayerAliasScopes) -> Vec<LayerAliasScopeKey> {
     scopes
         .iter()
         .map(|scope| {
@@ -218,7 +248,7 @@ fn brain_alias_scopes_key(scopes: &BrainAliasScopes) -> Vec<BrainAliasScopeKey> 
                 })
                 .collect::<Vec<_>>();
             aliases.sort_by(|left, right| left.0.cmp(&right.0));
-            BrainAliasScopeKey {
+            LayerAliasScopeKey {
                 is_module: scope.is_module,
                 aliases,
             }
@@ -226,41 +256,55 @@ fn brain_alias_scopes_key(scopes: &BrainAliasScopes) -> Vec<BrainAliasScopeKey> 
         .collect()
 }
 
-struct BrainSource {
+struct LayerSource {
     file_path: PathBuf,
     file: syn::File,
-    alias_scopes: BrainAliasScopes,
+    alias_scopes: LayerAliasScopes,
 }
 
 pub(super) fn scan_brain_layer_source(source: &str, origin: &str) -> Vec<String> {
-    let Ok(file) = syn::parse_file(source) else {
-        return vec![format!("{origin}: unable to parse Brain Rust source")];
-    };
-    let aliases = vec![BrainAliasScope::module(brain_import_aliases(&file.items))];
-    scan_brain_dependency_file(&file, origin, aliases)
+    scan_layer_source(source, origin, BRAIN_BOUNDARY)
 }
 
-fn scan_brain_dependency_file(
+pub(super) fn scan_harness_layer_source(source: &str, origin: &str) -> Vec<String> {
+    scan_layer_source(source, origin, HARNESS_BOUNDARY)
+}
+
+fn scan_layer_source(source: &str, origin: &str, boundary: LayerBoundary) -> Vec<String> {
+    let Ok(file) = syn::parse_file(source) else {
+        return vec![format!(
+            "{origin}: unable to parse {} Rust source",
+            boundary.name
+        )];
+    };
+    let aliases = vec![LayerAliasScope::module(layer_import_aliases(&file.items))];
+    scan_layer_dependency_file(&file, origin, aliases, boundary)
+}
+
+fn scan_layer_dependency_file(
     file: &syn::File,
     origin: &str,
-    alias_scopes: BrainAliasScopes,
+    alias_scopes: LayerAliasScopes,
+    boundary: LayerBoundary,
 ) -> Vec<String> {
-    let mut visitor = BrainDependencyVisitor {
+    let mut visitor = LayerDependencyVisitor {
         origin: origin.to_owned(),
         alias_scopes,
+        boundary,
         violations: Vec::new(),
     };
     visitor.visit_file(file);
     visitor.violations
 }
 
-struct BrainDependencyVisitor {
+struct LayerDependencyVisitor {
     origin: String,
-    alias_scopes: BrainAliasScopes,
+    alias_scopes: LayerAliasScopes,
+    boundary: LayerBoundary,
     violations: Vec<String>,
 }
 
-impl Visit<'_> for BrainDependencyVisitor {
+impl Visit<'_> for LayerDependencyVisitor {
     fn visit_item(&mut self, item: &Item) {
         if item_is_test_only(item_attrs(item)) {
             return;
@@ -269,12 +313,13 @@ impl Visit<'_> for BrainDependencyVisitor {
     }
 
     fn visit_item_use(&mut self, item: &syn::ItemUse) {
-        inspect_brain_use_tree(
+        inspect_layer_use_tree(
             &item.tree,
             &mut Vec::new(),
             &self.origin,
             &self.alias_scopes,
             &mut self.violations,
+            self.boundary,
         );
     }
 
@@ -284,10 +329,14 @@ impl Visit<'_> for BrainDependencyVisitor {
             .iter()
             .map(|segment| ident_name(&segment.ident))
             .collect::<Vec<_>>();
-        if path_resolves_to_forbidden_brain_dependency(&segments, &self.alias_scopes) {
+        if path_resolves_to_forbidden_dependency(
+            &segments,
+            &self.alias_scopes,
+            self.boundary.forbidden_root_modules,
+        ) {
             self.violations.push(format!(
-                "{}: production Brain path imports a forbidden application module",
-                self.origin
+                "{}: production {} path imports a forbidden application module",
+                self.origin, self.boundary.name,
             ));
         }
         syn::visit::visit_path(self, path);
@@ -295,11 +344,15 @@ impl Visit<'_> for BrainDependencyVisitor {
 
     fn visit_macro(&mut self, mac: &syn::Macro) {
         if path_is_ident(&mac.path, "include")
-            || macro_references_forbidden_brain_alias(&mac.tokens, &self.alias_scopes)
+            || macro_references_forbidden_layer_alias(
+                &mac.tokens,
+                &self.alias_scopes,
+                self.boundary.forbidden_root_modules,
+            )
         {
             self.violations.push(format!(
-                "{}: production Brain macro hides a forbidden application dependency",
-                self.origin
+                "{}: production {} macro hides a forbidden application dependency",
+                self.origin, self.boundary.name
             ));
         }
         syn::visit::visit_macro(self, mac);
@@ -311,7 +364,7 @@ impl Visit<'_> for BrainDependencyVisitor {
         }
         if let Some((_, nested)) = &module.content {
             self.alias_scopes
-                .push(BrainAliasScope::module(brain_import_aliases(nested)));
+                .push(LayerAliasScope::module(layer_import_aliases(nested)));
             for item in nested {
                 self.visit_item(item);
             }
@@ -321,7 +374,7 @@ impl Visit<'_> for BrainDependencyVisitor {
 
     fn visit_block(&mut self, block: &syn::Block) {
         self.alias_scopes
-            .push(BrainAliasScope::block(brain_block_import_aliases(
+            .push(LayerAliasScope::block(layer_block_import_aliases(
                 &block.stmts,
             )));
         syn::visit::visit_block(self, block);
@@ -329,9 +382,10 @@ impl Visit<'_> for BrainDependencyVisitor {
     }
 }
 
-fn macro_references_forbidden_brain_alias(
+fn macro_references_forbidden_layer_alias(
     tokens: &TokenStream,
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
 ) -> bool {
     fn collect_paths(tokens: &TokenStream, paths: &mut Vec<(Vec<String>, bool)>) {
         let tokens = tokens.clone().into_iter().collect::<Vec<_>>();
@@ -376,70 +430,97 @@ fn macro_references_forbidden_brain_alias(
     let mut paths = Vec::new();
     collect_paths(tokens, &mut paths);
     paths.into_iter().any(|(path, is_glob)| {
-        path_resolves_to_forbidden_brain_dependency(&path, alias_scopes)
-            || (is_glob && path_resolves_to_forbidden_brain_module(&path, alias_scopes))
+        path_resolves_to_forbidden_dependency(&path, alias_scopes, forbidden_root_modules)
+            || (is_glob
+                && path_resolves_to_forbidden_module(&path, alias_scopes, forbidden_root_modules))
     })
 }
 
-fn inspect_brain_use_tree(
+fn inspect_layer_use_tree(
     tree: &UseTree,
     prefix: &mut Vec<String>,
     origin: &str,
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
     violations: &mut Vec<String>,
+    boundary: LayerBoundary,
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(ident_name(&path.ident));
-            inspect_brain_use_tree(&path.tree, prefix, origin, alias_scopes, violations);
+            inspect_layer_use_tree(
+                &path.tree,
+                prefix,
+                origin,
+                alias_scopes,
+                violations,
+                boundary,
+            );
             prefix.pop();
         }
         UseTree::Name(name) => {
             prefix.push(ident_name(&name.ident));
-            if path_resolves_to_forbidden_brain_dependency(prefix, alias_scopes) {
+            if path_resolves_to_forbidden_dependency(
+                prefix,
+                alias_scopes,
+                boundary.forbidden_root_modules,
+            ) {
                 violations.push(format!(
-                    "{origin}: production Brain import uses a forbidden application module"
+                    "{origin}: production {} import uses a forbidden application module",
+                    boundary.name
                 ));
             }
             prefix.pop();
         }
         UseTree::Rename(rename) => {
             prefix.push(ident_name(&rename.ident));
-            if path_resolves_to_forbidden_brain_dependency(prefix, alias_scopes) {
+            if path_resolves_to_forbidden_dependency(
+                prefix,
+                alias_scopes,
+                boundary.forbidden_root_modules,
+            ) {
                 violations.push(format!(
-                    "{origin}: production Brain import uses a forbidden application module"
+                    "{origin}: production {} import uses a forbidden application module",
+                    boundary.name
                 ));
             }
             prefix.pop();
         }
         UseTree::Glob(_) => {
-            if path_resolves_to_forbidden_brain_dependency(prefix, alias_scopes)
-                || path_resolves_to_forbidden_brain_module(prefix, alias_scopes)
-            {
+            if path_resolves_to_forbidden_dependency(
+                prefix,
+                alias_scopes,
+                boundary.forbidden_root_modules,
+            ) || path_resolves_to_forbidden_module(
+                prefix,
+                alias_scopes,
+                boundary.forbidden_root_modules,
+            ) {
                 violations.push(format!(
-                    "{origin}: production Brain glob import uses a forbidden application module"
+                    "{origin}: production {} glob import uses a forbidden application module",
+                    boundary.name
                 ));
             }
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                inspect_brain_use_tree(item, prefix, origin, alias_scopes, violations);
+                inspect_layer_use_tree(item, prefix, origin, alias_scopes, violations, boundary);
             }
         }
     }
 }
 
-fn path_contains_forbidden_brain_dependency(
+fn path_contains_forbidden_dependency(
     segments: &[String],
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
 ) -> bool {
     if matches!(
         segments.first().map(String::as_str),
         Some("crate" | "$crate")
     ) {
-        return segments.get(1).is_some_and(|segment| {
-            segment == "harness" || segment == "agent_loop" || segment == "streaming"
-        });
+        return segments
+            .get(1)
+            .is_some_and(|segment| forbidden_root_modules.contains(&segment.as_str()));
     }
     let mut module_depth = alias_scopes.iter().filter(|scope| scope.is_module).count();
     let mut index = match segments.first().map(String::as_str) {
@@ -458,26 +539,26 @@ fn path_contains_forbidden_brain_dependency(
         index += 1;
     }
     module_depth == 0
-        && segments.get(index).is_some_and(|segment| {
-            segment == "harness" || segment == "agent_loop" || segment == "streaming"
-        })
+        && segments
+            .get(index)
+            .is_some_and(|segment| forbidden_root_modules.contains(&segment.as_str()))
 }
 
-fn brain_import_aliases(items: &[Item]) -> BrainImportAliases {
-    let mut aliases = BrainImportAliases::default();
+fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
+    let mut aliases = LayerImportAliases::default();
     for item in items {
         if item_is_test_only(item_attrs(item)) {
             continue;
         }
         if let Item::Use(item_use) = item {
-            collect_brain_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
+            collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
         }
     }
     aliases
 }
 
-fn brain_block_import_aliases(statements: &[syn::Stmt]) -> BrainImportAliases {
-    let mut aliases = BrainImportAliases::default();
+fn layer_block_import_aliases(statements: &[syn::Stmt]) -> LayerImportAliases {
+    let mut aliases = LayerImportAliases::default();
     for statement in statements {
         let syn::Stmt::Item(item) = statement else {
             continue;
@@ -486,21 +567,21 @@ fn brain_block_import_aliases(statements: &[syn::Stmt]) -> BrainImportAliases {
             continue;
         }
         if let Item::Use(item_use) = item {
-            collect_brain_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
+            collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
         }
     }
     aliases
 }
 
-fn collect_brain_import_aliases(
+fn collect_layer_import_aliases(
     tree: &UseTree,
     prefix: &mut Vec<String>,
-    aliases: &mut BrainImportAliases,
+    aliases: &mut LayerImportAliases,
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(ident_name(&path.ident));
-            collect_brain_import_aliases(&path.tree, prefix, aliases);
+            collect_layer_import_aliases(&path.tree, prefix, aliases);
             prefix.pop();
         }
         UseTree::Name(name) => {
@@ -523,22 +604,24 @@ fn collect_brain_import_aliases(
         UseTree::Glob(_) => {}
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_brain_import_aliases(item, prefix, aliases);
+                collect_layer_import_aliases(item, prefix, aliases);
             }
         }
     }
 }
 
-fn path_resolves_to_forbidden_brain_dependency(
+fn path_resolves_to_forbidden_dependency(
     segments: &[String],
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
 ) -> bool {
     fn resolve(
         segments: &[String],
-        alias_scopes: &BrainAliasScopes,
+        alias_scopes: &LayerAliasScopes,
+        forbidden_root_modules: &[&str],
         seen: &mut HashSet<(usize, String)>,
     ) -> bool {
-        if path_contains_forbidden_brain_dependency(segments, alias_scopes) {
+        if path_contains_forbidden_dependency(segments, alias_scopes, forbidden_root_modules) {
             return true;
         }
         let Some((alias_index, scope_index)) = alias_binding_location(segments, alias_scopes)
@@ -556,25 +639,37 @@ fn path_resolves_to_forbidden_brain_dependency(
         let found = targets.iter().any(|target| {
             let mut expanded = target.clone();
             expanded.extend_from_slice(&segments[alias_index + 1..]);
-            resolve(&expanded, alias_scopes, &mut seen.clone())
+            resolve(
+                &expanded,
+                alias_scopes,
+                forbidden_root_modules,
+                &mut seen.clone(),
+            )
         });
         seen.remove(&key);
         found
     }
 
-    resolve(segments, alias_scopes, &mut HashSet::new())
+    resolve(
+        segments,
+        alias_scopes,
+        forbidden_root_modules,
+        &mut HashSet::new(),
+    )
 }
 
-fn path_resolves_to_forbidden_brain_module(
+fn path_resolves_to_forbidden_module(
     segments: &[String],
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
+    forbidden_root_modules: &[&str],
 ) -> bool {
     fn resolve(
         segments: &[String],
-        alias_scopes: &BrainAliasScopes,
+        alias_scopes: &LayerAliasScopes,
+        forbidden_root_modules: &[&str],
         seen: &mut HashSet<(usize, String)>,
     ) -> bool {
-        if path_contains_forbidden_brain_dependency(segments, alias_scopes) {
+        if path_contains_forbidden_dependency(segments, alias_scopes, forbidden_root_modules) {
             return true;
         }
         let Some((alias_index, scope_index)) = alias_binding_location(segments, alias_scopes)
@@ -592,18 +687,28 @@ fn path_resolves_to_forbidden_brain_module(
         let found = targets.iter().any(|target| {
             let mut expanded = target.clone();
             expanded.extend_from_slice(&segments[alias_index + 1..]);
-            resolve(&expanded, alias_scopes, &mut seen.clone())
+            resolve(
+                &expanded,
+                alias_scopes,
+                forbidden_root_modules,
+                &mut seen.clone(),
+            )
         });
         seen.remove(&key);
         found
     }
 
-    resolve(segments, alias_scopes, &mut HashSet::new())
+    resolve(
+        segments,
+        alias_scopes,
+        forbidden_root_modules,
+        &mut HashSet::new(),
+    )
 }
 
 fn alias_binding_location(
     segments: &[String],
-    alias_scopes: &BrainAliasScopes,
+    alias_scopes: &LayerAliasScopes,
 ) -> Option<(usize, usize)> {
     let qualifier_count = segments
         .iter()
