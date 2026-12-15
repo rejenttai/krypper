@@ -168,7 +168,11 @@ before correction; continuing after a correction saves the post-correction
 boundary and leaves the allowance used. Checkpoints do not retain the mode,
 check list, or previous observations, so callers repeat them and establish
 fresh evidence on resume.
-Moving more CLI orchestration remains part of the staged direction below.
+The private [`task/runner.rs`](src/cli/task/runner.rs) module now owns task
+option resolution, session setup, turn dispatch, and outcome reporting for the
+standalone CLI and pinned frontend paths. `src/cli/task.rs` retains their host
+wrappers and shared task helpers; further orchestration extraction remains
+staged and evidence-driven.
 
 ## Decision failure reporting
 
