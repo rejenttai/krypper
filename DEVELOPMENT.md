@@ -10,8 +10,10 @@ decision-source boundary in `src/brain/` is implemented; broader **Core** and
 Process access is enforced by registered Tools and TaskSession profiles. The
 Linux CLI also supports a separately confirmed Full Access direct-argv action,
 which runs with the host user's environment, filesystem and network, without a
-Rejentt sandbox, workspace boundary or egress restriction. Generic
-model-selected shell execution remains absent. See the
+Rejentt sandbox, workspace boundary or egress restriction. Rejentt does not
+implicitly invoke a shell or parse a shell command string. A shell can still
+be selected explicitly in this host-confirmed mode; direct argv is not a
+restriction on the capabilities of the approved process. See the
 [process-execution safety record](docs/process-execution-safety.md) and
 [profile contract](docs/offline-cargo-profile.md) for the implemented boundaries.
 
