@@ -1086,13 +1086,214 @@ fn next_load_recovers_a_committed_file_after_sync_uncertainty() {
         error,
         CredentialStoreError::TransactionInterrupted(_)
     ));
-    assert!(credential_journal_path(&path).exists());
+    assert_written_journal_version(&path);
     let loaded = load_credentials_using(&path, &key_store, open_private_file, &private_writer)
         .unwrap()
         .unwrap();
     assert_eq!(loaded.get("OPENAI_API_KEY"), Some("interrupted-rotation"));
     assert!(!credential_journal_path(&path).exists());
     assert_eq!(key_store.key_count(), 1);
+}
+
+#[test]
+fn credential_recovery_retains_keys_until_directory_sync_succeeds() {
+    struct UnavailableDirectorySync;
+    impl CredentialFileWriter for UnavailableDirectorySync {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_document(path, bytes)
+        }
+        fn sync_document_directory(&self, _path: &Path) -> io::Result<()> {
+            Err(io::Error::other("synthetic sync failure"))
+        }
+    }
+
+    let directory = TempDir::new();
+    let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let mut store = credentials_with_secret("first-fixture-token");
+    store.insert("ANTHROPIC_API_KEY", "untouched-fixture-token".to_owned());
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    store.remove("OPENAI_API_KEY");
+    assert!(save_credentials_using(
+        &path,
+        &mut store,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+    assert_eq!(keys.key_count(), 2);
+    let result =
+        recover_credential_transaction(&path, &keys, open_private_file, &UnavailableDirectorySync);
+    assert!(matches!(
+        result,
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(keys.key_count(), 2);
+    assert!(credential_journal_path(&path).exists());
+
+    let loaded = load_credentials_using(&path, &keys, open_private_file, &writer)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        loaded.get("ANTHROPIC_API_KEY"),
+        Some("untouched-fixture-token")
+    );
+    assert!(loaded.get("OPENAI_API_KEY").is_none());
+    assert_eq!(keys.key_count(), 1);
+    assert!(!credential_journal_path(&path).exists());
+}
+
+#[test]
+fn credential_recovery_does_not_report_success_before_journal_removal_sync() {
+    struct FailRemovalSync(std::cell::Cell<usize>);
+    impl CredentialFileWriter for FailRemovalSync {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+
+        fn write_document(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_document(path, bytes)
+        }
+
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let count = self.0.get() + 1;
+            self.0.set(count);
+            assert_eq!(credential_journal_path(path).exists(), count == 1);
+            if count == 2 {
+                return Err(io::Error::other("synthetic journal removal sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+
+    let directory = TempDir::new();
+    let path = directory.path().join("rejentt").join(CREDENTIALS_FILE);
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let mut store = credentials_with_secret("old-fixture-token");
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    store.insert("OPENAI_API_KEY", "new-fixture-token".to_owned());
+    assert!(save_credentials_using(
+        &path,
+        &mut store,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+
+    let sync = FailRemovalSync(std::cell::Cell::new(0));
+    let result = recover_credential_transaction(&path, &keys, open_private_file, &sync);
+    assert!(matches!(
+        result,
+        Err(CredentialStoreError::TransactionInterrupted(_))
+    ));
+    assert_eq!(sync.0.get(), 2);
+    assert!(!credential_journal_path(&path).exists());
+    #[cfg(unix)]
+    {
+        // The journal is no longer visible, but a recovery-only retry must
+        // still verify the cleanup. A failure does not rewrite the store.
+        let before = fs::read(&path).unwrap();
+        let retry = FailRemovalSync(std::cell::Cell::new(1));
+        assert!(matches!(
+            load_credentials_for_setup_using(&path, &keys, &retry),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(retry.0.get(), 2);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(
+            load_credentials_for_setup_using(&path, &keys, &writer)
+                .unwrap()
+                .unwrap()
+                .get("OPENAI_API_KEY"),
+            Some("new-fixture-token")
+        );
+        assert_eq!(fs::read(&path).unwrap(), before);
+
+        // An absent document after removal still retries if the lock remains.
+        let absent = directory.path().join("absent").join(CREDENTIALS_FILE);
+        let never_used = FailRemovalSync(std::cell::Cell::new(1));
+        assert!(
+            load_credentials_for_setup_using(&absent, &keys, &never_used)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(never_used.0.get(), 1);
+        assert!(!absent.parent().unwrap().exists());
+        drop(CredentialFileLock::acquire(&absent).unwrap());
+        assert!(matches!(
+            load_credentials_for_setup_using(&absent, &keys, &never_used),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(never_used.0.get(), 2);
+        assert!(load_credentials_for_setup_using(&absent, &keys, &writer)
+            .unwrap()
+            .is_none());
+        assert!(!absent.exists());
+    }
+    assert_eq!(keys.key_count(), 1);
+    assert_eq!(
+        load_credentials_using(&path, &keys, open_private_file, &writer)
+            .unwrap()
+            .unwrap()
+            .get("OPENAI_API_KEY"),
+        Some("new-fixture-token")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_retries_sync_of_an_already_absent_isolated_store_under_its_lock() {
+    struct RetrySync {
+        calls: std::cell::Cell<usize>,
+        fail: bool,
+    }
+    impl CredentialFileWriter for RetrySync {
+        fn write_document(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("reset must not write an absent credential document")
+        }
+        fn write_journal(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("reset must not write a journal for an already absent credential document")
+        }
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let lock = open_private_file(&path.with_file_name(CREDENTIAL_LOCK_FILE))?;
+            let error = FileExt::try_lock_exclusive(&lock).unwrap_err();
+            assert_eq!(
+                error.raw_os_error(),
+                fs2::lock_contended_error().raw_os_error()
+            );
+            self.calls.set(self.calls.get() + 1);
+            if self.fail {
+                return Err(io::Error::other("synthetic reset cleanup sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+    let dir = TempDir::new();
+    let isolated = dir.path().join("nvidia-nim").join(CREDENTIALS_FILE);
+    drop(CredentialFileLock::acquire(&isolated).unwrap());
+    let keys = TestKeyStore::default();
+    let mut sync = RetrySync {
+        calls: std::cell::Cell::new(0),
+        fail: true,
+    };
+    assert!(matches!(
+        remove_credentials_using(&isolated, &keys, &sync),
+        Err(CredentialStoreError::TransactionInterrupted(path)) if path == isolated
+    ));
+    assert_eq!(sync.calls.get(), 1);
+    sync.fail = false;
+    remove_credentials_using(&isolated, &keys, &sync).unwrap();
+    assert_eq!(sync.calls.get(), 2);
+    assert!(!isolated.exists());
+    assert!(!credential_journal_path(&isolated).exists());
+    assert_eq!(keys.key_count(), 0);
 }
 
 #[cfg(unix)]
@@ -1497,6 +1698,41 @@ fn nvidia_reset_reports_unusable_serialization_lock_without_changes() {
 }
 
 #[test]
+fn reset_stops_before_removing_settings_if_confirmation_generation_cannot_advance() {
+    let directory = TempDir::new();
+    let root = directory.path().join("rejentt");
+    let paths = UserSettingsPaths {
+        model: root.join("config.toml"),
+        credentials: root.join(CREDENTIALS_FILE),
+        permission_mode: root.join(PERMISSION_MODE_FILE),
+        provider_profiles: root.join(PROVIDER_PROFILES_FILE),
+        model_evidence: root.join(MODEL_EVIDENCE_FILE),
+        model_evidence_key: root.join(MODEL_EVIDENCE_KEY_FILE),
+        offline_process: root.join(OFFLINE_PROCESS_FILE),
+    };
+    save_credentials(
+        &paths.credentials,
+        &mut credentials_with_secret("synthetic-guarded-reset"),
+    )
+    .unwrap();
+    let isolated = paths.nvidia_nim_credentials();
+    let mut isolated_values = CredentialStore::empty();
+    isolated_values.insert(NVIDIA_NIM_API_KEY, "synthetic-isolated-reset".to_owned());
+    save_credentials(&isolated, &mut isolated_values).unwrap();
+    fs::write(&paths.model, b"synthetic-defaults").unwrap();
+    let marker = root.join(PROVIDER_PROFILE_EPOCH_FILE);
+    fs::create_dir(&marker).unwrap();
+    fs::create_dir(root.join(PROVIDER_PROFILE_RECOVERY_EPOCH_FILE)).unwrap();
+
+    let error = remove_settings(&paths).unwrap_err();
+    assert!(matches!(error, SettingsResetError::Multiple(_, _)));
+    assert!(error.to_string().contains("reset stopped before deleting"));
+    assert!(load_credentials(&paths.credentials).unwrap().is_some());
+    assert!(load_credentials(&isolated).unwrap().is_some());
+    assert_eq!(fs::read(&paths.model).unwrap(), b"synthetic-defaults");
+}
+
+#[test]
 fn nvidia_reset_waits_for_the_first_credential_writer() {
     use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
     use std::thread;
@@ -1733,4 +1969,509 @@ fn credential_browse_does_not_create_settings_or_recover_an_interrupted_write() 
         .unwrap();
     assert_eq!(saved.get("OPENAI_API_KEY"), Some("synthetic-browse-test"));
     assert_eq!(fs::read(&path).unwrap(), original_document);
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_directory_sync_retries_visible_nested_ancestors_after_a_parent_failure() {
+    let root = TempDir::new();
+    let config_root = root.path().join("fresh-home").join(".config");
+    let directory = config_root.join("rejentt");
+    let paths = UserSettingsPaths {
+        model: directory.join("config.toml"),
+        credentials: directory.join("credentials.json"),
+        permission_mode: directory.join("permission-mode"),
+        provider_profiles: directory.join("provider-profiles.json"),
+        model_evidence: directory.join("model-evidence.json"),
+        model_evidence_key: directory.join("model-evidence.key"),
+        offline_process: directory.join("offline-process.json"),
+    };
+    assert!(!config_root.parent().unwrap().exists());
+    let lock = lock_provider_settings(&paths).unwrap();
+    let resolved = directory.canonicalize().unwrap();
+    let expected: Vec<_> = resolved.ancestors().skip(1).map(Path::to_owned).collect();
+    assert!(expected[0].ends_with(".config"));
+    assert!(expected[1].ends_with("fresh-home"));
+    let mut attempted = Vec::new();
+    let error = sync_provider_settings_entry_using(&paths, |parent| {
+        attempted.push(parent.to_owned());
+        if parent == expected[1] {
+            return Err(io::Error::other("synthetic home sync failure"));
+        }
+        Ok(())
+    })
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Other);
+    assert_eq!(attempted, expected[..2]);
+
+    attempted.clear();
+    sync_provider_settings_entry_using(&paths, |parent| {
+        attempted.push(parent.to_owned());
+        Ok(())
+    })
+    .unwrap();
+    assert!(attempted.starts_with(&expected[..2]));
+    assert!(expected.starts_with(&attempted));
+    assert!(!paths.model.exists());
+    assert!(!paths.credentials.exists());
+    assert!(!paths.provider_profiles.exists());
+    drop(lock);
+}
+
+#[cfg(unix)]
+#[test]
+fn provider_settings_save_does_not_read_a_search_only_ancestor() {
+    use std::os::unix::fs::PermissionsExt;
+    // An elevated runner cannot exercise this denial.
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let root = TempDir::new();
+    let boundary = root.path().join("traverse");
+    let directory = boundary.join("config").join("rejentt");
+    fs::create_dir_all(&directory).unwrap();
+    let paths = UserSettingsPaths {
+        model: directory.join("config.toml"),
+        credentials: directory.join("credentials.json"),
+        permission_mode: directory.join("permission-mode"),
+        provider_profiles: directory.join("provider-profiles.json"),
+        model_evidence: directory.join("model-evidence.json"),
+        model_evidence_key: directory.join("model-evidence.key"),
+        offline_process: directory.join("offline-process.json"),
+    };
+    fs::set_permissions(&boundary, fs::Permissions::from_mode(0o111)).unwrap();
+    let result = (|| -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            File::open(&boundary).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        let _guard = lock_provider_settings(&paths)?;
+        sync_provider_settings_entry(&paths)?;
+        save_model_defaults(&paths.model, "ollama", "qwen2.5-coder:7b")?;
+        assert!(fs::read_to_string(&paths.model)?.contains("qwen2.5-coder:7b"));
+        Ok(())
+    })();
+    fs::set_permissions(&boundary, fs::Permissions::from_mode(0o700)).unwrap();
+    result.unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn reset_cleanup_retries_settings_sync_after_unlinks_are_visible() {
+    let root = TempDir::new();
+    let model = root.path().join("config.toml");
+    let paths = UserSettingsPaths {
+        credentials: model.with_file_name("credentials.json"),
+        permission_mode: model.with_file_name("permission-mode"),
+        provider_profiles: model.with_file_name("provider-profiles.json"),
+        model_evidence: model.with_file_name("model-evidence.json"),
+        model_evidence_key: model.with_file_name("model-evidence.key"),
+        offline_process: model.with_file_name("offline-process.json"),
+        model,
+    };
+    let _guard = lock_provider_settings(&paths).unwrap();
+    advance_provider_profile_epoch(&paths).unwrap();
+    let epoch = provider_profile_epoch(&paths).unwrap();
+    fs::write(&paths.model, b"test defaults").unwrap();
+    fs::write(&paths.provider_profiles, b"test profiles").unwrap();
+    let mut attempts = 0;
+    for fail in [true, false] {
+        let outcome = remove_noncredential_settings(&paths, |file| {
+            attempts += 1;
+            assert_eq!(file, paths.model);
+            assert!(!paths.model.exists() && !paths.provider_profiles.exists());
+            assert_eq!(provider_profile_epoch(&paths).unwrap(), epoch);
+            if fail {
+                return Err(io::Error::other(
+                    "synthetic post-removal directory sync failure",
+                ));
+            }
+            sync_provider_profile_directory(file)
+        });
+        if fail {
+            assert!(matches!(outcome, Err(SettingsResetError::CleanupSync(_))));
+        } else {
+            outcome.unwrap();
+        }
+    }
+    assert_eq!(attempts, 2);
+}
+
+fn assert_written_journal_version(path: &Path) {
+    let journal: serde_json::Value =
+        serde_json::from_slice(&fs::read(credential_journal_path(path)).unwrap()).unwrap();
+    assert_eq!(journal["version"], if cfg!(unix) { 2 } else { 1 });
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_recovery_does_not_apply_a_different_pending_transaction() {
+    let root = TempDir::new();
+    let path = root.path().join("config").join(CREDENTIALS_FILE);
+    let write_fixture = |old: Option<&str>| {
+        let journal =
+            serde_json::json!({"version":2,"old_key_reference":old,"new_key_reference":null});
+        write_private_file(
+            &credential_journal_path(&path),
+            &serde_json::to_vec(&journal).unwrap(),
+            "fixture journal",
+        )
+        .unwrap();
+    };
+    drop(CredentialFileLock::acquire(&path).unwrap());
+    write_fixture(None);
+    let approved = credential_recovery_checkpoint(&path).unwrap();
+    write_fixture(Some("11111111-1111-4111-8111-111111111111"));
+    let journal_path = credential_journal_path(&path);
+    let other = fs::read(&journal_path).unwrap();
+    assert!(matches!(
+        recover_confirmed_credentials(&path, approved, false),
+        Err(CredentialStoreError::StaleStore(_))
+    ));
+    assert_eq!(fs::read(&journal_path).unwrap(), other);
+    assert!(!path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn last_key_removal_and_reset_write_the_durable_journal_version() {
+    struct UnsyncedDirectory;
+    impl CredentialFileWriter for UnsyncedDirectory {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, _path: &Path, _bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("last-key removal must not write a replacement document")
+        }
+        fn sync_document_directory(&self, _: &Path) -> io::Result<()> {
+            Err(io::Error::other("synthetic durability failure"))
+        }
+    }
+    let root = TempDir::new();
+    let model = root.path().join("config.toml");
+    let paths = UserSettingsPaths {
+        credentials: model.with_file_name(CREDENTIALS_FILE),
+        permission_mode: model.with_file_name(PERMISSION_MODE_FILE),
+        provider_profiles: model.with_file_name(PROVIDER_PROFILES_FILE),
+        model_evidence: model.with_file_name(MODEL_EVIDENCE_FILE),
+        model_evidence_key: model.with_file_name(MODEL_EVIDENCE_KEY_FILE),
+        offline_process: model.with_file_name(OFFLINE_PROCESS_FILE),
+        model,
+    };
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    let path = &paths.credentials;
+    for reset in [false, true] {
+        let mut store = credentials_with_secret("fixture-last-key");
+        save_credentials_using(path, &mut store, &keys, &writer, false).unwrap();
+        if reset {
+            assert!(matches!(
+                remove_settings_using(&paths, |candidate| {
+                    let writer: &dyn CredentialFileWriter = if candidate == path {
+                        &UnsyncedDirectory
+                    } else {
+                        &writer
+                    };
+                    remove_credentials_using(candidate, &keys, writer)
+                }),
+                Err(SettingsResetError::Credentials(
+                    CredentialStoreError::TransactionInterrupted(_)
+                ))
+            ));
+        } else {
+            store.remove("OPENAI_API_KEY");
+            assert!(matches!(
+                save_credentials_using(path, &mut store, &keys, &UnsyncedDirectory, false),
+                Err(CredentialStoreError::TransactionInterrupted(_))
+            ));
+        }
+        assert_written_journal_version(path);
+        assert!(
+            load_credentials_using(path, &keys, open_private_file, &writer)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(keys.key_count(), 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_confirmation_rejects_a_replaced_identical_journal() {
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let pending = credential_journal_path(&path);
+    let bytes = br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#;
+    write_private_file(&pending, bytes, "fixture journal").unwrap();
+    let expected = credential_recovery_checkpoint(&path).unwrap();
+    write_private_file(&pending, bytes, "replacement fixture journal").unwrap();
+    assert!(matches!(
+        recover_confirmed_credentials(&path, expected, false),
+        Err(CredentialStoreError::StaleStore(_))
+    ));
+    assert_eq!(fs::read(pending).unwrap(), bytes);
+}
+
+#[cfg(unix)]
+#[test]
+fn confirmed_key_write_does_not_recover_a_later_pending_change() {
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let mut store = credentials_with_secret("synthetic-confirmed");
+    let keys = TestKeyStore::default();
+    let writer = PrivateCredentialFileWriter;
+    save_credentials_using(&path, &mut store, &keys, &writer, false).unwrap();
+    let mut later = load_credentials_using(&path, &keys, open_private_file, &writer)
+        .unwrap()
+        .unwrap();
+    later.insert("ANTHROPIC_API_KEY", "synthetic-later".into());
+    assert!(save_credentials_using(
+        &path,
+        &mut later,
+        &keys,
+        &CommitThenReportSyncFailure,
+        false
+    )
+    .is_err());
+    let pending = credential_journal_path(&path);
+    let journal = fs::read(&pending).unwrap();
+    let document = fs::read(&path).unwrap();
+    for remove in [false, true] {
+        if remove {
+            store.remove("OPENAI_API_KEY");
+        } else {
+            store.insert("OPENAI_API_KEY", "synthetic-replacement".into());
+        }
+        assert!(matches!(
+            save_credentials_with_precommit(
+                &path,
+                &mut store,
+                &keys,
+                &writer,
+                CredentialWriteMode::Direct,
+                || panic!("a newly pending transaction cannot authorize a new write"),
+            ),
+            Err(CredentialStoreError::TransactionInterrupted(_))
+        ));
+        assert_eq!(keys.key_count(), 2);
+        assert_eq!(fs::read(&pending).unwrap(), journal);
+        assert_eq!(fs::read(&path).unwrap(), document);
+    }
+}
+
+#[test]
+fn key_store_failure_distinguishes_rolled_back_and_interrupted_writes() {
+    struct RejectStore;
+    impl MasterKeyStore for RejectStore {
+        fn store(&self, _: &str, _: &[u8]) -> Result<(), VaultError> {
+            Err(VaultError::Unavailable)
+        }
+        fn retrieve(&self, _: &str) -> Result<SecretBytes, VaultError> {
+            Err(VaultError::MissingKey)
+        }
+        fn delete(&self, _: &str) -> Result<(), VaultError> {
+            Ok(())
+        }
+    }
+
+    struct RollbackWriter {
+        fail_sync: bool,
+    }
+    impl CredentialFileWriter for RollbackWriter {
+        fn write_journal(&self, path: &Path, bytes: &[u8]) -> Result<(), PrivateFileWriteError> {
+            PrivateCredentialFileWriter.write_journal(path, bytes)
+        }
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("a failed vault store must not publish the document")
+        }
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            if self.fail_sync {
+                Err(io::Error::other("synthetic rollback sync failure"))
+            } else {
+                PrivateCredentialFileWriter.sync_document_directory(path)
+            }
+        }
+    }
+
+    let root = TempDir::new();
+    for fail_sync in [false, true] {
+        let path = root
+            .path()
+            .join(if fail_sync {
+                "interrupted"
+            } else {
+                "rolled-back"
+            })
+            .join(CREDENTIALS_FILE);
+        let mut store = credentials_with_secret("synthetic-key");
+        let result = save_credentials_with_precommit(
+            &path,
+            &mut store,
+            &RejectStore,
+            &RollbackWriter { fail_sync },
+            CredentialWriteMode::Direct,
+            || Ok(()),
+        );
+        if fail_sync {
+            assert!(
+                matches!(result, Err(CredentialStoreError::TransactionInterrupted(cause)) if cause == path)
+            );
+        } else {
+            assert!(matches!(
+                result,
+                Err(CredentialStoreError::VaultUnavailable)
+            ));
+        }
+        assert_eq!(credential_journal_path(&path).exists(), fail_sync);
+        assert!(!path.exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn settings_recovery_syncs_only_until_the_credential_result_is_durable() {
+    struct BoundedSync {
+        successful_calls: usize,
+        calls: std::cell::Cell<usize>,
+    }
+
+    impl CredentialFileWriter for BoundedSync {
+        fn write_journal(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("recovery must not write another journal")
+        }
+
+        fn write_document(&self, _: &Path, _: &[u8]) -> Result<(), PrivateFileWriteError> {
+            panic!("recovery must not rewrite the active credential document")
+        }
+
+        fn sync_document_directory(&self, path: &Path) -> io::Result<()> {
+            let calls = self.calls.get() + 1;
+            self.calls.set(calls);
+            if calls > self.successful_calls {
+                return Err(io::Error::other("synthetic directory sync failure"));
+            }
+            PrivateCredentialFileWriter.sync_document_directory(path)
+        }
+    }
+
+    let root = TempDir::new();
+    let keys = TestKeyStore::default();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let journal = credential_journal_path(&path);
+    let legacy = br#"{"OPENAI_API_KEY":"synthetic-legacy-key"}"#;
+    write_private_file(&path, legacy, "fixture legacy document").unwrap();
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":"11111111-1111-4111-8111-111111111111"}"#,
+        "fixture recovery journal",
+    )
+    .unwrap();
+
+    {
+        let _lock = CredentialFileLock::acquire(&path).unwrap();
+        let rollback = BoundedSync {
+            successful_calls: 2,
+            calls: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            recover_settings_credential(&path, &keys, &rollback),
+            Ok(CredentialRecoveryOutcome::LegacyMigrationRolledBack)
+        ));
+        assert_eq!(rollback.calls.get(), 2);
+        assert!(!journal.exists());
+        assert_eq!(fs::read(&path).unwrap(), legacy);
+
+        let retry = BoundedSync {
+            successful_calls: 0,
+            calls: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            recover_settings_credential(&path, &keys, &retry),
+            Err(CredentialStoreError::TransactionInterrupted(failed)) if failed == path
+        ));
+        assert_eq!(retry.calls.get(), 1);
+    }
+
+    fs::remove_file(&path).unwrap();
+    write_private_file(
+        &journal,
+        br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#,
+        "fixture removal journal",
+    )
+    .unwrap();
+    let reset = BoundedSync {
+        successful_calls: 2,
+        calls: std::cell::Cell::new(0),
+    };
+    remove_credentials_using(&path, &keys, &reset).unwrap();
+    assert_eq!(reset.calls.get(), 2);
+    assert!(!journal.exists() && !path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn completed_recovery_remains_reportable_when_the_vault_locks_on_reload() {
+    struct LockOnReload {
+        inner: TestKeyStore,
+        reads: Mutex<usize>,
+    }
+
+    impl MasterKeyStore for LockOnReload {
+        fn store(&self, reference: &str, key: &[u8]) -> Result<(), VaultError> {
+            self.inner.store(reference, key)
+        }
+
+        fn retrieve(&self, reference: &str) -> Result<SecretBytes, VaultError> {
+            let mut reads = self.reads.lock().unwrap();
+            *reads += 1;
+            if *reads == 2 {
+                Err(VaultError::Unavailable)
+            } else {
+                self.inner.retrieve(reference)
+            }
+        }
+
+        fn delete(&self, reference: &str) -> Result<(), VaultError> {
+            self.inner.delete(reference)
+        }
+    }
+
+    let root = TempDir::new();
+    let path = root.path().join(CREDENTIALS_FILE);
+    let keys = LockOnReload {
+        inner: TestKeyStore::default(),
+        reads: Mutex::new(0),
+    };
+    let mut store = credentials_with_secret("synthetic-key");
+    save_credentials_using(
+        &path,
+        &mut store,
+        &keys.inner,
+        &PrivateCredentialFileWriter,
+        false,
+    )
+    .unwrap();
+    let journal = credential_journal_path(&path);
+    let transaction = CredentialTransaction {
+        version: CREDENTIAL_TRANSACTION_VERSION,
+        old_key_reference: None,
+        new_key_reference: store.key_reference.clone(),
+    };
+    write_credential_journal(&path, &transaction, &PrivateCredentialFileWriter).unwrap();
+    let before = fs::read(&path).unwrap();
+    let checkpoint = credential_recovery_checkpoint(&path).unwrap();
+    let recovery = recover_confirmed_credentials_using(&path, checkpoint, true, &keys).unwrap();
+    assert!(matches!(
+        recovery.outcome,
+        CredentialRecoveryOutcome::Completed
+    ));
+    assert!(matches!(
+        recovery.reloaded_store,
+        Err(CredentialStoreError::VaultUnavailable)
+    ));
+    assert_eq!(*keys.reads.lock().unwrap(), 2);
+    assert_eq!(keys.inner.key_count(), 1);
+    assert!(!journal.exists());
+    assert_eq!(fs::read(&path).unwrap(), before);
 }

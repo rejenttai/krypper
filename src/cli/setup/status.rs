@@ -5,7 +5,7 @@ use super::super::provider_profiles::load_provider_profiles;
 #[cfg(target_os = "linux")]
 use super::super::settings::load_offline_process_configuration;
 use super::super::settings::{
-    load_credentials, load_permission_mode, user_settings_paths, UserSettingsPaths,
+    load_credentials_for_browse, load_permission_mode, user_settings_paths, UserSettingsPaths,
 };
 use super::{has_config_override, provider_label};
 use std::io::{self, Write};
@@ -31,14 +31,14 @@ pub(super) fn show_status(output: &mut dyn Write, json: bool) -> io::Result<i32>
             return Ok(2);
         }
     };
-    let credentials = match load_credentials(&paths.credentials) {
+    let credentials = match load_credentials_for_browse(&paths.credentials) {
         Ok(credentials) => credentials,
         Err(message) => {
             writeln!(output, "rejentt setup: {message}")?;
             return Ok(2);
         }
     };
-    let isolated = load_credentials(&paths.nvidia_nim_credentials());
+    let isolated = load_credentials_for_browse(&paths.nvidia_nim_credentials());
     let isolated_unavailable = isolated.is_err();
     let shared_count = credentials.as_ref().map_or(0, |store| store.len());
     let isolated_count = isolated
@@ -292,4 +292,43 @@ pub(super) fn write_status(
         "Environment values override saved credentials. Use `rejentt setup --reset` to remove these per-user settings."
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::settings::write_private_file;
+    use crate::test_support::{lock_environment, RestoreEnvironmentVariable as Env, TempDir};
+
+    #[test]
+    fn status_never_recovers_shared_or_isolated_pending_transactions() {
+        let _lock = lock_environment();
+        let home = TempDir::new();
+        let _home = Env::set("XDG_CONFIG_HOME", home.path());
+        let _override = Env::remove("REJENTT_CONFIG");
+        let paths = user_settings_paths().unwrap();
+        let pending = br#"{"version":1,"old_key_reference":null,"new_key_reference":null}"#;
+        for path in [paths.nvidia_nim_credentials(), paths.credentials.clone()] {
+            let journal = path.with_file_name("credentials.json.pending");
+            let lock = path.with_file_name("credentials.json.lock");
+            write_private_file(&lock, b"", "test lock").unwrap();
+            write_private_file(&journal, pending, "test pending").unwrap();
+            for routing in ["manual", "automatic"] {
+                let config=format!("provider = \"nvidia_nim\"\nmodel = \"fixture\"\nrouting_mode = \"{routing}\"\n");
+                write_private_file(&paths.model, config.as_bytes(), "test defaults").unwrap();
+                for json in [false, true] {
+                    let mut output = Vec::new();
+                    let code = show_status(&mut output, json).unwrap();
+                    assert_eq!(std::fs::read(&journal).unwrap(), pending);
+                    assert!(!path.exists());
+                    if path == paths.credentials {
+                        assert_ne!(code, 0);
+                    } else {
+                        assert_eq!(code, 0, "{}", String::from_utf8_lossy(&output));
+                        assert!(String::from_utf8(output).unwrap().contains("unavailable"));
+                    }
+                }
+            }
+        }
+    }
 }

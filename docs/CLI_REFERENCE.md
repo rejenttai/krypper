@@ -1062,6 +1062,38 @@ flags ignore the saved model/provider pair but can still use saved credentials.
 `REJENTT_CONFIG` overrides the model defaults read by `task`; `rejentt setup`
 always writes to the ordinary per-user configuration directory.
 
+On Unix, use `rejentt setup --save-key openai` to enter or replace a built-in
+provider's dedicated key at a hidden terminal prompt, or
+`rejentt setup --remove-key openai` to forget only that saved key. These direct
+commands are unavailable on Windows because durable replacement of the
+credential store is not verified there. They stop before prompting or changing
+settings. On Windows, use the provider's supported environment variable to
+supply a key without writing the store. Existing interactive setup is unchanged.
+Substitute the exact built-in selector. Neither command changes
+the default model, contacts a provider, or revokes a key at its issuer.
+Decline a recovery prompt to leave the interrupted operation untouched.
+If you approve recovery, declining the final confirmation cancels only the new
+key edit. It does not undo recovery, which may remove the journal or retire an
+obsolete vault key. Do not put keys in command arguments.
+For shared credentials or multi-field providers, use
+interactive `rejentt setup` instead. For a custom profile, change its
+[scoped environment variable](#trusted-provider-profiles).
+
+If removing a key does not disconnect the provider, check for a matching
+environment variable. If a write was interrupted on Unix, unlock the vault
+and use the version that wrote the transaction. Run
+`rejentt setup --recover-key openai` for the shared credential store (even if
+the interrupted change was for another provider), or
+`rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
+Confirm to retry recovery even if the journal unlink is already visible.
+The command does not load model defaults, ask for
+a new key, or contact the provider. Do not downgrade if recovery fails.
+A normal read or successful `setup --status` does not confirm durable cleanup.
+Older binaries reject a pending transaction with an
+unsupported version; do not work around that error. Status reports unavailable or interrupted
+credential stores without attempting journal recovery. Do not delete lock
+or pending files. A configured provider is not a verified connection.
+
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
 from a different file. Rejentt does not move existing settings directories.
 

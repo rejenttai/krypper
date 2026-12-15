@@ -3,6 +3,7 @@
 mod input;
 mod local_models;
 mod modes;
+mod saved_key;
 mod status;
 
 #[cfg(test)]
@@ -23,7 +24,7 @@ use status::show_status;
 use super::config::{load_model_defaults, RoutingMode};
 use super::help::{usage_error, write_setup_help};
 use super::settings::{
-    ensure_shared_credentials_unchanged, load_credentials, load_legacy_credentials,
+    ensure_shared_credentials_unchanged, load_credentials_for_setup, load_legacy_credentials,
     lock_provider_settings, save_credentials, save_credentials_after_approved_migration,
     save_model_configuration, save_nvidia_with_approved_migration, user_settings_paths,
     CredentialStore, CredentialStoreError, UserSettingsPaths, NVIDIA_NIM_API_KEY,
@@ -78,11 +79,33 @@ pub(super) fn run(
         [option, runtime] if option == "--list-local-models" => {
             return local_models::list(runtime, output, error);
         }
+        [option, selector]
+            if option == "--save-key" || option == "--remove-key" || option == "--recover-key" =>
+        {
+            let Some(change) = selector
+                .to_str()
+                .and_then(|id| saved_key::Change::resolve(id, option == "--remove-key"))
+            else {
+                return usage_error(
+                    error,
+                    Some("setup"),
+                    "use a canonical built-in provider with one dedicated API key",
+                );
+            };
+            if option == "--recover-key" {
+                (SetupMode::RecoverKey(change), false)
+            } else {
+                (SetupMode::SavedKey(change), false)
+            }
+        }
         _ => return usage_error(error, Some("setup"), "unrecognized or duplicate option"),
     };
 
     if mode == SetupMode::Status {
         return show_status(output, status_json);
+    }
+    if !cfg!(unix) && matches!(mode, SetupMode::SavedKey(_) | SetupMode::RecoverKey(_)) {
+        return usage_error(error, Some("setup"), saved_key::PLATFORM_UNAVAILABLE);
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return usage_error(
@@ -103,6 +126,12 @@ pub(super) fn run(
         }
     };
 
+    if let SetupMode::SavedKey(change) = mode {
+        return change.run(&paths, input, output, error, input::prompt_required_secret);
+    }
+    if let SetupMode::RecoverKey(change) = mode {
+        return change.recover(&paths, input, output, error);
+    }
     if mode == SetupMode::Reset {
         return reset_settings(&paths, input, output, error);
     }
@@ -136,7 +165,7 @@ fn configure_with_credentials(
             Ok(defaults) => defaults,
             Err(message) => return usage_error(error, Some("setup"), &message),
         };
-    let mut credentials = match load_credentials(&paths.credentials) {
+    let mut credentials = match load_credentials_for_setup(&paths.credentials) {
         Ok(Some(credentials)) => credentials,
         Ok(None) => CredentialStore::empty(),
         Err(CredentialStoreError::LegacyPlaintext(_)) => {
@@ -203,7 +232,7 @@ fn configure_with_credentials(
         .any(|field| field.name == NVIDIA_NIM_API_KEY);
     let isolated_path = paths.nvidia_nim_credentials();
     let mut isolated = if nvidia_nim {
-        match load_credentials(&isolated_path) {
+        match load_credentials_for_setup(&isolated_path) {
             Ok(store) => store,
             Err(message) => return usage_error(error, Some("setup"), &message.to_string()),
         }

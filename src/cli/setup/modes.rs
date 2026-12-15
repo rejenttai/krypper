@@ -310,6 +310,8 @@ pub(super) enum SetupMode {
     Configure,
     Status,
     Reset,
+    SavedKey(super::saved_key::Change),
+    RecoverKey(super::saved_key::Change),
 }
 
 pub(super) fn reset_settings(
@@ -335,6 +337,10 @@ pub(super) fn reset_settings(
             )?;
             Ok(0)
         }
-        Err(message) => usage_error(error, Some("setup"), &message.to_string()),
+        Err(message) => usage_error(
+            error,
+            Some("setup"),
+            &format!("{message}. Cancel any pending setup confirmations before retrying reset."),
+        ),
     }
 }
