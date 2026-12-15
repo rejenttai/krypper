@@ -909,6 +909,12 @@ fn dedicated_saved_key_rotation_and_removal_are_scoped_and_confirmed() {
                     |_, _| Ok(key.unwrap().into()),
                 )
                 .unwrap();
+            if key.is_none() && !cfg!(unix) {
+                assert_ne!(code, 0);
+                assert!(String::from_utf8_lossy(&error).contains("durability"));
+                assert_eq!(fs::read(&target).ok(), previous);
+                continue;
+            }
             assert_eq!(code, 0, "{}", String::from_utf8_lossy(&error));
             assert!(error.is_empty());
             assert!(!String::from_utf8_lossy(&output).contains("synthetic-"));

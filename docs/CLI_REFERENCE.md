@@ -1070,8 +1070,10 @@ from a different file. Rejentt does not move existing settings directories.
 
 For a built-in provider with a single dedicated key, use
 `rejentt setup --save-key openai` to enter or replace its key at a hidden
-terminal prompt. Use `rejentt setup --remove-key openai` to forget only that
-saved key. Substitute the exact built-in selector. Neither command changes
+terminal prompt. On Unix, use `rejentt setup --remove-key openai` to forget only
+that saved key. Single-key removal is unavailable on Windows because directory
+durability is not verified there; the command leaves the store unchanged.
+Substitute the exact built-in selector. Neither command changes
 the default model, contacts a provider, or revokes a key at its issuer.
 Confirm to save or decline to leave the store unchanged. Do not put keys in
 command arguments. For shared credentials or multi-field providers, use
@@ -1080,7 +1082,10 @@ interactive `rejentt setup` instead. For a custom profile, change its
 
 If removing a key does not disconnect the provider, check for a matching
 environment variable. If a write was interrupted, unlock the vault and
-retry through normal setup. Status reports unavailable or interrupted
+retry through normal setup using the version that wrote the pending
+transaction before opening the shared store with an older binary. Older
+binaries reject a pending transaction with an unsupported version; do not
+work around that error. Status reports unavailable or interrupted
 credential stores without attempting journal recovery. Do not delete lock
 or pending files. A configured provider is not a verified connection.
 
@@ -1113,13 +1118,14 @@ called `nvidia` distinct; its credentials and destination are unchanged.
 Setup saves the built-in NVIDIA NIM key in an encrypted file separate from
 the shared provider credentials in the ordinary Rejentt settings directory.
 
-Use `rejentt setup --remove-key nvidia_nim` for just this saved key. Only use
+On Unix, use `rejentt setup --remove-key nvidia_nim` for just this saved key. Only use
 `rejentt setup --reset` to remove both stores and all other settings.
 Reset attempts key
 removal in both stores before deleting unrelated settings. If Rejentt cannot
 establish its private setup/reset lock, reset stops without deleting settings
 or credentials. Resolve the reported lock error before retrying; do not remove
-or replace a lock while another Rejentt setup or reset is running.
+or replace a lock while another Rejentt setup or reset is running. If Reset
+reports an error, cancel all pending setup confirmations before retrying.
 This route uses non-streaming compatible chat decisions by default. For the
 single model that can opt in to streaming with `REJENTT_NVIDIA_STREAM`, see
 [Task activity and event JSONL](#task-activity-and-event-jsonl). Directory entries
@@ -1157,7 +1163,9 @@ starting a new task.
 If setup reports that profiles were reset during confirmation, start the
 change again and verify the current profile before confirming. If setup
 reports that an activation change is visible but directory synchronization
-failed, retry the same enable or disable command to confirm durability.
+failed on Unix, retry the same enable or disable command to confirm durability.
+On Windows, the reported activation state is visible state, not a
+guarantee of directory durability after an interruption.
 If adding a profile saved an enabled profile but failed to synchronize its
 directory, use `rejentt setup --enable-profile ID` to confirm durability without
 adding the profile again. Before using an older Rejentt binary to reset shared

@@ -13,7 +13,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use zeroize::Zeroize;
 
-pub(super) const CREDENTIAL_TRANSACTION_VERSION: u8 = 1;
+const LEGACY_CREDENTIAL_TRANSACTION_VERSION: u8 = 1;
+// Older builds accept only v1 and must not recover interrupted operations
+// that require the directory-durability check before retiring either key.
+pub(super) const CREDENTIAL_TRANSACTION_VERSION: u8 = if cfg!(unix) {
+    2
+} else {
+    LEGACY_CREDENTIAL_TRANSACTION_VERSION
+};
 const CREDENTIAL_TRANSACTION_FILE: &str = "credentials.json.pending";
 
 #[derive(Serialize, Deserialize)]
@@ -57,7 +64,11 @@ fn read_credential_journal(
         .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()));
     bytes.zeroize();
     let journal = parsed?;
-    if journal.version != CREDENTIAL_TRANSACTION_VERSION
+    if ![
+        LEGACY_CREDENTIAL_TRANSACTION_VERSION,
+        CREDENTIAL_TRANSACTION_VERSION,
+    ]
+    .contains(&journal.version)
         || journal
             .old_key_reference
             .as_deref()
@@ -207,4 +218,41 @@ pub(super) fn remove_credentials_unlocked(
     }
     recover_credential_transaction(path, key_store, open_private_file, writer)
         .map_err(|_| CredentialStoreError::TransactionInterrupted(path.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TempDir;
+
+    #[test]
+    fn versioned_journals_preserve_legacy_readers_and_guard_new_recovery() {
+        let temp = TempDir::new();
+        let path = temp.path().join("credentials.json");
+        let writer = super::super::PrivateCredentialFileWriter;
+
+        for version in [LEGACY_CREDENTIAL_TRANSACTION_VERSION, 2, 3] {
+            let journal = CredentialTransaction {
+                version,
+                old_key_reference: Some(uuid::Uuid::new_v4().to_string()),
+                new_key_reference: None,
+            };
+            write_credential_journal(&path, &journal, &writer).unwrap();
+            let loaded = read_credential_journal(&path);
+            if version == LEGACY_CREDENTIAL_TRANSACTION_VERSION || (version == 2 && cfg!(unix)) {
+                assert_eq!(loaded.unwrap().unwrap().version, version);
+            } else {
+                assert!(matches!(
+                    loaded,
+                    Err(CredentialStoreError::TransactionInterrupted(_))
+                ));
+            }
+        }
+        if cfg!(unix) {
+            assert_ne!(
+                CREDENTIAL_TRANSACTION_VERSION,
+                LEGACY_CREDENTIAL_TRANSACTION_VERSION
+            );
+        }
+    }
 }

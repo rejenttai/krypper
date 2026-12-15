@@ -51,6 +51,13 @@ impl Change {
         error: &mut dyn Write,
         read_hidden: impl FnOnce(&mut dyn Write, &str) -> Result<String, input::SetupInputError>,
     ) -> io::Result<i32> {
+        if self.remove && !cfg!(unix) {
+            return usage_error(
+                error,
+                Some("setup"),
+                "removing one saved key is unavailable on this platform because credential-store durability cannot be verified; no settings changed",
+            );
+        }
         let path = if self.name == NVIDIA_NIM_API_KEY {
             paths.nvidia_nim_credentials()
         } else {
