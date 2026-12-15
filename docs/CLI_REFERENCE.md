@@ -1166,7 +1166,10 @@ No connection test runs, and no key or default is written. Select the profile an
 explicitly as described below.
 
 Use `rejentt setup --status` to see profile IDs, protocols and activation
-flags. An enabled profile is not proof of a working credential or model.
+flags. A pending shared credential-store journal makes status exit before
+showing the profiles. Status is read-only; follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun it.
+An enabled profile is not proof of a working credential or model.
 For separate accounts use distinct IDs and environment keys; explicitly
 select one with `--provider ID --model MODEL`. To suspend a route, run
 `rejentt setup --disable-profile ID` and confirm. For future selections
@@ -1180,7 +1183,9 @@ with other setup commands, but external editors do not take the setup lock.
 If you edit a profile file by hand, finish all running setup commands first,
 and do not run setup while saving manual changes. After closing the editor,
 use `rejentt setup --status` to confirm the intended activation state before
-starting a new task.
+starting a new task. If it reports an interrupted shared credential store,
+even a valid profile edit cannot be checked by status yet. Follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun status.
 
 If setup reports that profiles were reset during confirmation, start the
 change again and verify the current profile before confirming. If setup

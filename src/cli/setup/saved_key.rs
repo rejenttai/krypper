@@ -308,6 +308,7 @@ impl Change {
                         match recovery.reloaded_store {
                             Ok(value) => {
                                 recovered = true;
+                                writeln!(output, "Credential store recovery completed.")?;
                                 value.unwrap_or_else(CredentialStore::empty)
                             }
                             Err(cause) => {
@@ -378,10 +379,7 @@ impl Change {
             false,
         )? {
             if recovered {
-                writeln!(
-                    output,
-                    "Credential recovery completed; the new key change was canceled."
-                )?;
+                writeln!(output, "The new key change was canceled.")?;
             } else {
                 writeln!(output, "No settings changed.")?;
             }
@@ -630,7 +628,13 @@ fn direct_key_cancellation_reports_approved_recovery_without_saving_new_key() {
     assert!(invoke(b"n\n", false).contains("No settings changed."));
     assert!(journal.exists());
     let message = invoke(b"y\nn\n", true);
-    assert!(message.contains("Credential recovery completed; the new key change was canceled."));
+    assert_eq!(
+        message
+            .matches("Credential store recovery completed.")
+            .count(),
+        1
+    );
+    assert!(message.contains("The new key change was canceled."));
     assert!(!message.contains("No settings changed."));
     assert!(!journal.exists() && !paths.credentials.exists() && !paths.model.exists());
 }
@@ -772,5 +776,53 @@ fn direct_key_edits_report_legacy_rollback_and_stop_without_an_edit() {
         assert!(!journal.exists());
         assert_eq!(std::fs::read(&paths.credentials).unwrap(), original);
         assert!(!paths.model.exists());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn direct_key_edits_report_recovery_before_noop_removal_or_hidden_input_error() {
+    use crate::cli::settings::write_private_file;
+    for remove in [true, false] {
+        let directory = crate::test_support::TempDir::new();
+        let paths = super::tests::settings_paths(&directory);
+        let journal = paths.credentials.with_file_name("credentials.json.pending");
+        write_private_file(
+            &paths.credentials.with_file_name("credentials.json.lock"),
+            b"",
+            "fixture lock",
+        )
+        .unwrap();
+        write_private_file(
+            &journal,
+            br#"{"version":2,"old_key_reference":null,"new_key_reference":null}"#,
+            "fixture journal",
+        )
+        .unwrap();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = Change::resolve("openai", remove)
+            .unwrap()
+            .run(&paths, &mut &b"y\n"[..], &mut out, &mut err, |_, _| {
+                assert!(!remove, "removal must not request a hidden key");
+                Err(input::SetupInputError::HiddenInput(io::Error::other(
+                    "fixture read failure",
+                )))
+            })
+            .unwrap();
+        let output = String::from_utf8(out).unwrap();
+        let diagnostic = String::from_utf8(err).unwrap();
+        let completed = "Credential store recovery completed.";
+        assert_eq!(output.matches(completed).count(), 1, "{output}");
+        if remove {
+            assert_eq!(code, 0);
+            assert!(diagnostic.is_empty());
+            assert!(output.find(completed).unwrap() < output.find("No saved key").unwrap());
+        } else {
+            assert_eq!(code, 2);
+            assert!(diagnostic.contains("could not read hidden input"));
+            assert!(!diagnostic.contains(completed));
+            assert!(!output.contains("Encrypted key saved."));
+        }
+        assert!(!journal.exists() && !paths.credentials.exists() && !paths.model.exists());
     }
 }
