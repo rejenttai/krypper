@@ -177,6 +177,39 @@ fn harness_guard_resolves_crate_root_aliases_to_agent_loop() {
 }
 
 #[test]
+fn harness_guard_resolves_aliases_of_the_crate_root() {
+    for crate_root in [
+        "pub mod agent_loop; pub use crate as public_root;",
+        "pub mod agent_loop; extern crate self as public_root;",
+    ] {
+        let temporary = tempfile::tempdir().unwrap();
+        let source_directory = temporary.path().join("src");
+        let harness_directory = source_directory.join("harness");
+        fs::create_dir_all(&harness_directory).unwrap();
+        fs::write(source_directory.join("lib.rs"), crate_root).unwrap();
+        fs::write(
+            source_directory.join("agent_loop.rs"),
+            "pub struct WorkspaceObservation;",
+        )
+        .unwrap();
+        fs::write(
+            harness_directory.join("mod.rs"),
+            "use crate::public_root::agent_loop::WorkspaceObservation;",
+        )
+        .unwrap();
+
+        let violations = scan_harness_layer_dependencies(&harness_directory);
+
+        assert!(
+            violations
+                .iter()
+                .any(|violation| violation.contains("forbidden application module")),
+            "crate-root self aliases must expose forbidden module routes: {crate_root}: {violations:?}"
+        );
+    }
+}
+
+#[test]
 fn harness_guard_resolves_agent_loop_reexports_inside_inline_root_modules() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src");
@@ -427,6 +460,34 @@ fn harness_guard_fails_closed_on_macro_metavariables_for_forbidden_modules() {
 }
 
 #[test]
+fn harness_guard_fails_closed_on_empty_uninspected_macro_invocations() {
+    let source = "fn inject() { opaque::inject!(); }";
+
+    let violations = scan_harness_layer_source(source, "harness_empty_macro_fixture.rs");
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("macro hides a forbidden")),
+        "empty-token uninspected macro invocations must fail closed: {violations:?}"
+    );
+}
+
+#[test]
+fn harness_guard_fails_closed_on_uninspected_item_attribute_macros() {
+    let source = "#[opaque::inject] fn marker() {}";
+
+    let violations = scan_harness_layer_source(source, "harness_attribute_macro_fixture.rs");
+
+    assert!(
+        violations
+            .iter()
+            .any(|violation| violation.contains("uninspected production Harness item attribute")),
+        "item attribute macros must fail closed when their expansions are unknown: {violations:?}"
+    );
+}
+
+#[test]
 fn harness_guard_fails_closed_on_non_stabilizing_crate_root_alias_cycles() {
     let temporary = tempfile::tempdir().unwrap();
     let source_directory = temporary.path().join("src");
@@ -472,7 +533,7 @@ fn harness_guard_fails_closed_on_module_attribute_macros_in_crate_root_graph() {
     fs::create_dir_all(&harness_directory).unwrap();
     fs::write(
         source_directory.join("lib.rs"),
-        "pub mod agent_loop; #[opaque::inject_facade] pub mod api;",
+        "pub mod agent_loop; #[opaque::inject_facade] pub mod api; #[opaque::inject_facade] pub struct Marker;",
     )
     .unwrap();
     fs::write(
@@ -488,8 +549,8 @@ fn harness_guard_fails_closed_on_module_attribute_macros_in_crate_root_graph() {
     assert!(
         violations
             .iter()
-            .any(|violation| violation.contains("uninspected attribute")),
-        "unknown module attribute macros must fail closed: {violations:?}"
+            .any(|violation| violation.contains("uninspected crate-root item attribute")),
+        "unknown crate-root item attribute macros must fail closed: {violations:?}"
     );
 }
 
@@ -525,17 +586,13 @@ fn harness_guard_fails_closed_on_attributes_that_can_rewrite_private_aliases() {
 
     let violations = scan_harness_layer_dependencies(&harness_directory);
 
-    assert!(
-        violations.iter().any(|violation| {
-            violation.contains("crate-root import attributes are not inspected")
-        }),
-        "private use-item attribute macros must fail closed: {violations:?}"
-    );
-    assert!(
-        violations.iter().any(|violation| {
-            violation.contains("crate-root type alias attributes are not inspected")
-        }),
-        "private type-alias attribute macros must fail closed: {violations:?}"
+    let uninspected_attributes = violations
+        .iter()
+        .filter(|violation| violation.contains("uninspected crate-root item attribute"))
+        .count();
+    assert_eq!(
+        uninspected_attributes, 2,
+        "private use-item and type-alias attribute macros must each fail closed: {violations:?}"
     );
 }
 

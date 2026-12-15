@@ -703,6 +703,7 @@ impl Visit<'_> for DirectionVisitor<'_> {
             &self.origin,
             &mut HashSet::new(),
             self.violations,
+            true,
         );
         inspect_use_tree(
             &item.tree,
@@ -4123,6 +4124,23 @@ fn inspected_macro_imports(
     file_path: &Path,
     violations: &mut Vec<String>,
 ) -> HashSet<String> {
+    inspected_macro_imports_with_glob_policy(items, file_path, violations, true)
+}
+
+pub(super) fn inspected_macro_imports_for_dependency_scan(
+    items: &[Item],
+    file_path: &Path,
+    violations: &mut Vec<String>,
+) -> HashSet<String> {
+    inspected_macro_imports_with_glob_policy(items, file_path, violations, false)
+}
+
+fn inspected_macro_imports_with_glob_policy(
+    items: &[Item],
+    file_path: &Path,
+    violations: &mut Vec<String>,
+    fail_closed_on_glob: bool,
+) -> HashSet<String> {
     let mut imported = HashSet::new();
     for item in items {
         if item_is_test_only(item_attrs(item)) {
@@ -4135,6 +4153,7 @@ fn inspected_macro_imports(
                 &file_path.display().to_string(),
                 &mut imported,
                 violations,
+                fail_closed_on_glob,
             ),
             Item::ExternCrate(item)
                 if item
@@ -4159,11 +4178,19 @@ fn inspect_macro_import_tree(
     origin: &str,
     imported: &mut HashSet<String>,
     violations: &mut Vec<String>,
+    fail_closed_on_glob: bool,
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(ident_name(&path.ident));
-            inspect_macro_import_tree(&path.tree, prefix, origin, imported, violations);
+            inspect_macro_import_tree(
+                &path.tree,
+                prefix,
+                origin,
+                imported,
+                violations,
+                fail_closed_on_glob,
+            );
             prefix.pop();
         }
         UseTree::Name(name) => {
@@ -4205,11 +4232,20 @@ fn inspect_macro_import_tree(
             }
         }
         UseTree::Glob(_) => {
-            violations.push(format!("{origin}: glob imports can hide production macros"))
+            if fail_closed_on_glob {
+                violations.push(format!("{origin}: glob imports can hide production macros"));
+            }
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                inspect_macro_import_tree(item, prefix, origin, imported, violations);
+                inspect_macro_import_tree(
+                    item,
+                    prefix,
+                    origin,
+                    imported,
+                    violations,
+                    fail_closed_on_glob,
+                );
             }
         }
     }

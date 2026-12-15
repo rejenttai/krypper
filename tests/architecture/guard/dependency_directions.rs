@@ -1,6 +1,7 @@
 use super::{
-    ident_name, item_attrs, item_is_test_only, module_directory, module_has_path_attribute,
-    path_is_ident, path_label, resolve_module,
+    attribute_is_inspected, derive_is_inspected, ident_name,
+    inspected_macro_imports_for_dependency_scan, item_attrs, item_is_test_only, macro_is_inspected,
+    module_directory, module_has_path_attribute, path_is_ident, path_label, resolve_module,
 };
 use proc_macro2::{TokenStream, TokenTree};
 use std::collections::HashSet;
@@ -146,6 +147,7 @@ fn scan_crate_root_module_aliases(
         &module_dir,
         false,
         &mut Vec::new(),
+        &HashSet::new(),
         &mut scan,
     );
 
@@ -155,6 +157,23 @@ fn scan_crate_root_module_aliases(
     for _ in 0..MAX_CRATE_ROOT_ALIAS_RESOLUTION_PASSES {
         let previous_count = scan.aliases.len();
         for (binding, target) in &scan.relations {
+            if target.is_empty() {
+                let mut root_routes = forbidden_root_modules
+                    .iter()
+                    .map(|module| vec![(*module).to_owned()])
+                    .collect::<Vec<_>>();
+                root_routes.extend(
+                    scan.aliases
+                        .iter()
+                        .filter(|route| !route.starts_with(binding.as_slice()))
+                        .cloned(),
+                );
+                scan.aliases.extend(root_routes.into_iter().map(|route| {
+                    let mut projected = binding.clone();
+                    projected.extend(route);
+                    projected
+                }));
+            }
             if root_route_is_forbidden(target, forbidden_root_modules, &scan.aliases) {
                 scan.aliases.insert(binding.clone());
             }
@@ -268,7 +287,7 @@ fn scan_crate_root_module_aliases(
 }
 
 struct CrateRootAliasScan<'a> {
-    visited: HashSet<(PathBuf, PathBuf, Vec<String>)>,
+    visited: HashSet<(PathBuf, PathBuf, Vec<String>, Vec<String>)>,
     active_files: HashSet<PathBuf>,
     aliases: HashSet<Vec<String>>,
     relations: HashSet<(Vec<String>, Vec<String>)>,
@@ -331,20 +350,33 @@ fn collect_crate_root_module_aliases(
     module_dir: &Path,
     inside_inline_module: bool,
     module_path: &mut Vec<String>,
+    inherited_imports: &HashSet<String>,
     scan: &mut CrateRootAliasScan<'_>,
 ) {
+    let mut macro_import_violations = Vec::new();
+    let imported_macros = inspected_layer_macro_imports(
+        items,
+        file_path,
+        inherited_imports,
+        &mut macro_import_violations,
+    );
+    scan.violations.extend(macro_import_violations);
     for item in items {
         if item_is_test_only(item_attrs(item)) {
             continue;
         }
+        if !item_attributes_are_inspected(item_attrs(item), &imported_macros) {
+            scan.violations.push(format!(
+                "{}: uninspected crate-root item attribute may affect Harness dependency aliases",
+                file_path.display()
+            ));
+            if matches!(item, Item::Mod(_) | Item::Use(_) | Item::Type(_)) {
+                continue;
+            }
+        }
         match item {
             Item::Use(item_use) => {
-                if !crate_root_alias_attributes_are_inspected(&item_use.attrs) {
-                    scan.violations.push(format!(
-                        "{}: crate-root import attributes are not inspected for Harness dependencies",
-                        file_path.display()
-                    ));
-                } else if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) {
+                if crate_root_alias_is_visible_from_harness(&item_use.vis, module_path) {
                     collect_crate_root_use_aliases(
                         &item_use.tree,
                         &mut Vec::new(),
@@ -354,13 +386,6 @@ fn collect_crate_root_module_aliases(
                 }
             }
             Item::Type(item_type) => {
-                if !crate_root_alias_attributes_are_inspected(&item_type.attrs) {
-                    scan.violations.push(format!(
-                        "{}: crate-root type alias attributes are not inspected for Harness dependencies",
-                        file_path.display()
-                    ));
-                    continue;
-                }
                 if !crate_root_alias_is_visible_from_harness(&item_type.vis, module_path) {
                     continue;
                 }
@@ -372,14 +397,6 @@ fn collect_crate_root_module_aliases(
                 }
             }
             Item::Mod(module) => {
-                if !crate_root_alias_attributes_are_inspected(&module.attrs) {
-                    scan.violations.push(format!(
-                        "{}: crate-root module `{}` has an uninspected attribute",
-                        file_path.display(),
-                        module.ident
-                    ));
-                    continue;
-                }
                 let has_conditional_path = module.attrs.iter().any(attribute_has_conditional_path);
                 let has_unresolved_inline_path =
                     module.content.is_some() && module_has_path_attribute(&module.attrs);
@@ -405,6 +422,7 @@ fn collect_crate_root_module_aliases(
                         &nested_dir,
                         true,
                         module_path,
+                        &imported_macros,
                         scan,
                     );
                 } else if let Some(resolved) =
@@ -414,6 +432,7 @@ fn collect_crate_root_module_aliases(
                         &resolved.file_path,
                         &resolved.module_dir,
                         module_path,
+                        &imported_macros,
                         scan,
                     );
                 } else {
@@ -452,6 +471,18 @@ fn collect_crate_root_module_aliases(
                     ));
                 }
             }
+            Item::ExternCrate(item_extern) => {
+                if ident_name(&item_extern.ident) == "self"
+                    && crate_root_alias_is_visible_from_harness(&item_extern.vis, module_path)
+                {
+                    let binding = item_extern
+                        .rename
+                        .as_ref()
+                        .map(|(_, ident)| ident_name(ident))
+                        .unwrap_or_else(|| ident_name(&item_extern.ident));
+                    add_crate_root_self_alias_relation(&binding, module_path, scan);
+                }
+            }
             Item::Verbatim(_) => scan.violations.push(format!(
                 "{}: uninspected crate-root Rust syntax may affect Harness dependency aliases",
                 file_path.display()
@@ -480,8 +511,14 @@ impl Visit<'_> for CrateRootTypePathCollector {
     }
 }
 
-fn crate_root_alias_attributes_are_inspected(attributes: &[Attribute]) -> bool {
+fn item_attributes_are_inspected(
+    attributes: &[Attribute],
+    imported_macros: &HashSet<String>,
+) -> bool {
     attributes.iter().all(|attribute| {
+        if attribute_is_inspected(attribute, imported_macros, 0, &HashSet::new()) {
+            return true;
+        }
         let name = path_label(attribute.path());
         match name.as_str() {
             "allow" | "cfg" | "deprecated" | "deny" | "doc" | "expect" | "forbid" | "path"
@@ -491,15 +528,58 @@ fn crate_root_alias_attributes_are_inspected(attributes: &[Attribute]) -> bool {
                     return false;
                 };
                 let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
-                syn::parse::Parser::parse2(parser, list.tokens.clone())
-                    .is_ok_and(|items| items.iter().skip(1).all(crate_root_meta_is_inspected))
+                syn::parse::Parser::parse2(parser, list.tokens.clone()).is_ok_and(|items| {
+                    items
+                        .iter()
+                        .skip(1)
+                        .all(|meta| item_meta_is_inspected(meta, imported_macros))
+                })
             }
             _ => false,
         }
     })
 }
 
-fn crate_root_meta_is_inspected(meta: &Meta) -> bool {
+fn inspected_layer_macro_imports(
+    items: &[Item],
+    file_path: &Path,
+    inherited_imports: &HashSet<String>,
+    violations: &mut Vec<String>,
+) -> HashSet<String> {
+    let mut import_violations = Vec::new();
+    let mut imported =
+        inspected_macro_imports_for_dependency_scan(items, file_path, &mut import_violations);
+    violations.extend(import_violations);
+    if items.iter().any(item_imports_super_glob) {
+        imported.extend(inherited_imports.iter().cloned());
+    }
+    imported
+}
+
+fn item_imports_super_glob(item: &Item) -> bool {
+    let Item::Use(item_use) = item else {
+        return false;
+    };
+    fn use_tree_imports_super_glob(tree: &UseTree, prefix: &mut Vec<String>) -> bool {
+        match tree {
+            UseTree::Path(path) => {
+                prefix.push(ident_name(&path.ident));
+                let found = use_tree_imports_super_glob(&path.tree, prefix);
+                prefix.pop();
+                found
+            }
+            UseTree::Group(group) => group
+                .items
+                .iter()
+                .any(|tree| use_tree_imports_super_glob(tree, prefix)),
+            UseTree::Glob(_) => prefix.as_slice() == ["super"],
+            UseTree::Name(_) | UseTree::Rename(_) => false,
+        }
+    }
+    use_tree_imports_super_glob(&item_use.tree, &mut Vec::new())
+}
+
+fn item_meta_is_inspected(meta: &Meta, imported_macros: &HashSet<String>) -> bool {
     match meta {
         Meta::Path(path) => matches!(
             path.segments
@@ -518,25 +598,51 @@ fn crate_root_meta_is_inspected(meta: &Meta) -> bool {
             Some("deprecated" | "doc")
         ),
         Meta::List(list) => {
-            if list
+            let Some(name) = list
                 .path
                 .segments
                 .last()
-                .is_some_and(|segment| ident_name(&segment.ident) == "cfg_attr")
-            {
+                .map(|segment| ident_name(&segment.ident))
+            else {
+                return false;
+            };
+            if name == "cfg_attr" {
                 let parser = syn::punctuated::Punctuated::<Meta, syn::Token![,]>::parse_terminated;
-                return syn::parse::Parser::parse2(parser, list.tokens.clone())
-                    .is_ok_and(|items| items.iter().skip(1).all(crate_root_meta_is_inspected));
+                return syn::parse::Parser::parse2(parser, list.tokens.clone()).is_ok_and(
+                    |items| {
+                        items
+                            .iter()
+                            .skip(1)
+                            .all(|meta| item_meta_is_inspected(meta, imported_macros))
+                    },
+                );
+            }
+            if name == "derive" {
+                let parser =
+                    syn::punctuated::Punctuated::<RustPath, syn::Token![,]>::parse_terminated;
+                return syn::parse::Parser::parse2(parser, list.tokens.clone()).is_ok_and(
+                    |derives| {
+                        derives
+                            .iter()
+                            .all(|derive| derive_is_inspected(derive, imported_macros))
+                    },
+                );
             }
             matches!(
-                list.path
-                    .segments
-                    .last()
-                    .map(|segment| ident_name(&segment.ident))
-                    .as_deref(),
-                Some(
-                    "allow" | "cfg" | "deprecated" | "deny" | "doc" | "expect" | "forbid" | "warn"
-                )
+                name.as_str(),
+                "allow"
+                    | "cfg"
+                    | "deprecated"
+                    | "deny"
+                    | "doc"
+                    | "expect"
+                    | "forbid"
+                    | "ignore"
+                    | "link"
+                    | "non_exhaustive"
+                    | "serde"
+                    | "test"
+                    | "warn"
             )
         }
     }
@@ -573,6 +679,7 @@ fn collect_crate_root_module_file_aliases(
     file_path: &Path,
     module_dir: &Path,
     module_path: &mut Vec<String>,
+    inherited_imports: &HashSet<String>,
     scan: &mut CrateRootAliasScan<'_>,
 ) {
     let normalized_file = file_path
@@ -588,10 +695,13 @@ fn collect_crate_root_module_file_aliases(
     let normalized_module_dir = module_dir
         .canonicalize()
         .unwrap_or_else(|_| module_dir.to_path_buf());
+    let mut inherited_import_key = inherited_imports.iter().cloned().collect::<Vec<_>>();
+    inherited_import_key.sort();
     if !scan.visited.insert((
         normalized_file.clone(),
         normalized_module_dir,
         module_path.clone(),
+        inherited_import_key,
     )) {
         return;
     }
@@ -616,7 +726,15 @@ fn collect_crate_root_module_file_aliases(
         }
     };
     scan.active_files.insert(normalized_file.clone());
-    collect_crate_root_module_aliases(&file.items, file_path, module_dir, false, module_path, scan);
+    collect_crate_root_module_aliases(
+        &file.items,
+        file_path,
+        module_dir,
+        false,
+        module_path,
+        inherited_imports,
+        scan,
+    );
     scan.active_files.remove(&normalized_file);
 }
 
@@ -672,6 +790,16 @@ fn add_crate_root_alias_relation(
     let mut alias = module_path.to_vec();
     alias.push(binding.to_owned());
     scan.relations.insert((alias, target));
+}
+
+fn add_crate_root_self_alias_relation(
+    binding: &str,
+    module_path: &[String],
+    scan: &mut CrateRootAliasScan<'_>,
+) {
+    let mut alias = module_path.to_vec();
+    alias.push(binding.to_owned());
+    scan.relations.insert((alias, Vec::new()));
 }
 
 fn normalize_crate_root_path(path: &[String], module_path: &[String]) -> Option<Vec<String>> {
@@ -979,12 +1107,24 @@ fn scan_layer_dependency_file(
     boundary: LayerBoundary,
     root_module_aliases: &HashSet<Vec<String>>,
 ) -> Vec<String> {
+    let mut violations = Vec::new();
+    let imported_macros = if boundary.inspect_crate_root_aliases {
+        inspected_layer_macro_imports(
+            &file.items,
+            Path::new(origin),
+            &HashSet::new(),
+            &mut violations,
+        )
+    } else {
+        HashSet::new()
+    };
     let mut visitor = LayerDependencyVisitor {
         origin: origin.to_owned(),
         alias_scopes,
         boundary,
         root_module_aliases,
-        violations: Vec::new(),
+        inspected_macro_scopes: vec![imported_macros],
+        violations,
     };
     visitor.visit_file(file);
     visitor.violations
@@ -995,6 +1135,7 @@ struct LayerDependencyVisitor<'a> {
     alias_scopes: LayerAliasScopes,
     boundary: LayerBoundary,
     root_module_aliases: &'a HashSet<Vec<String>>,
+    inspected_macro_scopes: Vec<HashSet<String>>,
     violations: Vec<String>,
 }
 
@@ -1002,6 +1143,19 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
     fn visit_item(&mut self, item: &Item) {
         if item_is_test_only(item_attrs(item)) {
             return;
+        }
+        if self.boundary.inspect_crate_root_aliases
+            && !item_attributes_are_inspected(
+                item_attrs(item),
+                self.inspected_macro_scopes
+                    .last()
+                    .expect("macro import scope exists"),
+            )
+        {
+            self.violations.push(format!(
+                "{}: uninspected production {} item attribute may affect dependencies",
+                self.origin, self.boundary.name
+            ));
         }
         syn::visit::visit_item(self, item);
     }
@@ -1040,6 +1194,13 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
 
     fn visit_macro(&mut self, mac: &syn::Macro) {
         if path_is_ident(&mac.path, "include")
+            || (self.boundary.inspect_crate_root_aliases
+                && !macro_is_inspected(
+                    &mac.path,
+                    self.inspected_macro_scopes
+                        .last()
+                        .expect("macro import scope exists"),
+                ))
             || (self.boundary.inspect_crate_root_aliases
                 && self.macro_tokens_may_hide_forbidden_dependency(&mac.tokens))
             || macro_references_forbidden_layer_alias(
@@ -1083,12 +1244,28 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
             self.visit_attribute(attribute);
         }
         if let Some((_, nested)) = &module.content {
+            if self.boundary.inspect_crate_root_aliases {
+                let mut import_violations = Vec::new();
+                let imported_macros = inspected_layer_macro_imports(
+                    nested,
+                    Path::new(&self.origin),
+                    self.inspected_macro_scopes
+                        .last()
+                        .expect("macro import scope exists"),
+                    &mut import_violations,
+                );
+                self.violations.extend(import_violations);
+                self.inspected_macro_scopes.push(imported_macros);
+            }
             self.alias_scopes
                 .push(LayerAliasScope::module(layer_import_aliases(nested)));
             for item in nested {
                 self.visit_item(item);
             }
             self.alias_scopes.pop();
+            if self.boundary.inspect_crate_root_aliases {
+                self.inspected_macro_scopes.pop();
+            }
         }
     }
 
