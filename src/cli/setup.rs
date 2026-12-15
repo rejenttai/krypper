@@ -2,6 +2,8 @@
 
 mod activation;
 mod add_profile;
+#[cfg(feature = "tui")]
+pub(super) mod first_connection;
 mod input;
 mod local_models;
 mod modes;
