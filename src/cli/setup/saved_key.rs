@@ -159,10 +159,6 @@ impl Change {
                 cause.kind()
             )
         })?;
-        let recovery =
-            recover_confirmed_credentials(path, checkpoint, load_store).map_err(|cause| {
-                format!("{cause}; retry recovery if the pending change is different")
-            })?;
         if path == paths.nvidia_nim_credentials() {
             sync_config_directory(&paths.model).map_err(|cause| {
                 format!(
@@ -171,7 +167,8 @@ impl Change {
                 )
             })?;
         }
-        Ok(recovery)
+        recover_confirmed_credentials(path, checkpoint, load_store)
+            .map_err(|cause| format!("{cause}; retry recovery if the pending change is different"))
     }
 
     pub(super) fn recover(
@@ -669,7 +666,7 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
     assert!(journal.exists());
 
     let mut attempts = 0;
-    for fail in [true, false] {
+    for (fail, pending) in [(true, true), (false, true), (false, false)] {
         let checkpoint = credential_recovery_checkpoint(&path).unwrap();
         let result = Change::finish_recovery(
             &paths,
@@ -679,7 +676,7 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
             sync_provider_settings_entry,
             |configuration| {
                 assert_eq!(configuration, paths.model);
-                assert!(!journal.exists());
+                assert_eq!(journal.exists(), pending);
                 attempts += 1;
                 if fail {
                     Err(io::Error::other("fixture parent sync failure"))
@@ -690,11 +687,13 @@ fn isolated_recovery_retries_parent_sync_when_the_journal_is_already_absent() {
         );
         if fail {
             assert!(result.err().unwrap().contains("configuration directory"));
+            assert!(journal.exists());
         } else {
             assert!(result.unwrap().reloaded_store.unwrap().is_none());
+            assert!(!journal.exists());
         }
     }
-    assert_eq!(attempts, 2);
+    assert_eq!(attempts, 3);
     assert!(!path.exists() && !paths.credentials.exists() && !paths.model.exists());
 }
 

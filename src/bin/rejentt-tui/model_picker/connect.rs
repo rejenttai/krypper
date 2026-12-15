@@ -292,4 +292,70 @@ mod tests {
         assert!(!Review::fits("openai / gpt-4.1", (24, 6)));
         assert!(!Review::fits(&"A".repeat(31), (32, 6)));
     }
+    #[cfg(unix)]
+    #[test]
+    fn confirmation_requires_a_review_rendered_at_the_current_size() {
+        use crossterm::event::KeyEvent;
+        use ratatui::backend::TestBackend;
+        use std::{fs, process::Command};
+
+        const CHILD: &str = "REJENTT_TEST_CONNECTION_RESIZE_CONFIG";
+        let Some(config) = std::env::var_os(CHILD) else {
+            // Isolate HOME and settings without changing the other tests' environment.
+            let dir = tempfile::tempdir().unwrap();
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "model_picker::connect::tests::confirmation_requires_a_review_rendered_at_the_current_size",
+                    "--nocapture",
+                ])
+                .env(CHILD, dir.path())
+                .env("HOME", dir.path())
+                .env("XDG_CONFIG_HOME", dir.path())
+                .env_remove("REJENTT_CONFIG")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            return;
+        };
+        let path = std::path::PathBuf::from(config).join("rejentt/config.toml");
+        let mut menu = ModelMenu::open_for_chat(true).unwrap();
+        let label = "ollama / fixture-model";
+        menu.connection = Some(Step::Confirm(Review {
+            pending: Box::new(FirstConnection::prepare_ollama("fixture-model").unwrap()),
+            label: label.into(),
+            busy: false,
+        }));
+        let original = (56, 9);
+        let resized = (60, 9);
+        assert!(Review::fits(label, original) && Review::fits(label, resized));
+        let mut terminal = Terminal::new(TestBackend::new(original.0, original.1)).unwrap();
+        terminal.draw(|frame| menu.draw(frame)).unwrap();
+        let yes = || Event::Key(KeyEvent::new(KeyCode::Char('Y'), KeyModifiers::SHIFT));
+        assert!(matches!(
+            menu.confirm_event(yes(), resized),
+            MenuEffect::Unchanged
+        ));
+        assert!(matches!(menu.connection, Some(Step::Confirm(_))));
+        assert!(!path.exists());
+
+        let mut terminal = Terminal::new(TestBackend::new(resized.0, resized.1)).unwrap();
+        terminal.draw(|frame| menu.draw(frame)).unwrap();
+        assert!(matches!(
+            menu.confirm_event(yes(), resized),
+            MenuEffect::Notice(
+                "Chat and CLI default saved. Not verified. Start a new chat to use it."
+            )
+        ));
+        let saved = fs::read_to_string(path).unwrap();
+        assert!(saved.contains("provider = \"ollama\"") || saved.contains("provider = 'ollama'"));
+        assert!(saved.contains("fixture-model"));
+        assert!(menu.connection.is_none());
+    }
 }
