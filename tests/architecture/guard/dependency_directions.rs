@@ -970,7 +970,7 @@ fn collect_layer_module_files(
     };
     let mut alias_scopes = parent_alias_scopes;
     alias_scopes.push(LayerAliasScope::module(
-        layer_import_aliases(&file.items),
+        layer_import_aliases(&file.items, &module_path),
         module_path.clone(),
     ));
     collection.sources.push(LayerSource {
@@ -1027,7 +1027,7 @@ fn collect_layer_module_items(
             nested_module_path.push(ident_name(&module.ident));
             let mut nested_alias_scopes = alias_scopes.clone();
             nested_alias_scopes.push(LayerAliasScope::module(
-                layer_import_aliases(nested),
+                layer_import_aliases(nested, &nested_module_path),
                 nested_module_path.clone(),
             ));
             collect_layer_module_items(
@@ -1190,9 +1190,10 @@ fn scan_layer_source(source: &str, origin: &str, boundary: LayerBoundary) -> Vec
             boundary.name
         )];
     };
+    let module_path = vec![boundary.root_module.to_owned()];
     let aliases = vec![LayerAliasScope::module(
-        layer_import_aliases(&file.items),
-        vec![boundary.root_module.to_owned()],
+        layer_import_aliases(&file.items, &module_path),
+        module_path,
     )];
     scan_layer_dependency_file(&file, origin, aliases, boundary, &HashSet::new())
 }
@@ -1368,7 +1369,7 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
                 self.inspected_macro_scopes.push(imported_macros);
             }
             self.alias_scopes.push(LayerAliasScope::module(
-                layer_import_aliases(nested),
+                layer_import_aliases(nested, &nested_module_path),
                 nested_module_path,
             ));
             for item in nested {
@@ -1382,9 +1383,23 @@ impl Visit<'_> for LayerDependencyVisitor<'_> {
     }
 
     fn visit_block(&mut self, block: &syn::Block) {
+        let Some(module_path) = self
+            .alias_scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.module_path.clone())
+        else {
+            self.violations.push(format!(
+                "{}: unable to resolve production {} block module path for dependency scan",
+                self.origin, self.boundary.name
+            ));
+            syn::visit::visit_block(self, block);
+            return;
+        };
         self.alias_scopes
             .push(LayerAliasScope::block(layer_block_import_aliases(
                 &block.stmts,
+                &module_path,
             )));
         syn::visit::visit_block(self, block);
         self.alias_scopes.pop();
@@ -1668,7 +1683,7 @@ fn root_route_for_layer_path(
     }
 }
 
-fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
+fn layer_import_aliases(items: &[Item], module_path: &[String]) -> LayerImportAliases {
     let mut aliases = LayerImportAliases::default();
     for item in items {
         if item_is_test_only(item_attrs(item)) {
@@ -1678,10 +1693,13 @@ fn layer_import_aliases(items: &[Item]) -> LayerImportAliases {
             collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
         }
     }
-    aliases
+    normalize_layer_import_aliases(aliases, module_path)
 }
 
-fn layer_block_import_aliases(statements: &[syn::Stmt]) -> LayerImportAliases {
+fn layer_block_import_aliases(
+    statements: &[syn::Stmt],
+    module_path: &[String],
+) -> LayerImportAliases {
     let mut aliases = LayerImportAliases::default();
     for statement in statements {
         let syn::Stmt::Item(item) = statement else {
@@ -1694,7 +1712,50 @@ fn layer_block_import_aliases(statements: &[syn::Stmt]) -> LayerImportAliases {
             collect_layer_import_aliases(&item_use.tree, &mut Vec::new(), &mut aliases);
         }
     }
+    normalize_layer_import_aliases(aliases, module_path)
+}
+
+fn normalize_layer_import_aliases(
+    aliases: LayerImportAliases,
+    module_path: &[String],
+) -> LayerImportAliases {
     aliases
+        .into_iter()
+        .map(|(name, targets)| {
+            let targets = targets
+                .into_iter()
+                .map(|target| normalize_layer_import_target(&target, module_path))
+                .collect();
+            (name, targets)
+        })
+        .collect()
+}
+
+fn normalize_layer_import_target(target: &[String], module_path: &[String]) -> Vec<String> {
+    match target.first().map(String::as_str) {
+        Some("crate" | "$crate") => target.to_vec(),
+        Some("self") => {
+            let mut absolute = vec!["crate".to_owned()];
+            absolute.extend_from_slice(module_path);
+            absolute.extend_from_slice(&target[1..]);
+            absolute
+        }
+        Some("super") => {
+            let mut module = module_path.to_vec();
+            let mut index = 0;
+            while target.get(index).is_some_and(|segment| segment == "super") {
+                if module.pop().is_none() {
+                    return vec!["crate".to_owned()];
+                }
+                index += 1;
+            }
+            let mut absolute = vec!["crate".to_owned()];
+            absolute.extend(module);
+            absolute.extend_from_slice(&target[index..]);
+            absolute
+        }
+        _ => target.to_vec(),
+    }
 }
 
 fn collect_layer_import_aliases(
