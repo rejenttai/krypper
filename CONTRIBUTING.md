@@ -28,9 +28,11 @@ cargo test --all-targets --locked
 ```
 
 The required GitHub checks are the final evidence for the exact pull request
-head. The platform matrix runs the full suite on Linux and macOS; Windows is
-compile-checked and does not run the platform tests. Catalog changes also need
-the offline catalog check:
+head. The platform matrix runs all-target tests and documentation examples on
+Linux and macOS. Windows compiles all Rust targets, runs focused TUI tests, and
+executes native pseudoconsole and extracted-bundle smoke checks; it does not run
+the full all-target test suite, Clippy, or documentation examples. Catalog
+changes also need the offline catalog check:
 
 ```sh
 cargo run --locked --example generate_model_catalog -- --check
