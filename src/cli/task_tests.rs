@@ -16,7 +16,7 @@ use std::thread::{self, JoinHandle};
 
 #[cfg(unix)]
 #[test]
-fn task_cancellation_signal_sets_only_its_task_flag() {
+fn repeated_task_cancellation_signal_only_sets_its_task_flag() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
 
@@ -27,12 +27,13 @@ fn task_cancellation_signal_sets_only_its_task_flag() {
     )
     .expect("register task signal");
 
-    // SAFETY: this test registered SIGUSR1 above; the handler only sets the supplied atomic flag.
-    unsafe {
-        libc::raise(signal_hook::consts::SIGUSR1);
+    for _ in 0..2 {
+        // SAFETY: the live registration makes SIGUSR1 set only the task flag.
+        unsafe {
+            libc::raise(signal_hook::consts::SIGUSR1);
+        }
+        assert!(cancellation.load(Ordering::SeqCst));
     }
-
-    assert!(cancellation.load(Ordering::SeqCst));
 }
 
 struct TempWorkspace {
