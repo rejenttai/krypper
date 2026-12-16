@@ -72,6 +72,21 @@ remain separate.
 Choose a release version explicitly and change it through a reviewed pull
 request. Merging a version change does not create a tag or publish a release.
 
+## Local dev pre-release preflight
+
+Use a clean checkout of the selected, reviewed revision. At the checkout
+root, run the following with Git, Cargo and Python 3.10 or later, substituting
+the explicitly selected dev version and full commit SHA:
+
+```sh
+python3 scripts/preflight-dev-prerelease.py --version 0.0.0-dev.1 --revision FULL_COMMIT_SHA
+```
+
+The preflight rejects a dirty checkout, a mismatching HEAD, and a version
+that differs from either Cargo workspace package. Success prints JSON
+with the version, revision and proposed tag. It does not verify review or
+CI, build artifacts, reserve a version in a registry, create a tag or publish.
+
 ## Local source archive dry run
 
 On Linux, generate a source archive from a committed revision using Bash,
