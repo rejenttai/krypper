@@ -47,6 +47,17 @@ class PlatformPlanTests(unittest.TestCase):
                     MODULE.PLATFORMS,
                 )
 
+    def test_direct_or_grouped_std_imports_select_all(self):
+        records = b"M\0src/contracts/tool_call_id.rs\0"
+        for name in ("os", "fs", "process", "env", "path"):
+            for line in (f"use std::{name};", f"use std::{{io, {name}}};"):
+                with self.subTest(line=line):
+                    patch_text = f"+{line}\n".encode()
+                    self.assertEqual(self.select(records, patch_text), MODULE.PLATFORMS)
+
+        grouped = b"+use std :: {\n+    io,\n+    os::fd::AsRawFd,\n+};\n"
+        self.assertEqual(self.select(records, grouped), MODULE.PLATFORMS)
+
     def test_missing_base_invalid_diff_or_new_source_select_all(self):
         for records in (b"", b"M\0bad", b"A\0src/frontend/session_model.rs\0",
                         b"T\0docs/example.md\0", b"M\0\xff\0"):

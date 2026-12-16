@@ -26,8 +26,10 @@ PORTABLE = {
 }
 NATIVE = re.compile(
     r"\b(?:cfg|cfg_attr|target_\w+|unix|windows|macos|linux|"
-    r"unsafe|extern|libc|ffi|std::(?:os|fs|process|env|path)|"
-    r"include(?:_bytes|_str)?|link|PathBuf|OsStr|OsString|Command)\b",
+    r"unsafe|extern|libc|ffi|std\s*::\s*(?:os|fs|process|env|path)|"
+    r"include(?:_bytes|_str)?|link|PathBuf|OsStr|OsString|Command)\b"
+    # A grouped std import can hide a native name, including on another line.
+    r"|\bstd\s*::\s*\{",
     re.IGNORECASE,
 )
 
