@@ -54,6 +54,29 @@ class BundleSourceTest(unittest.TestCase):
             version_file.write_bytes(b"rejentt 0.2.0\n")
             self.assertEqual(SMOKE.verify_extracted_versions(cli, tui, version_file, root), "0.2.0")
 
+    @unittest.skipUnless(os.name == "posix", "version fixture uses /bin/sh")
+    def test_zip_version_preserves_the_entire_prerelease_identity(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cli, tui = root / "cli", root / "tui"
+
+            def write_version(path, label, prerelease):
+                path.write_text(f"#!/bin/sh\necho '{label} {prerelease}'\n", encoding="utf-8")
+                path.chmod(0o700)
+
+            write_version(cli, "rejentt", "0.0.0-dev.9")
+            write_version(tui, "rejentt-tui", "0.0.0-dev.10")
+            version_file = root / "VERSION"
+            version_file.write_bytes(b"rejentt 0.0.0-dev.9\n")
+            with self.assertRaisesRegex(
+                RuntimeError, "ZIP VERSION does not match extracted CLI and TUI package versions",
+            ):
+                SMOKE.verify_extracted_versions(cli, tui, version_file, root)
+            write_version(tui, "rejentt-tui", "0.0.0-dev.9")
+            self.assertEqual(
+                SMOKE.verify_extracted_versions(cli, tui, version_file, root), "0.0.0-dev.9"
+            )
+
     def test_extracted_cli_help_requires_optional_tui_pointer(self):
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
