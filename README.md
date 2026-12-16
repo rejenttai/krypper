@@ -99,14 +99,33 @@ From a source checkout after building:
 
 If Rejentt is already on your `PATH`, run `rejentt --version`.
 
+On Linux or macOS, run `./bin/rejentt` from the installed CLI/TUI bundle
+directory to open interactive chat. From another workspace, use the full path
+to the executable in your installation prefix. With the example prefixes
+in the guides above:
+
+| Platform | Open interactive chat from your workspace |
+| --- | --- |
+| Linux | `"$HOME/rejentt-local/bin/rejentt"` |
+| macOS | `"$HOME/rejentt-tests/local/bin/rejentt"` |
+
+If the installed executable is already on your `PATH`, type `rejentt` from
+your workspace instead. Keep the executable and its `rejentt-tui` companion
+in the same directory. The default source build above is CLI-only.
+Interactive chat is not yet available on native Windows. Use an explicit
+CLI command for redirected or scripted runs.
+
 ### 3. Run your first task without an API key
 
-Use the command that matches how you opened Rejentt above:
+Use the command that matches your installation and current directory. If you
+chose a different installation prefix, substitute that path:
 
 | How you opened Rejentt | Command |
 | --- | --- |
 | On `PATH` | `rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
-| Linux or macOS test bundle | `./bin/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
+| Linux or macOS, from the bundle directory | `./bin/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
+| Linux, from another workspace | `"$HOME/rejentt-local/bin/rejentt" task --no-config --goal "Try Rejentt" --max-actions 1` |
+| macOS, from another workspace | `"$HOME/rejentt-tests/local/bin/rejentt" task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Windows test bundle (PowerShell) | `.\bin\rejentt.exe task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Linux or macOS source build | `./target/release/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Windows source build (PowerShell) | `.\target\release\rejentt.exe task --no-config --goal "Try Rejentt" --max-actions 1` |
