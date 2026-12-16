@@ -3,7 +3,7 @@
 //! The turn result carries the observations; this module adapts them to the existing
 //! model-context contract without changing lifecycle state or prompt policy.
 
-use crate::agent_loop::WorkspaceObservation;
+use crate::contracts::goal_turn::WorkspaceObservation;
 use crate::harness::execution::workspace_action_name;
 use crate::task_lifecycle::WorkspaceSearchLocation;
 use serde_json::{json, Value};

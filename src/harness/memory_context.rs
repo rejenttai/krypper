@@ -11,7 +11,7 @@ use super::skill_context::{
     build_plan_prompt_with_targets_skills_and_repository_context,
     build_task_prompt_with_project_guidance_and_skills,
 };
-use crate::agent_loop::WorkspaceObservation;
+use crate::contracts::goal_turn::WorkspaceObservation;
 use crate::memory::{append_memory_context, MemoryContext};
 use crate::tools::skills::SkillContext;
 use std::path::PathBuf;
