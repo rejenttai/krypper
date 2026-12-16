@@ -4,7 +4,7 @@ use crate::editor::{visible_line_for_caret, Editor};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub(super) const HELP_COMMAND: &str = "/help";
@@ -181,19 +181,11 @@ impl Palette {
     }
 
     pub(super) fn render(&self, frame: &mut Frame<'_>) {
-        let frame_area = frame.area();
-        let width = frame_area.width.min(44);
-        let height = frame_area.height.min(6);
-        if width == 0 || height == 0 {
+        let area = super::modal::open(frame, 44, 6);
+        let (width, height) = (area.width, area.height);
+        if area.is_empty() {
             return;
         }
-        let area = Rect::new(
-            frame_area.x + (frame_area.width - width) / 2,
-            frame_area.y + (frame_area.height - height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, area);
         if !Self::entries_fit(width, height) {
             frame.render_widget(Paragraph::new("Esc: close"), area);
             frame.set_cursor_position((area.x, area.y));

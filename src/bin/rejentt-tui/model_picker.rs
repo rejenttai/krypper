@@ -40,14 +40,33 @@ impl Entry {
         match self {
             Self::Model { provider, model } => format!("{provider} / {model}"),
             Self::Provider { source, choice } => {
-                let method = match choice {
-                    Some((_, field)) => *field,
-                    None if source.connection_methods.is_empty() => "listed only",
-                    None => "CLI setup",
-                };
-                format!("{} / {method}", source.id)
+                format!("{} / {}", source.id, Self::method_label(source, *choice))
             }
         }
+    }
+
+    fn method_label(
+        source: &rejentt::frontend::provider_directory::ProviderDirectoryEntry,
+        choice: Option<(&'static str, &'static str)>,
+    ) -> &'static str {
+        match choice {
+            Some((_, field)) => field,
+            None if source.connection_methods.is_empty() => "listed only",
+            None => "CLI setup",
+        }
+    }
+
+    fn label_width(&self) -> u16 {
+        let (provider, model_or_method) = match self {
+            Self::Model { provider, model } => (*provider, *model),
+            Self::Provider { source, choice } => {
+                (source.id.as_str(), Self::method_label(source, *choice))
+            }
+        };
+        provider
+            .cell_width()
+            .saturating_add(3)
+            .saturating_add(model_or_method.cell_width())
     }
 
     fn matches(&self, needle: &str) -> bool {
@@ -131,6 +150,7 @@ pub(super) struct ModelMenu {
     selected: usize,
     failed: bool,
     rendered_size: (u16, u16),
+    rendered_viewport: (u16, u16),
 }
 
 enum Snapshot {
@@ -166,6 +186,7 @@ impl ModelMenu {
             selected: 0,
             failed: false,
             rendered_size: (0, 0),
+            rendered_viewport: (0, 0),
         })
     }
 
@@ -209,15 +230,56 @@ impl ModelMenu {
             .collect()
     }
 
-    pub(super) fn draw(&mut self, frame: &mut Frame<'_>) {
+    fn chat_width(&self) -> u16 {
+        // Grow for longer real choices rather than making a choice unusable
+        // on a terminal that can display it in full.
+        let widest_entry = self.entries.iter().map(Entry::label_width).max();
+        let review_width = match &self.connection {
+            Some(connect::Step::Confirm(review)) => Some(review.label_width()),
+            _ => None,
+        };
+        widest_entry
+            .into_iter()
+            .chain(review_width)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(4)
+            .max(62)
+    }
+
+    pub(super) fn draw_in_chat(&mut self, frame: &mut Frame<'_>) {
+        let viewport = frame.area();
+        self.rendered_viewport = (viewport.width, viewport.height);
+        let height = viewport.height.saturating_sub(4).clamp(5, 12);
+        let area = super::modal::open(frame, self.chat_width(), height);
+        self.draw_content(frame, area);
+    }
+
+    pub(super) fn handle_in_chat(&mut self, event: Event, viewport: (u16, u16)) -> MenuEffect {
+        // A re-centered dialog may have the same dimensions after a terminal
+        // resize. Activation still needs a frame drawn in the current viewport.
+        if self.rendered_viewport != viewport {
+            self.rendered_size = (0, 0);
+        }
+        self.handle(event, self.rendered_size)
+    }
+
+    fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
-        self.rendered_size = (area.width, area.height);
         frame.render_widget(Clear, area);
+        self.draw_content(frame, area);
+    }
+
+    fn draw_content(&mut self, frame: &mut Frame<'_>, area: Rect) {
+        self.rendered_size = (area.width, area.height);
+        if area.is_empty() {
+            return;
+        }
         let title = match self.connection.as_ref() {
             None => " Configured models | access unverified ",
             Some(connect::Step::Provider(_)) => " Connect: required key or local model ",
             Some(connect::Step::Ollama) => {
-                self.draw_local_model(frame);
+                self.draw_local_model(frame, area);
                 return;
             }
             Some(connect::Step::Recovery(field)) => {
@@ -241,19 +303,58 @@ impl ModelMenu {
             }
             Some(connect::Step::Model(_)) => " First default: choose a model ",
             Some(connect::Step::Confirm(review)) => {
-                review.draw(frame);
+                review.draw(frame, area);
                 return;
             }
         };
-        draw(
-            frame,
-            title,
-            &self.matches(),
-            &self.search,
-            self.selected,
-            self.groups.is_none() && !self.failed,
-            self.failed,
-        );
+        self.draw_list(frame, area, title);
+    }
+
+    fn draw_list(&self, frame: &mut Frame<'_>, area: Rect, title: &str) {
+        if area.width < 8 || area.height < 5 {
+            frame.render_widget(Paragraph::new("Esc: close"), area);
+            return;
+        }
+        let matches = self.matches();
+        let block = Block::default().title(title).borders(Borders::ALL);
+        let bounds = block.inner(area);
+        frame.render_widget(block, area);
+        let row = |offset| Rect::new(bounds.x, bounds.y + offset, bounds.width, 1);
+        let (query, col) =
+            visible_line_for_caret(self.search.text(), self.search.cursor(), bounds.width - 2);
+        frame.render_widget(Paragraph::new(format!("> {query}")), row(0));
+        frame.set_cursor_position((bounds.x + (col + 2).min(bounds.width - 1), bounds.y));
+        let available = usize::from(bounds.height - 2);
+        let first = self.selected.saturating_sub(available - 1);
+        for (i, entry) in matches.iter().enumerate().skip(first).take(available) {
+            let current = i == self.selected;
+            let marker = if current { "> " } else { "  " };
+            let style = if current {
+                Style::default().fg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{marker}{}", entry.label())).style(style),
+                row(1 + (i - first) as u16),
+            );
+        }
+        let hint = if self.failed {
+            "Settings unavailable. Esc: close"
+        } else if self.groups.is_none() {
+            "Loading settings. Esc: close"
+        } else if matches.is_empty() && self.search.text().is_empty() {
+            "No models. Chat: /connect or rejentt setup."
+        } else if matches.is_empty() {
+            "No matches. Esc: close"
+        } else if matches[self.selected].target().is_none() {
+            "Not available here. Esc: close"
+        } else if !fits(area.width, area.height, matches[self.selected]) {
+            "Widen to select. Esc: close"
+        } else {
+            "Enter: choose | Esc: close"
+        };
+        frame.render_widget(Paragraph::new(hint), row(bounds.height - 1));
     }
 
     pub(super) fn handle(&mut self, event: Event, current_size: (u16, u16)) -> MenuEffect {
@@ -423,68 +524,12 @@ fn rows(groups: &[ConfiguredModelGroup<'static>]) -> Vec<Entry> {
 }
 
 fn fits(width: u16, height: u16, entry: &Entry) -> bool {
-    width >= 8
-        && height >= 5
-        && usize::from(entry.label().as_str().cell_width()) + 4 <= usize::from(width)
+    width >= 8 && height >= 5 && usize::from(entry.label_width()) + 4 <= usize::from(width)
 }
 
 // A resize can be observed here before its input event is dispatched.
 fn can_activate(rendered: (u16, u16), current: (u16, u16), entry: &Entry) -> bool {
     rendered == current && fits(rendered.0, rendered.1, entry)
-}
-
-fn draw(
-    frame: &mut Frame<'_>,
-    title: &str,
-    matches: &[&Entry],
-    search: &Editor,
-    selected: usize,
-    loading: bool,
-    failed: bool,
-) {
-    let area = frame.area();
-    if area.width < 8 || area.height < 5 {
-        frame.render_widget(Paragraph::new("Esc: close"), area);
-        return;
-    }
-    let block = Block::default().title(title).borders(Borders::ALL);
-    let bounds = block.inner(area);
-    frame.render_widget(block, area);
-    let row = |offset| Rect::new(bounds.x, bounds.y + offset, bounds.width, 1);
-    let (query, col) = visible_line_for_caret(search.text(), search.cursor(), bounds.width - 2);
-    frame.render_widget(Paragraph::new(format!("> {query}")), row(0));
-    frame.set_cursor_position((bounds.x + (col + 2).min(bounds.width - 1), bounds.y));
-    let available = usize::from(bounds.height - 2);
-    let first = selected.saturating_sub(available - 1);
-    for (i, entry) in matches.iter().enumerate().skip(first).take(available) {
-        let current = i == selected;
-        let marker = if current { "> " } else { "  " };
-        let style = if current {
-            Style::default().fg(Color::Cyan)
-        } else {
-            Style::default()
-        };
-        frame.render_widget(
-            Paragraph::new(format!("{marker}{}", entry.label())).style(style),
-            row(1 + (i - first) as u16),
-        );
-    }
-    let hint = if failed {
-        "Settings unavailable. Esc: close"
-    } else if loading {
-        "Loading settings. Esc: close"
-    } else if matches.is_empty() && search.text().is_empty() {
-        "No models. Chat: /connect or rejentt setup."
-    } else if matches.is_empty() {
-        "No matches. Esc: close"
-    } else if matches[selected].target().is_none() {
-        "Not available here. Esc: close"
-    } else if !fits(area.width, area.height, matches[selected]) {
-        "Widen to select. Esc: close"
-    } else {
-        "Enter: choose | Esc: close"
-    };
-    frame.render_widget(Paragraph::new(hint), row(bounds.height - 1));
 }
 
 #[cfg(test)]
@@ -504,6 +549,44 @@ mod tests {
         assert!(!can_activate((80, 24), (81, 24), &entry));
         assert!(!can_activate((80, 24), (80, 25), &entry));
         assert!(can_activate((80, 24), (80, 24), &entry));
+    }
+
+    #[test]
+    fn overlay_does_not_activate_an_old_frame_after_recentering() {
+        use crossterm::event::KeyEvent;
+        use ratatui::backend::TestBackend;
+
+        let (_sender, receiver) = mpsc::sync_channel(1);
+        let mut menu = ModelMenu {
+            receiver,
+            connection: None,
+            groups: Some(Vec::new()),
+            entries: vec![Entry::Model {
+                provider: "ollama",
+                model: "fixture",
+            }],
+            search: Editor::default(),
+            selected: 0,
+            failed: false,
+            rendered_size: (0, 0),
+            rendered_viewport: (0, 0),
+        };
+        let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|frame| menu.draw_in_chat(frame)).unwrap();
+        let initial_size = menu.rendered_size;
+        assert!(matches!(
+            menu.handle_in_chat(enter(), (82, 24)),
+            MenuEffect::Unchanged | MenuEffect::Redraw
+        ));
+
+        terminal.backend_mut().resize(82, 24);
+        terminal.draw(|frame| menu.draw_in_chat(frame)).unwrap();
+        assert_eq!(initial_size, menu.rendered_size);
+        assert!(matches!(
+            menu.handle_in_chat(enter(), (82, 24)),
+            MenuEffect::Select("ollama", "fixture")
+        ));
     }
 
     #[test]
