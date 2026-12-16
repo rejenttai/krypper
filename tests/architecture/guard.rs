@@ -1,5 +1,5 @@
-#[path = "guard/dependency_directions.rs"]
-mod dependency_directions;
+#[path = "guard/brain_dependencies.rs"]
+mod brain_dependencies;
 
 use proc_macro2::{Ident, TokenStream, TokenTree};
 use std::collections::{HashMap, HashSet};
@@ -411,12 +411,11 @@ fn resolve_module(
         } else {
             file_path.parent()?
         };
-        let file_path = base.join(value.value());
-        // A file selected by `#[path]` resolves children beside itself.
-        let module_dir = file_path.parent()?.to_path_buf();
         return Some(ResolvedModule {
-            file_path,
-            module_dir,
+            file_path: base.join(value.value()),
+            // Rust treats a file selected by `#[path]` like a `mod.rs` file.
+            // Its child modules therefore resolve beside that selected file.
+            module_dir: base.to_path_buf(),
         });
     }
     let name = ident_name(&module.ident);
@@ -451,19 +450,11 @@ pub(super) fn scan_source(source: &str, origin: &str) -> Vec<String> {
 }
 
 pub(super) fn scan_brain_layer_dependencies(root: &Path) -> Vec<String> {
-    dependency_directions::scan_brain_layer_dependencies(root)
+    brain_dependencies::scan_brain_layer_dependencies(root)
 }
 
 pub(super) fn scan_brain_layer_source(source: &str, origin: &str) -> Vec<String> {
-    dependency_directions::scan_brain_layer_source(source, origin)
-}
-
-pub(super) fn scan_harness_layer_dependencies(root: &Path) -> Vec<String> {
-    dependency_directions::scan_harness_layer_dependencies(root)
-}
-
-pub(super) fn scan_harness_layer_source(source: &str, origin: &str) -> Vec<String> {
-    dependency_directions::scan_harness_layer_source(source, origin)
+    brain_dependencies::scan_brain_layer_source(source, origin)
 }
 
 pub(super) fn scan_source_at_depth(source: &str, origin: &str, module_depth: usize) -> Vec<String> {
@@ -704,7 +695,6 @@ impl Visit<'_> for DirectionVisitor<'_> {
             &self.origin,
             &mut HashSet::new(),
             self.violations,
-            true,
         );
         inspect_use_tree(
             &item.tree,
@@ -3751,31 +3741,27 @@ fn root_path_starts_with_brain(segments: &[String]) -> bool {
 }
 
 fn impl_item_is_test_only(item: &syn::ImplItem) -> bool {
-    item_is_test_only(impl_item_attrs(item))
-}
-
-fn impl_item_attrs(item: &syn::ImplItem) -> &[Attribute] {
-    match item {
+    let attributes = match item {
         syn::ImplItem::Const(item) => &item.attrs,
         syn::ImplItem::Fn(item) => &item.attrs,
         syn::ImplItem::Type(item) => &item.attrs,
         syn::ImplItem::Macro(item) => &item.attrs,
-        _ => &[],
-    }
+        syn::ImplItem::Verbatim(_) => return false,
+        _ => return false,
+    };
+    item_is_test_only(attributes)
 }
 
 fn trait_item_is_test_only(item: &syn::TraitItem) -> bool {
-    item_is_test_only(trait_item_attrs(item))
-}
-
-fn trait_item_attrs(item: &syn::TraitItem) -> &[Attribute] {
-    match item {
+    let attributes = match item {
         syn::TraitItem::Const(item) => &item.attrs,
         syn::TraitItem::Fn(item) => &item.attrs,
         syn::TraitItem::Type(item) => &item.attrs,
         syn::TraitItem::Macro(item) => &item.attrs,
-        _ => &[],
-    }
+        syn::TraitItem::Verbatim(_) => return false,
+        _ => return false,
+    };
+    item_is_test_only(attributes)
 }
 
 const PRELUDE_MACROS: &[&str] = &[
@@ -3847,9 +3833,6 @@ fn attribute_is_inspected(
     module_depth: usize,
     crate_root_brain_exports: &HashSet<String>,
 ) -> bool {
-    if attribute.path().segments.len() != 1 {
-        return false;
-    }
     match path_label(attribute.path()).as_str() {
         "allow" | "cfg" | "doc" | "ignore" | "link" | "non_exhaustive" | "test" => true,
         "path" => match &attribute.meta {
@@ -4132,23 +4115,6 @@ fn inspected_macro_imports(
     file_path: &Path,
     violations: &mut Vec<String>,
 ) -> HashSet<String> {
-    inspected_macro_imports_with_glob_policy(items, file_path, violations, true)
-}
-
-pub(super) fn inspected_macro_imports_for_dependency_scan<'a>(
-    items: impl IntoIterator<Item = &'a Item>,
-    file_path: &Path,
-    violations: &mut Vec<String>,
-) -> HashSet<String> {
-    inspected_macro_imports_with_glob_policy(items, file_path, violations, false)
-}
-
-fn inspected_macro_imports_with_glob_policy<'a>(
-    items: impl IntoIterator<Item = &'a Item>,
-    file_path: &Path,
-    violations: &mut Vec<String>,
-    fail_closed_on_glob: bool,
-) -> HashSet<String> {
     let mut imported = HashSet::new();
     for item in items {
         if item_is_test_only(item_attrs(item)) {
@@ -4161,7 +4127,6 @@ fn inspected_macro_imports_with_glob_policy<'a>(
                 &file_path.display().to_string(),
                 &mut imported,
                 violations,
-                fail_closed_on_glob,
             ),
             Item::ExternCrate(item)
                 if item
@@ -4186,19 +4151,11 @@ fn inspect_macro_import_tree(
     origin: &str,
     imported: &mut HashSet<String>,
     violations: &mut Vec<String>,
-    fail_closed_on_glob: bool,
 ) {
     match tree {
         UseTree::Path(path) => {
             prefix.push(ident_name(&path.ident));
-            inspect_macro_import_tree(
-                &path.tree,
-                prefix,
-                origin,
-                imported,
-                violations,
-                fail_closed_on_glob,
-            );
+            inspect_macro_import_tree(&path.tree, prefix, origin, imported, violations);
             prefix.pop();
         }
         UseTree::Name(name) => {
@@ -4240,20 +4197,11 @@ fn inspect_macro_import_tree(
             }
         }
         UseTree::Glob(_) => {
-            if fail_closed_on_glob {
-                violations.push(format!("{origin}: glob imports can hide production macros"));
-            }
+            violations.push(format!("{origin}: glob imports can hide production macros"))
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                inspect_macro_import_tree(
-                    item,
-                    prefix,
-                    origin,
-                    imported,
-                    violations,
-                    fail_closed_on_glob,
-                );
+                inspect_macro_import_tree(item, prefix, origin, imported, violations);
             }
         }
     }

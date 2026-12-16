@@ -31,6 +31,7 @@
   "permission_mode": "ask",
   "provider": "openai",
   "provider_profile_count": 0,
+  "provider_profiles": [],
   "provider_readiness": {
     "configured": false,
     "discoverable": true,
