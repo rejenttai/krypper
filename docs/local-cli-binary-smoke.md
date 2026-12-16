@@ -226,12 +226,21 @@ They do not register an uninstaller or change your system `PATH`. This
 procedure is only for those test bundles, not for a source checkout or
 another install method.
 
-1. Exit any CLI or TUI session running from that directory.
-2. Check the exact install directory you used. If it is still a disposable
-   directory containing only the installed test bundle, remove that directory.
-   If you added files you want to keep, leave the directory in place and
-   remove only the files installed by the bundle. Do not remove the parent,
-   your workspace, or your user configuration, credentials, or task history.
+1. Exit any CLI or TUI session running from the install directory, and move
+   your shell to an existing directory outside it.
+2. Check the exact install directory you used. If it contains only the
+   disposable test bundle, remove that directory. If it also contains files
+   you want to keep, list the contents of the original verified test archive
+   and use the member names to identify installed files under that prefix:
+
+   - Linux tarball: `tar -tzf /path/to/rejentt-local-linux-x86_64.tar.gz`
+   - macOS ZIP: `python3 -m zipfile -l /path/to/rejentt-cli-tui-smoke.zip`
+   - Windows ZIP (PowerShell): `python -m zipfile -l .\rejentt-cli-tui-smoke.zip`
+
+   The list includes notices and metadata, and the Linux bundle also includes
+   `bin/rejentt-sandbox-runner`. Remove only files you can identify as
+   disposable bundle files. Do not remove the parent, your workspace, or
+   your user configuration, credentials, or task history.
 3. If you manually added that directory's `bin` to `PATH`, remove only that
    entry. To check the cleanup, use the same full executable paths under
    the test prefix that you used to start Rejentt. A bare `rejentt` command
