@@ -854,6 +854,8 @@ fn interact(
     >,
 ) -> io::Result<ExitCode> {
     let mut input = Editor::default();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let native_theme = view::native_chat::NativeTheme::read();
     let mut palette = None::<palette::Palette>;
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let mut model_menu = None::<model_picker::ModelMenu>;
@@ -984,57 +986,80 @@ fn interact(
                         || local_activity.map_or("", local_read::ReadActivity::label),
                         |result| result.text.as_str(),
                     );
-                    let conversation = if let Some(selection) =
-                        task.session_model().filter(|_| prompt.is_empty())
-                    {
-                        let mut lines = vec![if selection.active_route().is_some() {
-                            "Commands: Ctrl+P or /help"
+                    let fixture_conversation = || {
+                        if task.is_model() && prompt.is_empty() {
+                            let mut lines = vec![
+                                "Rejentt local model fixture",
+                                "Read-only task using synthetic Ollama.",
+                                "Commands: Ctrl+P or /help",
+                            ];
+                            if let Some(warning) = local_warning {
+                                lines.push(warning);
+                            }
+                            Text::from(lines.join("\n"))
                         } else {
-                            "No manual model selected. /connect or rejentt setup."
-                        }];
-                        if let Some(warning) = local_warning {
-                            lines.push(warning);
+                            local_read::conversation(&history, &prompt, previous, local_warning)
                         }
-                        Text::from(lines.join("\n"))
-                    } else if task.is_model() && prompt.is_empty() {
-                        let mut lines = vec![
-                            "Rejentt local model fixture",
-                            "Read-only task using synthetic Ollama.",
-                            "Commands: Ctrl+P or /help",
-                        ];
-                        if let Some(warning) = local_warning {
-                            lines.push(warning);
-                        }
-                        Text::from(lines.join("\n"))
-                    } else {
-                        local_read::conversation(&history, &prompt, previous, local_warning)
                     };
                     let cancelling = pending_local
                         .as_ref()
                         .is_some_and(local_read::RunningRead::cancellation_requested);
-                    view::render_state(
-                        frame,
-                        input.text(),
-                        input.cursor(),
-                        conversation,
-                        if cancelling {
-                            view::ComposerStatus::LocalCancellationPending
-                        } else if local_busy && !local_started {
-                            view::ComposerStatus::Starting
-                        } else if let Some(bright) = working_pulse.bright() {
-                            view::ComposerStatus::LocalWorking { bright }
+                    let status = if cancelling {
+                        view::ComposerStatus::LocalCancellationPending
+                    } else if local_busy && !local_started {
+                        view::ComposerStatus::Starting
+                    } else if let Some(bright) = working_pulse.bright() {
+                        view::ComposerStatus::LocalWorking { bright }
+                    } else {
+                        view::ComposerStatus::Task(if local_busy {
+                            Some(rejentt::task_lifecycle::TaskState::Running)
+                        } else if local_warning.is_some() {
+                            None
                         } else {
-                            view::ComposerStatus::Task(if local_busy {
-                                Some(rejentt::task_lifecycle::TaskState::Running)
-                            } else if local_warning.is_some() {
-                                None
-                            } else {
-                                local_result.as_ref().and_then(|result| result.state)
-                            })
-                        },
-                        task.composer_mode(),
-                        &mut reply,
-                    );
+                            local_result.as_ref().and_then(|result| result.state)
+                        })
+                    };
+                    if let local_read::LocalTask::SessionChat(workspace, selection) = task {
+                        view::native_chat::render(
+                            frame,
+                            view::native_chat::NativeFrame {
+                                history: &history,
+                                prompt: &prompt,
+                                reply_text: local_result
+                                    .as_ref()
+                                    .map_or("", |result| result.text.as_str()),
+                                activity: if local_result.is_none() {
+                                    local_activity.map(local_read::ReadActivity::label)
+                                } else {
+                                    None
+                                },
+                                reply_complete: local_result
+                                    .as_ref()
+                                    .and_then(|result| result.state)
+                                    == Some(rejentt::task_lifecycle::TaskState::Succeeded),
+                                draft: input.text(),
+                                caret: input.cursor(),
+                                directory: workspace.display_path(),
+                                route: selection
+                                    .active_route()
+                                    .map(|route| (&*route.provider, &*route.model)),
+                                warning: local_warning,
+                                status,
+                                theme: native_theme,
+                            },
+                            &mut reply,
+                        );
+                    } else {
+                        view::render_state(
+                            frame,
+                            input.text(),
+                            input.cursor(),
+                            fixture_conversation(),
+                            status,
+                            task.composer_mode(),
+                            &mut reply,
+                        );
+                    }
                     if let Some(menu) = model_menu.as_mut() {
                         menu.draw_in_chat(frame);
                     } else if let Some(menu) = &palette {

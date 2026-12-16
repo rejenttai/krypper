@@ -27,37 +27,7 @@ pub(crate) fn render_state(
     // Keep the composer and caret usable on a one-row terminal. Allocate the
     // real task state (or draft line count) next, then the transcript and hints.
     let input_height = u16::from(height > 0) + extra_rows;
-    let (label, color, cancellable, pulse_color) = match status_state {
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-        ComposerStatus::Starting => ("starting", Color::Yellow, true, None),
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-        ComposerStatus::LocalCancellationPending => ("cancelling", Color::Yellow, true, None),
-        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-        ComposerStatus::LocalWorking { bright } => (
-            "running",
-            Color::Yellow,
-            true,
-            Some(if bright {
-                Color::LightYellow
-            } else {
-                Color::Yellow
-            }),
-        ),
-        ComposerStatus::Task(state) => {
-            let color = match state {
-                Some(TaskState::Running) => Color::Yellow,
-                Some(TaskState::Succeeded) => Color::Green,
-                Some(TaskState::Cancelled | TaskState::Failed) => Color::Red,
-                _ => Color::Cyan,
-            };
-            (
-                state.map_or("", TaskState::as_str),
-                color,
-                state == Some(TaskState::Running),
-                None,
-            )
-        }
-    };
+    let (label, color, cancellable, pulse_color) = task_status(status_state);
     let status_height = u16::from(height >= 2 && (!label.is_empty() || line_count > 1));
     // The active route belongs to the composer, not the scrolling transcript.
     // Keep input and task status first, then the route before optional hints.
@@ -92,45 +62,7 @@ pub(crate) fn render_state(
         frame.render_widget(paragraph.scroll((offset, 0)), body);
     }
 
-    // Keep the active draft line and its grapheme-aligned caret in view.
-    let mut caret = (area.x, area.y);
-    if !input_area.is_empty() {
-        let prefix = &input[..input_cursor];
-        let active = prefix.bytes().filter(|&ch| ch == b'\n').count();
-        let line_cursor = prefix.rsplit('\n').next().unwrap_or_default().len();
-        let height = usize::from(input_area.height);
-        let start = active.saturating_sub(height - 1);
-        for (row, line) in input.split('\n').skip(start).take(height).enumerate() {
-            let y = input_area.y + row as u16;
-            let area = Rect::new(input_area.x, y, input_area.width, 1);
-            let selected = start + row == active;
-            let position = if selected { line_cursor } else { line.len() };
-            let indent = if area.width >= 3 { 2 } else { 0 };
-            let text_width = area.width - indent;
-            let (content, col) = if selected {
-                visible_line_for_caret(line, position, text_width)
-            } else {
-                visible_line(line, position, text_width)
-            };
-            let marker = match (indent, row) {
-                (0, _) => "",
-                (_, 0) => "› ",
-                _ => "  ",
-            };
-            frame.render_widget(
-                Line::from(vec![
-                    Span::styled(marker, Style::default().fg(Color::Cyan)),
-                    Span::raw(content),
-                ]),
-                area,
-            );
-            if selected {
-                caret = (area.x + indent + col, y);
-            }
-        }
-    }
-    // A visible caret also avoids Ratatui's hidden-cursor Drop path on output errors.
-    frame.set_cursor_position(caret);
+    paint_draft(frame, input, input_cursor, input_area, None, false);
     let mut hints_area = keys;
     if let Some(route) = route {
         // Never show a clipped identity that could be mistaken for a shorter ID.
@@ -167,4 +99,111 @@ pub(crate) fn render_state(
         key_hints(&mode, cancellable, hints_area.width)
     };
     frame.render_widget(Line::from(hints), hints_area);
+}
+
+pub(super) fn task_status(
+    status_state: ComposerStatus,
+) -> (&'static str, Color, bool, Option<Color>) {
+    match status_state {
+        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        ComposerStatus::Starting => ("starting", Color::Yellow, true, None),
+        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        ComposerStatus::LocalCancellationPending => ("cancelling", Color::Yellow, true, None),
+        #[cfg(any(test, target_os = "linux", target_os = "macos"))]
+        ComposerStatus::LocalWorking { bright } => (
+            "running",
+            Color::Yellow,
+            true,
+            Some(if bright {
+                Color::LightYellow
+            } else {
+                Color::Yellow
+            }),
+        ),
+        ComposerStatus::Task(state) => {
+            let color = match state {
+                Some(TaskState::Running) => Color::Yellow,
+                Some(TaskState::Succeeded) => Color::Green,
+                Some(TaskState::Cancelled | TaskState::Failed) => Color::Red,
+                _ => Color::Cyan,
+            };
+            (
+                state.map_or("", TaskState::as_str),
+                color,
+                state == Some(TaskState::Running),
+                None,
+            )
+        }
+    }
+}
+
+pub(super) fn paint_draft(
+    frame: &mut Frame<'_>,
+    input: &str,
+    input_cursor: usize,
+    input_area: Rect,
+    placeholder: Option<&'static str>,
+    preserve_wide_input: bool,
+) {
+    // Keep the active draft line and its grapheme-aligned caret in view.
+    let mut caret = (input_area.x, input_area.y);
+    if !input_area.is_empty() {
+        let prefix = &input[..input_cursor];
+        let active = prefix.bytes().filter(|&ch| ch == b'\n').count();
+        let line_cursor = prefix.rsplit('\n').next().unwrap_or_default().len();
+        let height = usize::from(input_area.height);
+        let start = active.saturating_sub(height - 1);
+        for (row, line) in input.split('\n').skip(start).take(height).enumerate() {
+            let y = input_area.y + row as u16;
+            let area = Rect::new(input_area.x, y, input_area.width, 1);
+            let selected = start + row == active;
+            let position = if selected { line_cursor } else { line.len() };
+            let indent = if area.width >= 3 + u16::from(preserve_wide_input) {
+                2
+            } else {
+                0
+            };
+            let text_width = area.width - indent;
+            let (content, col) = if selected {
+                visible_line_for_caret(line, position, text_width)
+            } else {
+                visible_line(line, position, text_width)
+            };
+            let marker = match (indent, row) {
+                (0, _) => "",
+                (_, 0) => "› ",
+                _ => "  ",
+            };
+            frame.render_widget(
+                Line::from(vec![
+                    Span::styled(
+                        marker,
+                        if preserve_wide_input {
+                            Style::default().add_modifier(ratatui::style::Modifier::BOLD)
+                        } else {
+                            Style::default().fg(Color::Cyan)
+                        },
+                    ),
+                    if input.is_empty() {
+                        placeholder
+                            .map(|label| {
+                                Span::styled(
+                                    label,
+                                    Style::default().add_modifier(ratatui::style::Modifier::DIM),
+                                )
+                            })
+                            .unwrap_or_else(|| Span::raw(content))
+                    } else {
+                        Span::raw(content)
+                    },
+                ]),
+                area,
+            );
+            if selected {
+                caret = (area.x + indent + col, y);
+            }
+        }
+    }
+    // A visible caret also avoids Ratatui's hidden-cursor Drop path on output errors.
+    frame.set_cursor_position(caret);
 }

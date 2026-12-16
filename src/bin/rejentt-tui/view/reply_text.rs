@@ -1,7 +1,7 @@
 //! Presentation of headings, checklists, fenced code, and diff examples for read-only viewers.
 
 use ratatui::style::{Color, Modifier, Style};
-use ratatui::text::{Line, Text};
+use ratatui::text::{Line, Span, Text};
 use std::ops::Range;
 
 /// Style simple headings, checklists and complete fences in recorded reply text. Keep
@@ -81,6 +81,146 @@ pub(crate) fn live_reply_text_with_fold_ranges<'a>(
     let folded = folded.unwrap_or_default();
     collapse_diff_bodies(&mut presented, &folded);
     (presented, folded)
+}
+
+/// Render genuine assistant text for native chat's role surface. The caller supplies the
+/// role gutter and only passes text accepted by the existing terminal capture boundary.
+/// This never infers stream, tool, error, reasoning, approval or patch events from prose.
+/// Live tails and unfinished/unsupported fences stay literal until a safe boundary.
+pub(crate) fn native_assistant_text(text: &str, complete: bool) -> Text<'_> {
+    let source: Vec<_> = text.lines().collect();
+    let stable = source
+        .len()
+        .saturating_sub(usize::from(!complete && !text.ends_with('\n')));
+    let mut lines = Vec::with_capacity(source.len());
+    let mut i = 0;
+    while i < stable {
+        let line = source[i];
+        if let Some((_, marker, width, info)) = fence_prefix(line) {
+            let info = info.trim_matches([' ', '\t']);
+            // A backtick inside a backtick info string is not an opening fence.
+            if marker != b'\x60' || !info.contains('\x60') {
+                let end = (i + 1..stable).find(|&row| {
+                    fence_prefix(source[row]).is_some_and(|(_, close, count, tail)| {
+                        marker == close
+                            && count >= width
+                            && tail.trim_matches([' ', '\t']).is_empty()
+                    })
+                });
+                let Some(end) = end else {
+                    lines.extend(source[i..].iter().copied().map(Line::raw));
+                    return Text::from(lines);
+                };
+                if info
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
+                {
+                    let first = lines.len();
+                    lines.extend(source[i + 1..end].iter().copied().map(Line::raw));
+                    let body = &mut lines[first..];
+                    if info.eq_ignore_ascii_case("diff") {
+                        emphasize_diff_hunks(body);
+                    } else {
+                        for row in body {
+                            row.style = Style::default().fg(Color::Cyan);
+                        }
+                    }
+                } else {
+                    lines.extend(source[i..=end].iter().copied().map(Line::raw));
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        if simple_heading(line) {
+            let title = line.trim_start_matches('#').trim_start_matches(' ');
+            lines.push(
+                Line::from(native_inline(title))
+                    .style(Style::default().add_modifier(Modifier::BOLD)),
+            );
+        } else if let Some(item) = line.strip_prefix("- ").or_else(|| line.strip_prefix("* ")) {
+            if item.is_empty() {
+                lines.push(Line::raw(line));
+            } else {
+                let mut spans = vec![Span::styled(
+                    "• ",
+                    Style::default().add_modifier(Modifier::DIM),
+                )];
+                if simple_checklist(line, 0, &[]) {
+                    spans.extend(native_inline(item));
+                    lines.push(
+                        Line::from(spans).style(Style::default().add_modifier(Modifier::ITALIC)),
+                    );
+                } else {
+                    spans.extend(native_inline(item));
+                    lines.push(Line::from(spans));
+                }
+            }
+        } else {
+            lines.push(Line::from(native_inline(line)));
+        }
+        i += 1;
+    }
+    lines.extend(source[stable..].iter().copied().map(Line::raw));
+    Text::from(lines)
+}
+
+// Small independently authored subset. Preserve unsupported syntax as literal text;
+// these are display spans, not interpreted terminal links or selectable actions.
+fn native_inline(line: &str) -> Vec<Span<'_>> {
+    let mut cursor = 0;
+    let mut start = 0;
+    let mut spans = Vec::new();
+    while cursor < line.len() {
+        let tail = &line[cursor..];
+        let marker = if tail.starts_with("**") {
+            "**"
+        } else if tail.starts_with('\x60') {
+            "\x60"
+        } else {
+            ""
+        };
+        let escaped = cursor > 0 && line.as_bytes()[cursor - 1] == b'\\';
+        if !escaped && !marker.is_empty() {
+            let inside = &tail[marker.len()..];
+            // Leave adjacent/multiple markers, escaping and empty spans literal.
+            if let Some(end) = inside.find(marker) {
+                let value = &inside[..end];
+                let after = &inside[end + marker.len()..];
+                let extra = marker.chars().next().expect("nonempty marker");
+                if !value.is_empty()
+                    && !value.starts_with(extra)
+                    && !value.ends_with('\\')
+                    && !after.starts_with(extra)
+                    && (marker == "\x60" || value.trim() == value)
+                {
+                    if start < cursor {
+                        spans.push(Span::raw(&line[start..cursor]));
+                    }
+                    let style = if marker == "**" {
+                        Style::default().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::Cyan)
+                    };
+                    spans.push(Span::styled(value, style));
+                    cursor += marker.len() * 2 + end;
+                    start = cursor;
+                    continue;
+                }
+                // Don't reinterpret a suffix of an unsupported construct.
+                cursor += marker.len() * 2 + end;
+                continue;
+            }
+            // A delimiter never closes after this byte position on this line.
+            cursor += marker.len();
+        } else {
+            cursor += tail.chars().next().expect("nonempty input").len_utf8();
+        }
+    }
+    if start < line.len() {
+        spans.push(Span::raw(&line[start..]));
+    }
+    spans
 }
 
 fn collapse_diff_bodies(text: &mut Text<'_>, folded: &[Range<usize>]) {
@@ -880,5 +1020,59 @@ mod tests {
             .unwrap();
         assert_eq!(render(&capture), Some(Color::Cyan));
         assert_eq!(capture.live_status(false).label(32), "Outcome: failed");
+    }
+}
+
+#[cfg(test)]
+mod native_content_tests {
+    use super::*;
+
+    fn displayed(line: &Line<'_>) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn assistant_markdown_styles_headings_lists_and_only_complete_inline_spans() {
+        let input = "# Local inspection\nUse **review** and \x60rg\x60 in ส่วนนี้.\n- [x] Recorded\nWorking: literal user-visible prose";
+        let shown = native_assistant_text(input, true);
+        assert_eq!(displayed(&shown.lines[0]), "Local inspection");
+        assert!(shown.lines[0].style.add_modifier.contains(Modifier::BOLD));
+        assert_eq!(displayed(&shown.lines[1]), "Use review and rg in ส่วนนี้.");
+        assert_eq!(shown.lines[1].spans[3].style.fg, Some(Color::Cyan));
+        assert_eq!(displayed(&shown.lines[2]), "• [x] Recorded");
+        assert!(shown.lines[2].style.add_modifier.contains(Modifier::ITALIC));
+        assert_eq!(shown.lines[3].style, Style::default());
+    }
+
+    #[test]
+    fn a_stream_tail_does_not_reinterpret_unclosed_or_unsupported_fences() {
+        let input = "Heading\n~~~sh\n  echo test\n~~~";
+        let live = native_assistant_text(input, false);
+        assert_eq!(displayed(&live.lines[1]), "~~~sh");
+        assert_eq!(live.lines[2].style, Style::default());
+        let final_view = native_assistant_text(input, true);
+        assert_eq!(final_view.lines.len(), 2);
+        assert_eq!(displayed(&final_view.lines[1]), "  echo test");
+        assert_eq!(final_view.lines[1].style.fg, Some(Color::Cyan));
+        let unsupported = "~~~sh annotation\n**keep raw**\n~~~";
+        let content = native_assistant_text(unsupported, true);
+        assert_eq!(displayed(&content.lines[1]), "**keep raw**");
+        let partial_inline = native_assistant_text("**draft**", false);
+        assert_eq!(displayed(&partial_inline.lines[0]), "**draft**");
+    }
+
+    #[test]
+    fn a_diff_example_colors_only_verified_change_prefixes() {
+        let example = "~~~diff\n--- before.txt\n+++ after.txt\n@@ -1 +1 @@\n-old\n+new\n~~~";
+        let styled = native_assistant_text(example, true);
+        assert_eq!(styled.lines[0].style.fg, Some(Color::Cyan));
+        assert_eq!(styled.lines[1].style.fg, Some(Color::Cyan));
+        assert_eq!(styled.lines[3].style.fg, Some(Color::Red));
+        assert_eq!(styled.lines[4].style.fg, Some(Color::Green));
+        let incomplete = native_assistant_text("~~~diff\n@@ -2,2 +2,2 @@\n-old\n+new\n~~~", true);
+        assert!(incomplete
+            .lines
+            .iter()
+            .all(|row| row.style.fg == Some(Color::Cyan)));
     }
 }

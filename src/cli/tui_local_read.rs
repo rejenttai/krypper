@@ -31,6 +31,11 @@ impl LocalReadWorkspace {
             .map_err(|_| io::Error::other("could not capture selected workspace"))
     }
 
+    /// Display only: task access remains bound to the captured root.
+    pub fn display_path(&self) -> &Path {
+        self.0.path()
+    }
+
     pub fn validate_path(path: &str) -> io::Result<()> {
         if path.is_empty()
             || path.len() > 4096

@@ -9,6 +9,8 @@ use rejentt::task_lifecycle::TaskState;
 use std::collections::VecDeque;
 
 mod composer_state;
+#[cfg(any(test, target_os = "linux", target_os = "macos"))]
+pub(super) mod native_chat;
 mod reply_text;
 mod viewport;
 pub(super) use composer_state::render_state;
@@ -221,8 +223,25 @@ const MAX_PREVIEW_HISTORY: usize = 7;
 
 #[derive(Default)]
 pub(super) struct PreviewHistory {
-    turns: VecDeque<String>,
+    turns: VecDeque<Exchange>,
     omitted: bool,
+}
+
+struct Exchange {
+    prompt: String,
+    reply: String,
+    outcome: &'static str,
+}
+
+impl Exchange {
+    fn legacy_text(&self) -> String {
+        let mut turn = format!("You: {}\n", self.prompt);
+        if !self.reply.is_empty() {
+            turn.push_str(&format!("Rejentt: {}\n", self.reply));
+        }
+        turn.push_str(&format!("[{}]", self.outcome));
+        turn
+    }
 }
 
 impl PreviewHistory {
@@ -237,12 +256,11 @@ impl PreviewHistory {
             self.turns.pop_front();
             self.omitted = true;
         }
-        let mut turn = format!("You: {prompt}\n");
-        if !reply.is_empty() {
-            turn.push_str(&format!("Rejentt: {reply}\n"));
-        }
-        turn.push_str(&format!("[{outcome}]"));
-        self.turns.push_back(turn);
+        self.turns.push_back(Exchange {
+            prompt: prompt.to_owned(),
+            reply: reply.to_owned(),
+            outcome,
+        });
     }
 
     pub(super) fn conversation<'a>(&'a self, prompt: &str, reply: &str) -> Text<'a> {
@@ -260,7 +278,9 @@ impl PreviewHistory {
                 .push(Line::raw("[Earlier turns omitted]"));
         }
         for turn in &self.turns {
-            conversation.lines.extend(Text::from(turn.as_str()).lines);
+            conversation
+                .lines
+                .extend(Text::from(turn.legacy_text()).lines);
             conversation.lines.push(Line::default());
         }
         conversation

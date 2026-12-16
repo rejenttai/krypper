@@ -615,15 +615,24 @@ class StatusRow:
                         self.foreground = int(params.split(b";", 3)[2])
                 index = match.end()
                 continue
-            if self.track_prompt_marker and byte == 0xe2:
-                marker = b"\xe2\x80\xba"  # one terminal cell, shown here as ASCII ">"
-                tail = data[index:index + len(marker)]
-                if marker.startswith(tail) and len(tail) < len(marker):
-                    self.pending = tail
-                    return
-                if tail == marker:
-                    byte = ord(">")
-                    index += len(marker) - 1
+            if self.track_prompt_marker and byte in (0xe2, 0xc2):
+                # These role/context glyphs consume one cell, even when the
+                # terminal patch is fragmented between UTF-8 bytes.
+                glyphs = (
+                    (b"\xe2\x80\xba", ord(">")),  # composer/user prompt
+                    (b"\xe2\x80\xa2", ord("*")),  # assistant role
+                    (b"\xe2\x80\xa6", ord(".")),  # compact path ellipsis
+                    (b"\xc2\xb7", ord(".")),     # context/activity separator
+                )
+                fragment = data[index:index + 3]
+                for glyph, ascii_cell in glyphs:
+                    if len(fragment) < len(glyph) and glyph.startswith(fragment):
+                        self.pending = data[index:]
+                        return
+                    if fragment.startswith(glyph):
+                        byte = ascii_cell
+                        index += len(glyph) - 1
+                        break
             if self.track_box and byte == 0xe2:
                 tail = data[index:index + 3]
                 if len(tail) < 3 and any(prefix.startswith(tail) or tail.startswith(prefix)
@@ -2346,8 +2355,18 @@ def smoke_configured_model_picker(binary):
     print("Unix PTY: configured picker returns the exact pair, with no settings writes")
 
 
-SAVED_CHAT_FOOTER = b" ollama / fixture-model | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
-SELECTED_CHAT_FOOTER = b" openai / gpt-4.1 | Ask   Enter: send | Ctrl+O: newline | Esc: exit"
+SAVED_CHAT_FOOTER = b"ollama / fixture-model"
+SELECTED_CHAT_FOOTER = b"openai / gpt-4.1"
+
+
+def wait_native_transcript(screen, master, marker, timeout=8):
+    """Wait for the real body, independent of history and responsive footer height."""
+    deadline = time.monotonic() + timeout
+    while not any(marker in b" ".join(cells.split()) for row, cells in screen.rows.items() if 4 < row < 20):
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([master], [], [], left)[0]:
+            raise RuntimeError(f"native transcript missing {marker!r}: {screen.rows!r}")
+        screen.feed(os.read(master, 4096))
 
 
 def smoke_chat_model_modal(binary, *, capture_dispatch=False):
@@ -2380,23 +2399,23 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     stdin=slave, stdout=slave, stderr=subprocess.PIPE if capture_dispatch else slave,
                     start_new_session=True,
                     env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
-                         "PATH": os.defpath, "TERM": "xterm-256color",
+                         "PATH": os.defpath, "TERM": "xterm-256color", "COLORTERM": "truecolor", "COLORFGBG": "15;0",
                          "OPENAI_API_KEY": "synthetic-picker-not-for-network"},
                 )
-                screen = StatusRow(80, rows=(2, 3, 7, 9, 10, 11, 12, 22, 23), track_box=True)
-                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                screen = StatusRow(80, rows=range(1, 25), track_box=True, track_prompt_marker=True)
+                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23, contains=True)
                 def wait_draft_at_caret():
                     deadline = time.monotonic() + 5
-                    while b"abcd" not in bytes(screen.rows[22]) or (screen.row, screen.column) != (22, 6):
+                    while b"abcd" not in bytes(screen.rows[21]) or (screen.row, screen.column) != (21, 5):
                         remaining = max(0, deadline - time.monotonic())
                         if not select.select([master], [], [], remaining)[0]:
-                            raise RuntimeError(f"draft or caret missing: {screen.rows[22]!r}, col={screen.column}")
+                            raise RuntimeError(f"draft or caret missing: {screen.rows[21]!r}, col={screen.column}")
                         screen.feed(os.read(master, 4096))
 
                 if case == "slash":
                     os.write(master, b"/model")
                     deadline = time.monotonic() + 5
-                    while b"/model" not in bytes(screen.rows[22]):
+                    while b"/model" not in bytes(screen.rows[21]):
                         if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
                             raise RuntimeError("literal /model did not reach the composer")
                         screen.feed(os.read(master, 4096))
@@ -2409,9 +2428,9 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                 screen.feed(wait_for(master, b"Enter: choose"))
                 os.write(master, b"gpt-4.1")
                 screen.wait_for(master, b"> openai / gpt-4.1", row=9, contains=True)
-                if b"Configured models" not in screen.rows[7] or b"Ask" not in screen.rows[23]:
+                if b"Configured models" not in screen.rows[7] or SAVED_CHAT_FOOTER not in screen.rows[23]:
                     raise RuntimeError("model picker replaced the chat instead of overlaying it")
-                if case != "slash" and b"abcd" not in screen.rows[22]:
+                if case != "slash" and b"abcd" not in screen.rows[21]:
                     raise RuntimeError("model picker replaced the underlying draft")
 
                 if choose:
@@ -2420,27 +2439,27 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     os.write(master, b"\r\r" if capture_dispatch else b"\r")
                     if capture_dispatch and select.select([process.stderr, fixture.socket], [], [], 0.30)[0]:
                         raise RuntimeError("prequeued Enter submitted the preserved draft")
-                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, contains=True)
                     if case == "palette":
                         wait_draft_at_caret()
                     if capture_dispatch:
                         # Enter after the selected route and caret are visible is intentional.
                         os.write(master, b"X\r")
-                        screen.wait_for(master, b" Rejentt: No task outcome available.", row=3)
-                        screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                        wait_native_transcript(screen, master, b"No task outcome available.")
+                        screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, contains=True)
                 else:
                     os.write(master, b"\x1b")
                     screen.wait_for(master, b"> m", row=11, contains=True)
                     screen.wait_for(master, b"> Models", row=12, contains=True)
                     os.write(master, b"\x1b")
-                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23, contains=True)
                     wait_draft_at_caret()
                     if select.select([fixture.socket], [], [], 0.15)[0]:
                         raise RuntimeError("cancelling the model menu queued a request before submit")
                     os.write(master, b"X\r")
                     fixture.step(1)
-                    screen.wait_for(master, b" Rejentt: fixture completed", row=3)
-                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                    wait_native_transcript(screen, master, b"fixture completed")
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23, contains=True)
                     # The first reply replaced the welcome text. Switch without
                     # submitting again; the footer must still track the selection.
                     os.write(master, b"/model\r")
@@ -2448,8 +2467,8 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     os.write(master, b"gpt-4.1")
                     screen.wait_for(master, b"> openai / gpt-4.1", row=9, contains=True)
                     os.write(master, b"\r")
-                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
-                    screen.wait_for(master, b" Rejentt: fixture completed", row=3)
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, contains=True)
+                    wait_native_transcript(screen, master, b"fixture completed")
                 if select.select([fixture.socket], [], [], 0.15)[0]:
                     raise RuntimeError("the model menu left an unexpected request queued")
                 os.write(master, b"\x1b")
@@ -2500,48 +2519,48 @@ def exercise_first_connection(binary, cli, local):
             try:
                 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
                 env = {"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": os.defpath,
-                       "TERM": "xterm-256color"}
+                       "TERM": "xterm-256color", "COLORTERM": "truecolor", "COLORFGBG": "15;0"}
                 if not local and case != "removed":
                     env["OPENAI_API_KEY"] = marker
                 process = subprocess.Popen(
                     [str(binary), "--take-terminal", "--chat", str(workspace)],
                     stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env,
                 )
-                screen = StatusRow(80, rows=(1, 2, 3, 4, 7, 9, 10, 11, 12, 22, 23), track_box=True)
-                def wait_for_draft(text, column):
+                screen = StatusRow(80, rows=range(1, 25), track_box=True, track_prompt_marker=True)
+                def wait_for_draft(text, column, row=22):
                     deadline = time.monotonic() + 5
-                    while screen.rows[22].strip() != text or (screen.row, screen.column) != (22, column):
+                    while text not in screen.rows[row] or (screen.row, screen.column) != (row, column):
                         if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
                             raise RuntimeError("connect draft or caret not restored")
                         screen.feed(os.read(master, 4096))
 
                 if case == "removed":
-                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, contains=True)
                     os.write(master, b"/model")
-                    wait_for_draft(b"/model", 10)
+                    wait_for_draft(b"/model", 9, row=21)
                     os.write(master, b"\r")
                     screen.feed(wait_for(master, b"setup."))
                     os.write(master, b"\x1b")
                     # The footer is also visible behind the picker. Wait
                     # for the returned composer caret before pressing Esc
                     # again, so the terminal cannot decode the two as Alt+Esc.
-                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, cursor=(22, 4))
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23, cursor=(21, 3), contains=True)
                 elif case == "restart":
-                    screen.wait_for(master, SAVED_CHAT_FOOTER if local else SELECTED_CHAT_FOOTER, row=23)
+                    screen.wait_for(master, SAVED_CHAT_FOOTER if local else SELECTED_CHAT_FOOTER, row=23, contains=True)
                 else:
-                    screen.wait_for(master, empty, row=2, contains=True)
+                    screen.wait_for(master, empty, row=5, contains=True)
                     if case == "cancel":
                         os.write(master, b"abcd\x1b[D\x1b[D")
-                        wait_for_draft(b"abcd", 6)
+                        wait_for_draft(b"abcd", 5)
                         os.write(master, b"\x10connect")
                         screen.feed(wait_for(master, b"Connect"))
                     else:
                         os.write(master, b"/connect")
-                        wait_for_draft(b"/connect", 12)
+                        wait_for_draft(b"/connect", 11)
                     os.write(master, b"\r")
                     screen.feed(wait_for(master, b"Enter: choose"))
                     if b"Connect: required key" not in screen.rows[7] or not any(
-                        empty in screen.rows[row] for row in (1, 2, 3, 4)
+                        empty in screen.rows[row] for row in (1, 2, 3, 4, 5, 6)
                     ):
                         raise RuntimeError("connection picker must be centered over the chat")
                     if local:
@@ -2588,16 +2607,12 @@ def exercise_first_connection(binary, cli, local):
                         screen.wait_for(master, b"> connect", row=11, contains=True)
                         screen.wait_for(master, b"> Connect", row=12, contains=True)
                         os.write(master, b"\x1b")
-                        screen.wait_for(master, empty, row=2, contains=True)
-                        wait_for_draft(b"abcd", 6)
+                        screen.wait_for(master, empty, row=5, contains=True)
+                        wait_for_draft(b"abcd", 5)
                     else:
                         os.write(master, b"y")
-                        screen.wait_for(
-                            master,
-                            b" Chat and CLI default saved. Not verified. Start a new chat to use it.",
-                            row=3,
-                        )
-                        screen.wait_for(master, empty, row=2, contains=True)
+                        wait_native_transcript(screen, master, b"Chat and CLI default saved.")
+                        screen.wait_for(master, empty, row=5, contains=True)
                 os.write(master, b"\x1b")
                 screen.feed(wait_for(master, b"\x1b[?1049l"))
                 if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original or any(workspace.iterdir()):
@@ -2646,13 +2661,15 @@ def smoke_bare_nested_connect(cli):
                 [str(cli)], cwd=work, stdin=slave, stdout=slave, stderr=slave,
                 start_new_session=True,
                 env={"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": os.defpath,
-                     "TERM": "xterm-256color"},
+                     "TERM": "xterm-256color", "COLORTERM": "truecolor", "COLORFGBG": "15;0"},
             )
             screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True, track_box=True)
+            screen.wait_for(master, b"Rejentt", row=2, contains=True)
+            screen.wait_for(master, b"Ctrl+P commands", row=24, contains=True)
             empty = b"No manual model selected. /connect or rejentt setup."
-            screen.wait_for(master, empty, row=2, contains=True)
+            screen.wait_for(master, empty, row=5, contains=True)
             os.write(master, b"draft\x1b[D\x1b[D")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
+            screen.wait_for(master, b"> draft", row=22, cursor=(22, 6), contains=True)
             os.write(master, b"\x10connect")
             screen.wait_for(master, b"> Connect", row=12, contains=True)
             os.write(master, b"\r\r")
@@ -2670,9 +2687,9 @@ def smoke_bare_nested_connect(cli):
             screen.wait_for(master, b"> connect", row=11, contains=True)
             screen.wait_for(master, b"> Connect", row=12, contains=True)
             os.write(master, b"\x1b")
-            screen.wait_for(master, b" > draft", row=22, cursor=(22, 7))
+            screen.wait_for(master, b"> draft", row=22, cursor=(22, 6), contains=True)
             os.write(master, b"X")
-            screen.wait_for(master, b" > draXft", row=22, cursor=(22, 8))
+            screen.wait_for(master, b"> draXft", row=22, cursor=(22, 7), contains=True)
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original
@@ -2702,7 +2719,7 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
     saved = config.read_text(encoding="utf-8")
-    env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath, "TERM": "xterm-256color"}
+    env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath, "TERM": "xterm-256color", "COLORTERM": "truecolor", "COLORFGBG": "15;0"}
     if override:
         env["REJENTT_CONFIG"] = str(config)
     with OllamaFixture(
@@ -2723,15 +2740,15 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                 env=env,
             )
-            screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
-            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+            screen = StatusRow(80, rows=range(1, 25), track_prompt_marker=True)
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23, contains=True)
             os.write(master, goal.encode())
             # Wait for a complete native draft frame, not an inter-key delay.
-            screen.wait_for(master, b"   " + goal.encode(), row=22)
+            screen.wait_for(master, b"> " + goal.encode(), row=21, contains=True)
             if select.select([provider.socket], [], [], 0.15)[0]:
                 raise RuntimeError("opening or editing the chat sent a request")
             os.write(master, b"\r")
-            screen.wait_for(master, (" You: " + goal).encode(), row=2)
+            wait_native_transcript(screen, master, ("> " + goal).encode())
             try:
                 provider.step(1)
             except RuntimeError as error:
@@ -2744,8 +2761,8 @@ def exercise_saved_session(binary, root, config, work, *, override, bare=False):
                     for row in (2, 3, 4, 21, 22, 23)
                 }
                 raise RuntimeError(f"submitted native chat did not reach fixture: {observed}") from error
-            screen.wait_for(master, b" Rejentt: fixture completed", row=3)
-            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+            wait_native_transcript(screen, master, b"fixture completed")
+            screen.wait_for(master, SAVED_CHAT_FOOTER, row=23, contains=True)
             os.write(master, b"\x1b")
             wait_for(master, b"\x1b[?1049l")
             if (
