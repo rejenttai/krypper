@@ -1,13 +1,13 @@
 """Exercise checkout and version identity in the disposable bundle smoke helper."""
 
 import importlib.util
+import json
 from pathlib import Path
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
-import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -18,13 +18,21 @@ SMOKE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SMOKE)
 
 
+@unittest.skipUnless(shutil.which("cargo"), "requires Cargo to inspect workspace metadata")
 class WorkspaceVersionTest(unittest.TestCase):
     def test_private_sandbox_requirement_matches_the_workspace_version(self):
-        root = SCRIPT.parents[1]
-        with (root / "Cargo.toml").open("rb") as manifest:
-            workspace = tomllib.load(manifest)
-        version = workspace["workspace"]["package"]["version"]
-        self.assertEqual(workspace["dependencies"]["rejentt-sandbox"].get("version"), f"={version}")
+        output = subprocess.check_output(
+            ["cargo", "metadata", "--format-version", "1", "--no-deps", "--locked", "--offline"],
+            cwd=SCRIPT.parents[1],
+            text=True,
+            timeout=20,
+        )
+        packages = {package["name"]: package for package in json.loads(output)["packages"]}
+        product = packages["rejentt"]
+        sandbox = packages["rejentt-sandbox"]
+        dependency = next(dep for dep in product["dependencies"] if dep["name"] == sandbox["name"])
+        self.assertEqual(sandbox["version"], product["version"])
+        self.assertEqual(dependency["req"], f'={product["version"]}')
 
 
 @unittest.skipUnless(shutil.which("git"), "requires Git")
