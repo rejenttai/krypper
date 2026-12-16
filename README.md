@@ -117,12 +117,15 @@ CLI command for redirected or scripted runs.
 
 ### 3. Run your first task without an API key
 
-Use the command that matches how you opened Rejentt above:
+Use the command that matches your installation and current directory. If you
+chose a different installation prefix, substitute that path:
 
 | How you opened Rejentt | Command |
 | --- | --- |
 | On `PATH` | `rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
-| Linux or macOS test bundle | `./bin/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
+| Linux or macOS, from the bundle directory | `./bin/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
+| Linux, from another workspace | `"$HOME/rejentt-local/bin/rejentt" task --no-config --goal "Try Rejentt" --max-actions 1` |
+| macOS, from another workspace | `"$HOME/rejentt-tests/local/bin/rejentt" task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Windows test bundle (PowerShell) | `.\bin\rejentt.exe task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Linux or macOS source build | `./target/release/rejentt task --no-config --goal "Try Rejentt" --max-actions 1` |
 | Windows source build (PowerShell) | `.\target\release\rejentt.exe task --no-config --goal "Try Rejentt" --max-actions 1` |
