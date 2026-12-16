@@ -5,6 +5,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      full_platforms:
+        description: 'Run all three platforms (required for release qualification)'
+        type: boolean
+        default: false
 # Supersede only runs for the same PR; preserve every main push, schedule,
 # and manual run as independent verification evidence.
 concurrency:
@@ -29,9 +34,35 @@ jobs:
         id: plan
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          # Temporary maintainer-approved allocation pause. Restore false in a
+          # reviewed change once native macOS capacity is reliable again.
+          MACOS_CI_PAUSED: 'true'
+          FULL_PLATFORMS: ${{ inputs.full_platforms && 'true' || 'false' }}
         shell: bash
         run: |
           set -euo pipefail
+          # An explicit manual qualification overrides the temporary pause.
+          # Ordinary PRs and main pushes still require Linux and Windows.
+          case "$MACOS_CI_PAUSED" in
+            true|false) ;;
+            *) echo "::error::Invalid macOS CI policy"; exit 1 ;;
+          esac
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL_PLATFORMS" == true ]]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'scope=full' >> "$GITHUB_OUTPUT"
+            echo '### Platform selection: full (explicit manual qualification)' >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$MACOS_CI_PAUSED" == true ]]; then
+            echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+            echo 'scope=macos-paused' >> "$GITHUB_OUTPUT"
+            {
+              echo '### Platform selection: Linux and Windows'
+              echo 'macOS: NOT_RUN (temporary maintainer-approved CI pause; not a pass).'
+              echo 'Full native qualification is required before release.'
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           # On a PR, use the base revision's classifier so changes to that
           # classifier cannot narrow their own verification. Initial rollout
           # or unavailable base data defaults to the complete matrix.
@@ -193,7 +224,10 @@ jobs:
           PLATFORM_RESULT: ${{ needs.verify-platforms.result }}
         run: |
           printf '### Platform verification: %s (%s)\n' "$PLATFORM_RESULT" "$PLATFORM_SCOPE" >> "$GITHUB_STEP_SUMMARY"
-          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "linux-only" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
+          if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
+            echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "linux-only" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
             echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
             exit 1
           fi

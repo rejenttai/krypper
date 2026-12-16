@@ -1,7 +1,11 @@
 """Offline platform-plan fixtures, including conservative fallbacks."""
 import importlib.util
+import json
+import os
 from pathlib import Path
 import subprocess
+import tempfile
+from textwrap import dedent
 import unittest
 from unittest.mock import patch
 
@@ -69,6 +73,62 @@ class PlatformPlanTests(unittest.TestCase):
     def test_main_and_manual_always_select_full(self):
         for event in ("push", "workflow_dispatch", "unknown"):
             self.assertEqual(MODULE.plan(event, "", "")[0], MODULE.PLATFORMS)
+
+
+class WorkflowPauseTests(unittest.TestCase):
+    # Exercise the actual planner shell step, rather than a second policy
+    # implementation. No checkout, network, or GitHub credentials needed.
+    def select(self, event, full="false", paused="true"):
+        workflow = SCRIPT.parents[1] / ".github/workflows/verify.yml"
+        source = workflow.read_text(encoding="utf-8")
+        step = source.split("      - name: Select platform verification scope\n", 1)[1]
+        shell = dedent(step.split("        run: |\n", 1)[1].split("  verify-platforms:\n", 1)[0])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, summary = Path(tmp) / "out", Path(tmp) / "summary"
+            env = {
+                **os.environ,
+                "GITHUB_EVENT_NAME": event,
+                "MACOS_CI_PAUSED": paused,
+                "FULL_PLATFORMS": full,
+                "GITHUB_OUTPUT": str(out),
+                "GITHUB_STEP_SUMMARY": str(summary),
+                "RUNNER_TEMP": tmp,
+                "BASE_SHA": "",
+            }
+            result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, text=True)
+            if result.returncode:
+                return result.returncode, {}, ""
+            values = dict(line.split("=", 1) for line in out.read_text().splitlines())
+            return result.returncode, values, summary.read_text()
+
+    def test_normal_events_require_linux_and_windows_without_macos(self):
+        for event in ("pull_request", "push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                code, values, summary = self.select(event)
+                self.assertEqual(code, 0)
+                self.assertEqual(values["scope"], "macos-paused")
+                self.assertEqual(
+                    json.loads(values["matrix"])["include"],
+                    [MODULE.PLATFORMS[0], MODULE.PLATFORMS[2]],
+                )
+                self.assertIn("NOT_RUN", summary)
+
+    def test_only_manual_full_qualification_overrides_pause(self):
+        code, values, _ = self.select("workflow_dispatch", full="true")
+        self.assertEqual(code, 0)
+        self.assertEqual(values["scope"], "full")
+        self.assertEqual(json.loads(values["matrix"])["include"], MODULE.PLATFORMS)
+        _, values, _ = self.select("pull_request", full="true")
+        self.assertEqual(values["scope"], "macos-paused")
+
+    def test_restore_and_invalid_policy(self):
+        code, values, _ = self.select("pull_request", paused="false")
+        self.assertEqual(code, 0)
+        self.assertEqual(values["scope"], "full")  # missing base fails closed
+        self.assertEqual(json.loads(values["matrix"])["include"], MODULE.PLATFORMS)
+        code, values, _ = self.select("push", paused="invalid")
+        self.assertNotEqual(code, 0)
+        self.assertFalse(values)
 
 
 if __name__ == "__main__":
