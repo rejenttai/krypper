@@ -8,6 +8,7 @@ const COMPACT_MAX_ROWS: u16 = 20;
 const OUTER_HORIZONTAL: u16 = 2;
 const OUTER_VERTICAL: u16 = 1;
 const MAX_DRAFT_ROWS: u16 = 6;
+const DRAFT_PLACEHOLDER: &str = "Write a draft...";
 
 struct Shell {
     root: View,
@@ -111,6 +112,8 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .max_height(MAX_DRAFT_ROWS)
         .max_length(4096)
         .wrap(WrapMode::Word)
+        .placeholder(DRAFT_PLACEHOLDER)
+        .placeholder_color(theme.muted)
         .colors(theme.foreground, theme.background)
         .focused_colors(theme.foreground, theme.background)
         .bind("shift+enter", EditorAction::Newline)
@@ -122,6 +125,7 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .bg(theme.background)
         .border(BorderStyle::Rounded)
         .border_color(theme.muted)
+        .focus_border_color(theme.focus)
         .shrink(0.0)
         .child(&prompt)
         .child(&draft);
@@ -258,6 +262,59 @@ mod tests {
         assert!(bottom.contains('╰') && bottom.contains('╯'));
         assert!(area.screen_y + f64::from(area.height) <= 21.0);
         assert!(shell.draft.text().is_empty());
+    }
+
+    #[test]
+    fn placeholder_is_visible_only_for_empty_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let empty = app.render();
+        let row = shell.draft.rect().screen_y as u32;
+        assert!(empty.row(row).contains("rite a draft..."));
+        assert!(shell.draft.text().is_empty());
+
+        app.paste("real input");
+        let filled = app.render();
+        let row = shell.draft.rect().screen_y as u32;
+        assert!(filled.row(row).contains("real input"));
+        assert!(!filled.row(row).contains("rite a draft..."));
+        assert_eq!(shell.draft.text(), "real input");
+
+        shell.draft.perform(EditorAction::SelectAll);
+        shell.draft.perform(EditorAction::Backspace);
+        let cleared = app.render();
+        let row = shell.draft.rect().screen_y as u32;
+        assert!(cleared.row(row).contains("rite a draft..."));
+        assert!(shell.draft.text().is_empty());
+    }
+
+    #[test]
+    fn native_focus_border_tracks_editor_without_resetting_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        app.paste("retained draft");
+        shell.draft.perform(EditorAction::MoveLeft);
+        let offset = shell.draft.cursor_offset();
+        let focused = app.render();
+        let area = shell.composer.rect();
+        let x = area.screen_x as u32 + 1;
+        let y = area.screen_y as u32;
+        assert_eq!(focused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert!(shell.draft.is_focused());
+
+        app.blur();
+        let blurred = app.render();
+        assert_eq!(blurred.cell(x, y).unwrap().fg, app.theme().muted);
+        assert!(!shell.draft.is_focused());
+        assert_eq!(shell.draft.text(), "retained draft");
+        assert_eq!(shell.draft.cursor_offset(), offset);
+
+        shell.draft.focus();
+        let refocused = app.render();
+        assert_eq!(refocused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert!(shell.draft.is_focused());
+        assert_eq!(shell.draft.text(), "retained draft");
+        assert_eq!(shell.draft.cursor_offset(), offset);
     }
 
     #[test]
