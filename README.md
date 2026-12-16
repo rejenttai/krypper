@@ -68,7 +68,9 @@ the local installation guides:
 
 The commands install into a new folder without changing `PATH` or
 downloading files. The local guides do not promise other architectures,
-in-place upgrades, signing, or full platform parity.
+in-place upgrades, signing, or full platform parity. See how to
+[remove a local test bundle](docs/local-cli-binary-smoke.md#remove-a-local-test-bundle-installation)
+after your trial.
 
 **No test bundle?** Install the Rust toolchain described in
 [CONTRIBUTING.md](CONTRIBUTING.md), then build from source:
