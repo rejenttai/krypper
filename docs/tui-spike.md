@@ -1,5 +1,7 @@
 # Rejentt TUI preview and read-only viewers
 
+For the proposed replacement presentation, see the [terminal interface design proposal](tui-design.md). It does not describe current implemented behavior.
+
 Use `rejentt-tui --help` (or `-h`) to see the modes available on your platform
 without taking over the terminal.
 
