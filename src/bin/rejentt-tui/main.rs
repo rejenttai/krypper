@@ -7,6 +7,7 @@ mod editor;
 mod live;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_read;
+mod modal;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod model_picker;
 mod palette;
@@ -772,6 +773,76 @@ fn view_events(
     }
 }
 
+const MODAL_ACTIVATION_BUDGET: usize = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ModalActivation {
+    Drained(Option<Event>),
+    Pending,
+}
+
+/// In a legacy PTY, a held Enter may arrive as multiple Press events. Once
+/// Enter changes the active surface, drain the ready Enter burst without
+/// dispatching it to the new surface. Yield after a bounded batch so a
+/// continuously ready stream cannot starve shutdown, runtime work, or redraw.
+fn finish_modal_activation(
+    mut next_ready: impl FnMut() -> io::Result<Option<Event>>,
+) -> io::Result<(ModalActivation, bool)> {
+    let mut resized = false;
+    for _ in 0..MODAL_ACTIVATION_BUDGET {
+        match next_ready()? {
+            None => return Ok((ModalActivation::Drained(None), resized)),
+            // Passive notifications do not break the key burst. A resize
+            // still needs a frame, including after a prior batch drew.
+            Some(Event::Resize(..)) => resized = true,
+            Some(Event::FocusGained | Event::FocusLost) => {}
+            Some(Event::Key(key)) if key.code == KeyCode::Enter && key.modifiers.is_empty() => {}
+            Some(event) => return Ok((ModalActivation::Drained(Some(event)), resized)),
+        }
+    }
+    Ok((ModalActivation::Pending, resized))
+}
+
+#[cfg(test)]
+#[test]
+fn modal_boundary_yields_after_a_burst_batch_and_does_not_replay_leftovers() {
+    let enter = || Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    let paste = || Event::Paste("keep this draft".into());
+    let mut reads = 0;
+    assert_eq!(
+        finish_modal_activation(|| {
+            reads += 1;
+            Ok(Some(enter()))
+        })
+        .unwrap(),
+        (ModalActivation::Pending, false)
+    );
+    assert_eq!(reads, MODAL_ACTIVATION_BUDGET);
+
+    let mut queue = std::iter::repeat_with(enter)
+        .take(MODAL_ACTIVATION_BUDGET + 1)
+        .chain([
+            Event::Resize(81, 24),
+            enter(),
+            Event::Resize(82, 24),
+            paste(),
+            enter(),
+        ]);
+    assert_eq!(
+        finish_modal_activation(|| Ok(queue.next())).unwrap(),
+        (ModalActivation::Pending, false)
+    );
+    assert_eq!(
+        finish_modal_activation(|| Ok(queue.next())).unwrap(),
+        (ModalActivation::Drained(Some(paste())), true)
+    );
+    assert_eq!(queue.next(), Some(enter()));
+    assert_eq!(
+        finish_modal_activation(|| Ok(None)).unwrap(),
+        (ModalActivation::Drained(None), false)
+    );
+}
+
 fn interact(
     terminal: &mut Terminal<CrosstermBackend<terminal_output::TerminalOutput>>,
     shutdown: &Shutdown,
@@ -814,6 +885,8 @@ fn interact(
         std::env::var_os("REJENTT_TUI_REDUCED_MOTION").is_some_and(|value| value == "1");
     let mut next_step = None;
     let mut redraw = true;
+    let mut finishes_activation = false;
+    let mut deferred_input = None;
 
     loop {
         if let Some(code) = shutdown.exit_code() {
@@ -821,6 +894,36 @@ fn interact(
                 active.cancel()?;
             }
             return Ok(code);
+        }
+        if std::mem::take(&mut finishes_activation) {
+            let (activation, resized) = finish_modal_activation(|| {
+                if shutdown.requested() {
+                    return Ok(None);
+                }
+                match event::poll(Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(None),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() =>
+                    {
+                        return Ok(None)
+                    }
+                    Err(error) => return Err(error),
+                }
+                match event::read() {
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() =>
+                    {
+                        Ok(None)
+                    }
+                    result => result.map(Some),
+                }
+            })?;
+            redraw |= resized;
+            match activation {
+                ModalActivation::Drained(event) => deferred_input = event,
+                ModalActivation::Pending => finishes_activation = true,
+            }
         }
         if next_step.is_some_and(|deadline| Instant::now() >= deadline) {
             if let Some(active) = run.as_mut() {
@@ -875,11 +978,6 @@ fn interact(
             let snapshot = run.as_ref().map(Run::snapshot).transpose()?;
             let transcript = run.as_ref().map(Run::text);
             terminal.draw(|frame| {
-                #[cfg(any(target_os = "linux", target_os = "macos"))]
-                if let Some(menu) = model_menu.as_mut() {
-                    menu.draw(frame);
-                    return;
-                }
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 if let Some(task) = local_task.as_deref() {
                     let previous = local_result.as_ref().map_or_else(
@@ -937,7 +1035,9 @@ fn interact(
                         task.composer_mode(),
                         &mut reply,
                     );
-                    if let Some(menu) = &palette {
+                    if let Some(menu) = model_menu.as_mut() {
+                        menu.draw_in_chat(frame);
+                    } else if let Some(menu) = &palette {
                         menu.render(frame);
                     }
                     return;
@@ -957,6 +1057,12 @@ fn interact(
             redraw = false;
         }
 
+        if finishes_activation {
+            // A full batch may have left more queued Enter events. Let the
+            // next turn continue draining rather than routing one to input.
+            continue;
+        }
+
         let next_poll =
             next_step.or_else(|| local_busy.then(|| Instant::now() + Duration::from_millis(40)));
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -965,27 +1071,49 @@ fn interact(
                 .as_ref()
                 .and_then(model_picker::ModelMenu::deadline)
         });
-        if !shutdown.wait_for_event(next_poll)? || shutdown.requested() {
-            continue;
-        }
-        let event = match event::read() {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() => {
+        let event = if let Some(event) = deferred_input.take() {
+            event
+        } else {
+            if !shutdown.wait_for_event(next_poll)? || shutdown.requested() {
                 continue;
             }
-            result => result?,
+            match event::read() {
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted && shutdown.requested() =>
+                {
+                    continue;
+                }
+                result => result?,
+            }
         };
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         if let Some(menu) = model_menu.as_mut() {
             let size = terminal.size()?;
-            match menu.handle(event, (size.width, size.height)) {
+            let back = matches!(
+                event,
+                Event::Key(key)
+                    if key.code == KeyCode::Esc
+                        && key.modifiers.is_empty()
+                        && key.kind == KeyEventKind::Press
+            );
+            let enter = matches!(event, Event::Key(key) if requests_composer_submit(key));
+            match menu.handle_in_chat(event, (size.width, size.height)) {
                 model_picker::MenuEffect::Unchanged => {}
-                model_picker::MenuEffect::Redraw => redraw = true,
+                model_picker::MenuEffect::Redraw => {
+                    redraw = true;
+                    finishes_activation = enter;
+                }
                 model_picker::MenuEffect::Close => {
                     model_menu = None;
+                    if !back {
+                        palette = None;
+                    }
                     redraw = true;
                 }
                 model_picker::MenuEffect::Notice(message) => {
+                    finishes_activation = true;
                     model_menu = None;
+                    palette = None;
                     local_warning = Some(message);
                     redraw = true;
                 }
@@ -995,7 +1123,9 @@ fn interact(
                         .and_then(local_read::LocalTask::session_model_mut)
                     {
                         if selection.select(menu.groups(), provider, model) {
+                            finishes_activation = true;
                             model_menu = None;
+                            palette = None;
                             local_warning = None;
                             redraw = true;
                         }
@@ -1021,6 +1151,7 @@ fn interact(
                             if !palette::Palette::entries_fit(size.width, size.height) {
                                 continue;
                             }
+                            finishes_activation = true;
                             match command {
                                 palette::Command::FirstReply => {
                                     reply.jump_to_start();
@@ -1034,13 +1165,18 @@ fn interact(
                                 palette::Command::PageDown => {
                                     reply.page_down();
                                 }
-                                palette::Command::Models | palette::Command::Connect =>
-                                {
+                                palette::Command::Models | palette::Command::Connect => {
                                     #[cfg(any(target_os = "linux", target_os = "macos"))]
                                     match model_picker::ModelMenu::open_for_chat(
                                         command == palette::Command::Connect,
                                     ) {
-                                        Ok(menu) => model_menu = Some(menu),
+                                        Ok(menu) => {
+                                            // Keep the exact palette state as the parent. Only
+                                            // the picker renders or handles input until it closes.
+                                            model_menu = Some(menu);
+                                            redraw = true;
+                                            continue;
+                                        }
                                         Err(_) => {
                                             local_warning = Some("Could not open model picker.")
                                         }
@@ -1115,6 +1251,7 @@ fn interact(
                             Ok(menu) => {
                                 input.take();
                                 model_menu = Some(menu);
+                                finishes_activation = true;
                             }
                             Err(_) => local_warning = Some("Could not open model picker."),
                         }
@@ -1125,6 +1262,7 @@ fn interact(
                         && input.text() == palette::HELP_COMMAND =>
                     {
                         input.take();
+                        finishes_activation = true;
                         palette = Some(palette::Palette::for_chat(allow_models));
                         redraw = true;
                     }

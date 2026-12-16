@@ -56,8 +56,11 @@ impl Review {
                 .all(|s| usize::from(s.cell_width()) + 2 <= usize::from(width))
     }
 
-    pub(super) fn draw(&self, frame: &mut Frame<'_>) {
-        let area = frame.area();
+    pub(super) fn label_width(&self) -> u16 {
+        self.label.cell_width()
+    }
+
+    pub(super) fn draw(&self, frame: &mut Frame<'_>, area: Rect) {
         if !Self::fits(&self.label, (area.width, area.height)) {
             frame.render_widget(Paragraph::new("Widen to save. Esc: cancel"), area);
             return;
@@ -124,8 +127,7 @@ impl ModelMenu {
         MenuEffect::Redraw
     }
 
-    pub(super) fn draw_local_model(&self, frame: &mut Frame<'_>) {
-        let area = frame.area();
+    pub(super) fn draw_local_model(&self, frame: &mut Frame<'_>, area: Rect) {
         if area.width < 30 || area.height < 5 {
             frame.render_widget(Paragraph::new("Widen to edit. Esc: cancel"), area);
             return;
