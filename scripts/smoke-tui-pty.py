@@ -9,6 +9,7 @@ import pty
 import re
 import select
 import shlex
+import shutil
 import signal
 import struct
 import subprocess
@@ -2596,18 +2597,18 @@ def exercise_first_connection(binary, cli, local):
             exercise_saved_session(binary, root, config, workspace, override=False)
 
 
-def smoke_chat_uses_saved_session_model(binary):
+def smoke_chat_uses_saved_session_model(binary, *, bare=False):
     """Exercise a separate, explicit defaults override."""
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         config = root / "config.toml"
         config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
-        work = root / "workspace"
+        work = root / "workspace with spaces"
         work.mkdir()
-        exercise_saved_session(binary, root, config, work, override=True)
+        exercise_saved_session(binary, root, config, work, override=True, bare=bare)
 
 
-def exercise_saved_session(binary, root, config, work, *, override):
+def exercise_saved_session(binary, root, config, work, *, override, bare=False):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
     saved = config.read_text(encoding="utf-8")
@@ -2624,8 +2625,11 @@ def exercise_saved_session(binary, root, config, work, *, override):
         process = None
         try:
             fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+            command = [str(binary)]
+            if not bare:
+                command.extend(["--take-terminal", "--chat", str(work)])
             process = subprocess.Popen(
-                [str(binary), "--take-terminal", "--chat", str(work)],
+                command, cwd=work,
                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
                 env=env,
             )
@@ -2671,7 +2675,39 @@ def exercise_saved_session(binary, root, config, work, *, override):
                     process.wait(timeout=5)
             os.close(master)
             os.close(slave)
-    print("Unix PTY: new chat uses the saved model and sends only on normal Enter")
+    if bare:
+        print("Unix PTY: installed bare rejentt opens chat, submits on Enter, and restores terminal")
+    else:
+        print("Unix PTY: new chat uses the saved model and sends only on normal Enter")
+
+
+def smoke_missing_chat_sibling(binary):
+    """A separate CLI copy must not seek a TUI from PATH or the workspace."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        cli = root / "rejentt"
+        shutil.copy2(binary, cli)
+        master, slave = pty.openpty()
+        original = termios.tcgetattr(slave)
+        process = None
+        try:
+            process = subprocess.Popen(
+                [str(cli)], cwd=root,
+                stdin=slave, stdout=slave, stderr=slave,
+                env={"HOME": str(root), "PATH": str(binary.parent), "TERM": "xterm-256color"},
+            )
+            output = wait_for(master, b"could not open interactive chat with the installed rejentt-tui")
+            if process.wait(timeout=5) != 1 or b"\x1b[?1049h" in output:
+                raise RuntimeError("missing sibling took over the terminal instead of failing")
+            if termios.tcgetattr(slave) != original:
+                raise RuntimeError("missing sibling changed the terminal mode")
+        finally:
+            if process is not None and process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            os.close(master)
+            os.close(slave)
+    print("Unix PTY: missing installed TUI fails without PATH lookup or terminal takeover")
 
 
 def smoke_local_model_pilot(binary):
@@ -2902,6 +2938,8 @@ def main():
     smoke_follow_launcher_output_options(binary)
     if args.cli_binary:
         smoke_chat_uses_saved_session_model(binary)
+        smoke_chat_uses_saved_session_model(args.cli_binary.resolve(strict=True), bare=True)
+        smoke_missing_chat_sibling(args.cli_binary.resolve(strict=True))
         smoke_chat_model_modal(binary)
         smoke_first_connection(binary, args.cli_binary.resolve(strict=True))
         check_fragmented_status_row()
