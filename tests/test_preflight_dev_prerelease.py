@@ -18,13 +18,15 @@ VERSION = "0.0.0-dev.10"
 class PreflightDevPrereleaseTests(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(
-            ["git", "-C", str(self.root), *args], text=True, stderr=subprocess.PIPE
+            ["git", "-C", str(self.root), *args], text=True, stderr=subprocess.PIPE, env=self.env
         ).strip()
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+        self.env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
         self.git("init", "-q")
         self.git("config", "user.name", "Fixture")
         self.git("config", "user.email", "fixture@example.invalid")
@@ -46,7 +48,7 @@ class PreflightDevPrereleaseTests(unittest.TestCase):
             path.write_text(contents, encoding="utf-8")
         subprocess.run(
             ["cargo", "generate-lockfile", "--offline"], cwd=self.root, check=True,
-            capture_output=True,
+            capture_output=True, env=self.env,
         )
         self.commit()
         self.head = self.git("rev-parse", "HEAD")
@@ -59,7 +61,7 @@ class PreflightDevPrereleaseTests(unittest.TestCase):
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--version", version,
              "--revision", self.head if revision is None else revision],
-            cwd=cwd or self.root, capture_output=True, text=True, env=env,
+            cwd=cwd or self.root, capture_output=True, text=True, env=self.env if env is None else env,
         )
 
     def assert_rejected(self, result, expected):
@@ -103,8 +105,17 @@ class PreflightDevPrereleaseTests(unittest.TestCase):
         self.assert_rejected(self.preflight(), "modified or untracked")
 
     def test_rejects_alternate_index_override(self):
-        env = dict(os.environ, GIT_INDEX_FILE=str(self.root / ".git" / "index"))
+        env = dict(self.env, GIT_INDEX_FILE=str(self.root / ".git" / "index"))
         self.assert_rejected(self.preflight(env=env), "unset Git repository overrides")
+
+    def test_rejects_index_hints_that_suppress_tracked_checks(self):
+        for option in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(option=option):
+                self.git("update-index", f"--{option}", "src/lib.rs")
+                try:
+                    self.assert_rejected(self.preflight(), "skip-worktree or assume-unchanged")
+                finally:
+                    self.git("update-index", f"--no-{option}", "src/lib.rs")
 
     def test_requires_checkout_root(self):
         self.assert_rejected(self.preflight(cwd=self.root / "src"), "expected the checkout root")

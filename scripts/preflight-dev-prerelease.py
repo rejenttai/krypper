@@ -41,8 +41,12 @@ def validate_checkout(root, revision):
     ).strip()
     if head != revision.encode("ascii"):
         raise ValueError("checkout HEAD does not match --revision")
+    # Do not allow index hints to hide working-copy edits from status.
+    tracked = checked_output(root, "git", "ls-files", "-v", "-z")
+    if any(entry[:1] == b"S" or entry[:1].islower() for entry in tracked.split(b"\0")):
+        raise ValueError("checkout uses skip-worktree or assume-unchanged; use a full clean checkout")
     if checked_output(
-        root, "git", "--no-replace-objects", "--no-optional-locks",
+        root, "git", "--no-replace-objects", "--no-optional-locks", "-c", "core.fsmonitor=false",
         "status", "--porcelain=v1", "--untracked-files=all",
     ):
         raise ValueError("checkout has modified or untracked files; use a clean checkout")
