@@ -4,6 +4,10 @@ use opentui::prelude::*;
 use std::io::{self, IsTerminal};
 use std::path::Path;
 
+const COMPACT_MAX_ROWS: u16 = 20;
+const OUTER_HORIZONTAL: u16 = 2;
+const OUTER_VERTICAL: u16 = 1;
+
 struct Shell {
     root: View,
     workspace: Text,
@@ -69,12 +73,19 @@ impl Shell {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
-        // Keep every region aligned at ordinary widths, and reclaim the
-        // inset at narrow widths so the editor does not lose usable cells.
-        let inset = u16::from(cols >= 40);
-        self.root.padding_x(inset);
-        let cols = cols.saturating_sub(inset * 2);
+        let compact = rows <= COMPACT_MAX_ROWS;
+        // Preserve room for the bordered editor on exceptionally narrow
+        // terminals; normal and compact screens use their standard insets.
+        let horizontal = (if compact { 1 } else { OUTER_HORIZONTAL })
+            .min(cols.saturating_sub(5) / 2);
+        let vertical = if compact { 0 } else { OUTER_VERTICAL };
+        self.root.padding_x(horizontal).padding_y(vertical);
+        let cols = cols.saturating_sub(horizontal * 2);
+        let rows = rows.saturating_sub(vertical * 2);
         let chrome = rows >= 6;
+        let gap = if chrome { vertical } else { 0 };
+        self.workspace.margin_edge(Edge::Bottom, gap);
+        self.footer.margin_edge(Edge::Top, gap);
         let border = cols >= 5 && rows >= 3;
         self.workspace.visible(chrome);
         self.footer.visible(chrome);
@@ -82,7 +93,7 @@ impl Shell {
         self.composer
             .border_sides(if border { Sides::ALL } else { Sides::NONE });
 
-        let reserved = u16::from(chrome) * 2 + u16::from(border) * 2;
+        let reserved = u16::from(chrome) * 2 + u16::from(border) * 2 + gap * 2;
         let editor_rows = rows.saturating_sub(reserved).clamp(1, 6);
         self.draft.max_height(editor_rows);
         self.transcript.visible(rows > reserved + 1);
@@ -146,11 +157,11 @@ mod tests {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"));
         let frame = app.render();
-        assert!(frame.row(0).contains("/workspace"));
-        assert!(frame.row(23).contains("Draft only (not connected)"));
+        assert!(frame.row(1).contains("/workspace"));
+        assert!(frame.row(22).contains("Draft only (not connected)"));
         let area = shell.composer.rect();
         assert!(frame.row(area.screen_y as u32).contains('┌'));
-        assert!(area.screen_y + f64::from(area.height) <= 23.0);
+        assert!(area.screen_y + f64::from(area.height) <= 21.0);
         assert!(shell.draft.text().is_empty());
     }
 
@@ -178,23 +189,43 @@ mod tests {
         let composer = shell.composer.rect();
         let footer = shell.footer.rect();
 
-        assert_eq!(header.screen_x, 1.0);
+        assert_eq!(header.screen_x, 2.0);
+        assert_eq!(header.screen_y, 1.0);
         assert_eq!(history.screen_x, header.screen_x);
         assert_eq!(composer.screen_x, header.screen_x);
         assert_eq!(footer.screen_x, header.screen_x);
-        assert_eq!(header.width, 78.0);
+        assert_eq!(header.width, 76.0);
         assert_eq!(composer.width, header.width);
         assert!(history.height > 0.0);
+        assert_eq!(history.screen_y, header.screen_y + 2.0);
         assert_eq!(history.screen_y + f64::from(history.height), composer.screen_y);
-        assert_eq!(composer.screen_y + f64::from(composer.height), footer.screen_y);
-        assert_eq!(footer.screen_y, 23.0);
+        assert_eq!(composer.screen_y + f64::from(composer.height) + 1.0, footer.screen_y);
+        assert_eq!(footer.screen_y, 22.0);
 
         app.resize(36, 12);
         shell.resize(36, 12);
         app.render();
-        assert_eq!(shell.workspace.rect().screen_x, 0.0);
-        assert_eq!(shell.composer.rect().width, 36.0);
+        assert_eq!(shell.workspace.rect().screen_x, 1.0);
+        assert_eq!(shell.workspace.rect().screen_y, 0.0);
+        assert_eq!(shell.composer.rect().width, 34.0);
         assert_eq!(shell.footer.rect().screen_y, 11.0);
+    }
+
+    #[test]
+    fn compact_threshold_preserves_draft_and_restores_spacing() {
+        let app = TestApp::new(80, 21);
+        let shell = Shell::mount(&app, Path::new("/workspace"));
+        app.render();
+        app.paste("retained draft");
+        for (rows, inset, top, footer) in [(20, 1.0, 0.0, 19.0), (21, 2.0, 1.0, 19.0)] {
+            app.resize(80, rows);
+            shell.resize(80, rows);
+            app.render();
+            assert_eq!(shell.workspace.rect().screen_x, inset);
+            assert_eq!(shell.workspace.rect().screen_y, top);
+            assert_eq!(shell.footer.rect().screen_y, footer);
+            assert_eq!(shell.draft.text(), "retained draft");
+        }
     }
 
     #[test]
