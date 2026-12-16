@@ -217,6 +217,23 @@ pub struct TuiSessionTurn {
     pub final_answer: Option<String>,
 }
 
+/// The single final assistant reply of this host invocation, correlated to
+/// the actual TaskSession and turn. This is not a provider decision preview.
+/// The tuple (session_id, task_id, turn_id) identifies this final reply only;
+/// multiple assistant items within a turn require a separate item identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TuiFinalMessage {
+    pub session_id: uuid::Uuid,
+    pub task_id: uuid::Uuid,
+    pub turn_id: uuid::Uuid,
+    pub text: String,
+}
+
+pub struct TuiMessageTurn {
+    pub exit_code: i32,
+    pub final_message: Option<TuiFinalMessage>,
+}
+
 /// Run one normal composer submission with an explicit session route and
 /// the existing task host. The caller must have explicitly submitted `goal`.
 /// Existing user authentication is available only to the task host; this API
@@ -228,6 +245,23 @@ pub fn run_tui_session_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiSessionTurn> {
+    let turn = run_tui_session_message_turn(workspace, route, goal, events, cancellation)?;
+    Ok(TuiSessionTurn {
+        exit_code: turn.exit_code,
+        final_answer: turn.final_message.map(|message| message.text),
+    })
+}
+
+/// Same authorized host path as the legacy session turn, but preserves the
+/// final answer identity for a renderer to reconcile with the actual turn.
+/// The JSONL sink stays metadata-only. No raw provider deltas are forwarded.
+pub fn run_tui_session_message_turn(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
     let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
@@ -247,11 +281,13 @@ pub fn run_tui_session_turn(
         events,
         session,
         &|flag| cancellation.bind(flag),
-        &|result| *answer.borrow_mut() = Some(clean_chat_answer(result)),
+        &|session_id, task_id, turn_id, result| {
+            *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
+        },
     )?;
-    Ok(TuiSessionTurn {
+    Ok(TuiMessageTurn {
         exit_code,
-        final_answer: answer.into_inner(),
+        final_message: answer.into_inner(),
     })
 }
 
@@ -278,6 +314,20 @@ fn session_turn_arguments(
         "--task-outcome-events",
     ]
     .map(std::ffi::OsString::from)
+}
+
+fn final_message(
+    session_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    result: &str,
+) -> TuiFinalMessage {
+    TuiFinalMessage {
+        session_id,
+        task_id,
+        turn_id,
+        text: clean_chat_answer(result),
+    }
 }
 
 fn clean_chat_answer(result: &str) -> String {
@@ -332,6 +382,20 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn final_message_preserves_authoritative_identity_and_legacy_text_boundary() {
+        let session = uuid::Uuid::new_v4();
+        let task = uuid::Uuid::new_v4();
+        let turn = uuid::Uuid::new_v4();
+        let result = "ภาษาไทย\nanswer\x1b[31m";
+        let reply = final_message(session, task, turn, result);
+        assert_eq!((reply.session_id, reply.task_id, reply.turn_id), (session, task, turn));
+        assert_eq!(reply.text, clean_chat_answer(result));
+        assert_eq!(reply.text, "ภาษาไทย\nanswer[31m");
+        let large = "x".repeat(4097);
+        assert_eq!(final_message(session, task, turn, &large).text.len(), 4096);
+    }
 
     #[test]
     fn session_turns_use_metadata_events_even_for_stream_capable_routes() {

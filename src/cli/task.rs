@@ -108,6 +108,7 @@ where
 }
 
 type BindCancellation<'a> = dyn Fn(Arc<AtomicBool>) -> io::Result<()> + 'a;
+type DeliverAnswer<'a> = dyn Fn(uuid::Uuid, uuid::Uuid, uuid::Uuid, &str) + 'a;
 
 struct TaskHost<'a> {
     use_config: bool,
@@ -115,7 +116,7 @@ struct TaskHost<'a> {
     pinned_session: Option<TaskSession>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
-    on_answer: Option<&'a dyn Fn(&str)>,
+    on_answer: Option<&'a DeliverAnswer<'a>>,
 }
 
 pub(super) fn run_pinned_setup_probe(
@@ -176,7 +177,7 @@ pub(super) fn run_pinned_frontend_task(
     output: &mut dyn Write,
     session: TaskSession,
     bind_cancellation: &BindCancellation<'_>,
-    on_answer: &dyn Fn(&str),
+    on_answer: &DeliverAnswer<'_>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,

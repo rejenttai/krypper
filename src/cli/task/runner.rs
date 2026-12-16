@@ -504,7 +504,7 @@ where
             host.on_answer,
             turn_results.last().and_then(|turn| turn.outcome()),
         ) {
-            deliver(result);
+            deliver(session.id(), task_id, turn_id, result);
         }
     }
     let cancelled = task_state == TaskState::Cancelled;

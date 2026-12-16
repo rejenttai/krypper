@@ -32,7 +32,8 @@ mod tui_local_read;
 #[cfg(feature = "tui")]
 pub use self::tui_local_read::{
     run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
-    run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace, TuiSessionTurn,
+    run_tui_session_message_turn, run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace,
+    TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
 };
 mod task_routing_state;
 use self::help::{
