@@ -40,7 +40,7 @@ The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
 tests remain intact but current native verification is NOT_RUN unless a
 manual Verify run explicitly requests `full_platforms: true`. Restore the
-normal conservative PR planner and full main matrix through the reviewed
+full three-platform matrix for PRs and main pushes through the reviewed
 workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
 and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI

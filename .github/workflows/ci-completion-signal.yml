@@ -45,6 +45,7 @@ jobs:
               "coverage": "github-actions",
               # The aggregate verify gate requires the planner and every
               # selected platform job. Unselected jobs do not exist.
+              # Manual Verify uses a separate verify-manual check name.
               "Analyze (rust)": "github-actions",
               "CodeQL": "github-advanced-security",
           }

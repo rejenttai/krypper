@@ -26,14 +26,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       scope: ${{ steps.plan.outputs.scope }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          fetch-depth: 2
-          persist-credentials: false
       - name: Select platform verification scope
         id: plan
         env:
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
           # Temporary maintainer-approved allocation pause. Restore false in a
           # reviewed change once native macOS capacity is reliable again.
           MACOS_CI_PAUSED: 'true'
@@ -63,20 +58,9 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          # On a PR, use the base revision's classifier so changes to that
-          # classifier cannot narrow their own verification. Initial rollout
-          # or unavailable base data defaults to the complete matrix.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            if [[ "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]] && git show "$BASE_SHA:scripts/plan-verify-platforms.py" > "$RUNNER_TEMP/verify-plan.py"; then
-              python3 "$RUNNER_TEMP/verify-plan.py"
-            else
-              echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
-              echo 'scope=full' >> "$GITHUB_OUTPUT"
-              echo '### Platform selection: full (base classifier unavailable)' >> "$GITHUB_STEP_SUMMARY"
-            fi
-          else
-            python3 scripts/plan-verify-platforms.py
-          fi
+          echo 'matrix={"include":[{"os":"ubuntu-latest","run_catalog":true},{"os":"macos-15","run_catalog":false},{"os":"windows-latest","run_catalog":false}]}' >> "$GITHUB_OUTPUT"
+          echo 'scope=full' >> "$GITHUB_OUTPUT"
+          echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
     timeout-minutes: 45
@@ -212,6 +196,8 @@ jobs:
       - name: Check patch whitespace
         run: git show --check --format=oneline HEAD
   verify:
+    # Manual runs must not publish the PR's required/advisory check name.
+    name: ${{ github.event_name == 'workflow_dispatch' && 'verify-manual' || 'verify' }}
     if: always()
     needs: [plan-platforms, verify-platforms]
     runs-on: ubuntu-latest
@@ -227,7 +213,7 @@ jobs:
           if [ "$PLATFORM_SCOPE" = "macos-paused" ]; then
             echo 'macOS: NOT_RUN. This gate certifies only Linux and Windows, not full platform readiness.' >> "$GITHUB_STEP_SUMMARY"
           fi
-          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "linux-only" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
+          if [ "$PLAN_RESULT" != "success" ] || { [ "$PLATFORM_SCOPE" != "full" ] && [ "$PLATFORM_SCOPE" != "macos-paused" ]; } || [ "$PLATFORM_RESULT" != "success" ]; then
             echo "::error::Selected platform checks did not all succeed ($PLATFORM_RESULT). Inspect individual jobs for test failures, cancellations, or runner provisioning problems. Rerun affected jobs only when appropriate."
             exit 1
           fi
