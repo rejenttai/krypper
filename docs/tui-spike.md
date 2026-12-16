@@ -31,15 +31,16 @@ the selected provider. Cancelling cannot retract data already sent.
 
 The footer below the draft shows the active provider, model and Ask mode
 after each turn. Widen the terminal if the full identity does not fit.
-To switch models in this chat, enter `/model` or open the command palette with
-Ctrl+P and choose **Models**. The picker lists models from configured built-in
-connections by provider. Choosing a model updates only this chat's selection;
-it does not send the draft or change the saved default. Esc closes the picker
-without changing either.
+To switch models in this chat, enter `/model` or choose **Models** in the
+[command palette](#command-palette). The picker groups configured built-in models
+by provider. Choosing a model updates only this chat's selection; it does not
+send the draft or change the saved default. Esc closes the picker without
+changing either.
 
 ### Choose a first default
 
-In native chat on Linux or macOS, open `/connect` or Ctrl+P → **Connect**.
+In native chat on Linux or macOS, enter `/connect` or choose **Connect** in
+the [command palette](#command-palette).
 Search by ID, alias, or label. Use Up/Down and Enter to choose a row. Widen
 the terminal if the full selection or confirmation does not fit.
 
@@ -127,15 +128,28 @@ Home and End still edit the current draft line. The preview keeps the current
 exchange and up to seven previous exchanges in memory. It marks when older
 exchanges have been omitted. Neither drafts nor preview history are saved.
 
-When idle in the preview or local-read pilot, press **Ctrl+P**, or type
-`/help` and press Enter, to open the command palette. Typing `/` or the
-start of `/help` shows the available command; Tab completes it without
-opening the menu or submitting the draft. Other slash input is unchanged.
-It searches only the
-viewport commands available here: First reply and Latest reply. Up and Down
-move the selection, Enter runs it, and Escape closes the palette without
-submitting or changing an existing draft. The search box is separate from
-the composer. Read-only viewers have their own controls and do not open it.
+### Command palette
+
+When idle in the scripted preview, local-read pilot, or native chat, press
+**Ctrl+P** to open the palette without replacing your draft. If your
+keyboard cannot send Ctrl+P, start with an empty composer, type `/help`, and
+press Enter. You can also type `/` or the start of `/help` and press Tab to
+complete the command before pressing Enter. The exact `/help` command is
+cleared when the palette opens; it is not sent as a message.
+
+Type in the palette's separate search box to filter the available commands.
+For example, type `page` to find **Page up** and **Page down**, `oldest` to
+find **First reply**, or `newest` to find **Latest reply**. In native chat
+on Linux or macOS, search for `m` to find
+**Models**, or `provider` to find **Connect**. The palette shows the actual
+shortcut or slash command when there is room.
+
+Use Up and Down to move the selection, Enter to run it, and Escape to close
+the palette without submitting the draft. Widen the terminal if the menu
+only shows `Esc: close`. Read-only viewers use separate controls and do not
+open the palette.
+
+### Preview behavior
 
 Ctrl+C cancels the current preview task; Escape exits when the palette is
 closed. Short conversations
