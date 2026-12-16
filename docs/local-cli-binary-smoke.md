@@ -192,7 +192,7 @@ refuses namespace aliases, reparse-point parents and existing destinations.
 It verifies the local archive and checks both executable machine headers
 before moving the staged files into the new prefix. It does not run them,
 download anything, change PATH or the registry, or perform upgrades. No
-published package or macOS installation is provided by this command.
+published package is provided by this command.
 
 ## Install a local test ZIP on macOS
 
@@ -217,3 +217,22 @@ to replace even an empty existing directory and requires a filesystem with
 the native exclusive rename operation. Use a stable parent directory and
 run without `sudo`. The command does not start the binaries, modify PATH,
 download a file, or publish a package.
+
+## Remove a local test bundle installation
+
+These installers put the test files in a new directory: the last argument to
+the Linux wrapper, or the directory passed to `--prefix` on macOS or Windows.
+They do not register an uninstaller or change your system `PATH`. This
+procedure is only for those test bundles, not for a source checkout or
+another install method.
+
+1. Exit any CLI or TUI session running from that directory.
+2. Check the exact install directory you used. If it is still a disposable
+   directory containing only the installed test bundle, remove that directory.
+   If you added files you want to keep, leave the directory in place and
+   remove only the files installed by the bundle. Do not remove the parent,
+   your workspace, or your user configuration, credentials, or task history.
+3. If you manually added that directory's `bin` to `PATH`, remove only that
+   entry. To check the cleanup, use the same full executable paths under
+   the test prefix that you used to start Rejentt. A bare `rejentt` command
+   may still resolve to a separate installation.
