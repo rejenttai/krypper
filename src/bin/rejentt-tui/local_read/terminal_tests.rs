@@ -167,37 +167,13 @@ fn exercise_local_control(name: &str, control: LocalControl) {
         .spawn()
         .unwrap();
     let result = (|| -> io::Result<()> {
-        wait_for_bytes(&mut master, b"local")?;
         if control == LocalControl::Scrollback {
-            for name in WARMUP_PATHS {
-                write!(master, "{name}\r")?;
-                // Observe a distinct running frame before releasing each
-                // worker. A fast result can otherwise retain succeeded
-                // unchanged, so the renderer would emit no such bytes.
-                wait_for_markers(&mut master, &[name.as_bytes(), b"running"])?;
-                std::fs::write(temp.path().join(release_path(name).unwrap()), b"")?;
-                wait_for_bytes(&mut master, b"succeeded")?;
-            }
+            exercise_scrollback(&mut master, temp.path())?;
+        } else {
+            wait_for_bytes(&mut master, b"local")?;
+            write!(master, "{PENDING_PATH}\r")?;
         }
-        write!(master, "{PENDING_PATH}\r")?;
-        if control == LocalControl::Scrollback {
-            wait_for_markers(&mut master, &[b"running", b"[File"])?;
-            master.write_all(b"\x1b[1;5H")?;
-            wait_for_bytes(&mut master, b"\x1b[1;6Hfirst.txt")?;
-            std::fs::write(temp.path().join(release_path(PENDING_PATH).unwrap()), b"")?;
-            wait_for_bytes(&mut master, b"succeeded")?;
-            // If completion had already jumped to the latest turn, its
-            // transcript would have been drawn before the succeeded status.
-            // Ctrl+End must still produce the pending filename now.
-            master.write_all(b"\x1b[1;5F")?;
-            // Only the changed cells are painted; the shared second
-            // letter 'e' does not appear in the cursor-addressed patch.
-            wait_for_markers(
-                &mut master,
-                &[b"\x1b[1;6Hsecond.txt", b"\x1b[5;6Hp", b"\x1b[5;8Hnding.txt"],
-            )?;
-            master.write_all(b"\x1b")?;
-        } else if cancel {
+        if control != LocalControl::Scrollback && cancel {
             // The worker waits before the task starts. Ctrl+C queues one
             // request; the real host handles it when the TaskSession binds.
             wait_for_markers(&mut master, &[b"starting", b"Ctrl+C:"])?;
@@ -255,7 +231,7 @@ fn exercise_local_control(name: &str, control: LocalControl) {
             // The unchanged 'n' in column 4 is not emitted in a diff.
             wait_for_markers(&mut master, &[b"\x1b[21;2H", b"\x1b[21;5Hcelling"])?;
             master.write_all(b"\x1b")?;
-        } else {
+        } else if control == LocalControl::Signal {
             // The real task host read a file, but its sink has not returned.
             // The pilot must still show the activity and remain exitable.
             wait_for_markers(&mut master, &[b"running", b"[File", "●".as_bytes()])?;
@@ -318,6 +294,253 @@ fn exercise_local_control(name: &str, control: LocalControl) {
             before.c_cc
         )
     );
+}
+
+/// The scroll test observes the painted terminal, not particular byte runs
+/// from Ratatui's diff writer. Previously painted text may be retained or
+/// patched one cell at a time. Text, geometry, and key behavior stay strict.
+fn exercise_scrollback(master: &mut File, workspace: &std::path::Path) -> io::Result<()> {
+    let mut screen = ScrollScreen::default();
+    screen.wait(master, "startup", |s| s.body_has("Rejentt local read"))?;
+    for path in WARMUP_PATHS {
+        write!(master, "{path}\r")?;
+        screen.wait(master, "warm-up read actually running", |s| {
+            s.read_running(path)
+        })?;
+        std::fs::write(workspace.join(release_path(path).unwrap()), b"")?;
+        screen.wait(master, "warm-up completion", |s| s.status_is("succeeded"))?;
+    }
+    write!(master, "{PENDING_PATH}\r")?;
+    screen.wait(master, "pending read actually running", |s| {
+        s.read_running(PENDING_PATH)
+    })?;
+    master.write_all(b"\x1b[1;5H")?;
+    screen.wait(master, "pinned first turn", |s| {
+        s.row_is(0, "You: first.txt")
+    })?;
+
+    std::fs::write(workspace.join(release_path(PENDING_PATH).unwrap()), b"")?;
+    screen.wait(master, "local read completion", |s| {
+        s.status_is("succeeded")
+    })?;
+    if !screen.row_is(0, "You: first.txt") {
+        return Err(io::Error::other(format!(
+            "local completion moved the pinned reader: {:?}",
+            screen.rows()
+        )));
+    }
+
+    master.write_all(b"\x1b[1;5F")?;
+    screen.wait(master, "explicitly returned to the latest turn", |s| {
+        s.row_is(0, "You: second.txt") && s.body_has("You: pending.txt")
+    })?;
+    master.write_all(b"\x1b")
+}
+
+const SCROLL_ROWS: usize = 9;
+const SCROLL_COLS: usize = 32;
+const SCROLL_STATUS: usize = 6;
+
+struct ScrollScreen {
+    cells: [[u8; SCROLL_COLS]; SCROLL_ROWS],
+    x: usize,
+    y: usize,
+    escape: Vec<u8>,
+    utf8_left: usize,
+}
+
+impl Default for ScrollScreen {
+    fn default() -> Self {
+        Self {
+            cells: [[b' '; SCROLL_COLS]; SCROLL_ROWS],
+            x: 0,
+            y: 0,
+            escape: Vec::new(),
+            utf8_left: 0,
+        }
+    }
+}
+
+impl ScrollScreen {
+    fn rows(&self) -> Vec<String> {
+        self.cells
+            .iter()
+            .map(|r| String::from_utf8_lossy(r).into_owned())
+            .collect()
+    }
+
+    fn row_is(&self, row: usize, text: &str) -> bool {
+        std::str::from_utf8(&self.cells[row])
+            .unwrap_or_default()
+            .trim()
+            == text
+    }
+
+    fn body_has(&self, text: &str) -> bool {
+        self.cells[..SCROLL_STATUS]
+            .iter()
+            .any(|row| std::str::from_utf8(row).is_ok_and(|row| row.contains(text)))
+    }
+
+    fn status_is(&self, text: &str) -> bool {
+        self.row_is(SCROLL_STATUS, text)
+    }
+
+    fn read_running(&self, path: &str) -> bool {
+        let prompt = format!("You: {path}");
+        self.status_is("running")
+            && (0..SCROLL_STATUS).any(|y| {
+                self.row_is(y, &prompt)
+                    && self.cells[y + 1..SCROLL_STATUS].iter().any(|line| {
+                        std::str::from_utf8(line).is_ok_and(|line| line.contains("[File read]"))
+                    })
+            })
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            if b == 0x1b {
+                self.escape.clear();
+                self.escape.push(b);
+                self.utf8_left = 0;
+                continue;
+            }
+            if !self.escape.is_empty() {
+                self.escape.push(b);
+                if self.escape.len() == 2 && b != b'[' {
+                    self.escape.clear();
+                } else if self.escape.len() > 2 && (0x40..=0x7e).contains(&b) {
+                    let encoded = std::mem::take(&mut self.escape);
+                    self.csi(&encoded[2..encoded.len() - 1], b);
+                }
+                continue;
+            }
+            if self.utf8_left > 0 && (0x80..=0xbf).contains(&b) {
+                self.utf8_left -= 1;
+                continue;
+            }
+            self.utf8_left = 0;
+            match b {
+                b'\r' => self.x = 0,
+                b'\n' => self.y = (self.y + 1).min(SCROLL_ROWS - 1),
+                0x20..=0x7e => self.cell(b),
+                0xc2..=0xdf | 0xe0..=0xef | 0xf0..=0xf4 => {
+                    // Fixture markers are ASCII; the one-column prompt glyph
+                    // still occupies its cell. Keep split UTF-8 off the grid.
+                    self.cell(b'?');
+                    self.utf8_left = b.leading_ones() as usize - 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn cell(&mut self, b: u8) {
+        if let Some(cell) = self.cells[self.y].get_mut(self.x) {
+            *cell = b;
+            self.x += 1;
+        }
+    }
+
+    fn csi(&mut self, params: &[u8], action: u8) {
+        if params == b"?1049" && action == b'h' {
+            self.cells.fill([b' '; SCROLL_COLS]);
+            self.x = 0;
+            self.y = 0;
+            return;
+        }
+        let mut fields = params.split(|&b| b == b';').map(|bytes| {
+            std::str::from_utf8(bytes)
+                .ok()
+                .and_then(|field| field.parse::<usize>().ok())
+                .unwrap_or(0)
+        });
+        let first = fields.next().unwrap_or(0);
+        let step = first.max(1);
+        match action {
+            b'H' | b'f' => {
+                self.y = (step - 1).min(SCROLL_ROWS - 1);
+                self.x = fields
+                    .next()
+                    .unwrap_or(1)
+                    .saturating_sub(1)
+                    .min(SCROLL_COLS - 1);
+            }
+            b'J' if first == 2 => self.cells.fill([b' '; SCROLL_COLS]),
+            b'K' if first == 0 => self.cells[self.y][self.x..].fill(b' '),
+            b'K' if first == 2 => self.cells[self.y].fill(b' '),
+            b'C' => self.x = self.x.saturating_add(step).min(SCROLL_COLS),
+            b'D' => self.x = self.x.saturating_sub(step),
+            // SGR, cursor visibility and bracketed paste do not paint cells.
+            _ => {}
+        }
+    }
+
+    fn wait(
+        &mut self,
+        master: &mut File,
+        phase: &str,
+        mut expected: impl FnMut(&Self) -> bool,
+    ) -> io::Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut buf = [0; 4096];
+        loop {
+            if expected(self) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut fd = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: fd points to the one initialized pollfd for this live master.
+            let ready = unsafe { libc::poll(&mut fd, 1, 50) };
+            if ready < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if ready == 0 {
+                continue;
+            }
+            let bytes = master.read(&mut buf)?;
+            if bytes == 0 {
+                break;
+            }
+            self.feed(&buf[..bytes]);
+        }
+        Err(io::Error::other(format!(
+            "timeout waiting for {phase}: {:?}",
+            self.rows()
+        )))
+    }
+}
+
+#[test]
+fn scroll_screen_tracks_fragmented_paint_and_retained_read_activity() {
+    let mut screen = ScrollScreen::default();
+    screen.feed(b"\x1b[?1049h\x1b[5;1HYou: pending.txt\x1b[6;1HRejentt: [Fi");
+    screen.feed(b"le read]\x1b[7;");
+    screen.feed(b"2Hstarting");
+    assert!(!screen.read_running("pending.txt"));
+
+    // 'running' and the existing '[File read]' need never both occur in
+    // one byte window: running itself can be emitted in separate patches.
+    screen.feed(b"\x1b[7;2Hrunni\x1b[7;7Hng  ");
+    assert!(screen.read_running("pending.txt"));
+    assert!(!screen.read_running("second.txt"));
+
+    screen.feed(b"\x1b[1;1HYou: first.txt\x1b[7;2Hsucceeded");
+    assert!(screen.row_is(0, "You: first.txt"));
+    assert!(screen.status_is("succeeded"));
+    screen.feed(b"\x1b[1;6Hsecond.txt\x1b[5;6Hpend\x1b[5;10Hing.txt");
+    assert!(screen.row_is(0, "You: second.txt"));
+    assert!(screen.body_has("You: pending.txt"));
 }
 
 fn set_pty_size(slave_fd: libc::c_int, ws_row: u16, ws_col: u16) -> io::Result<()> {

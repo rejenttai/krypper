@@ -242,7 +242,10 @@ fn append_role<'a>(
     width: u16,
 ) {
     let have_gutter = width >= 4;
-    let content_width = width.saturating_sub(2 * u16::from(have_gutter));
+    // Submitted prompts reserve the one-column reference margin. The
+    // editable prompt instead keeps its separate existing end-caret cell.
+    let right = u16::from(matches!(role, Role::User) && width >= 5);
+    let content_width = width.saturating_sub(2 * u16::from(have_gutter) + right);
     let (marker, accent) = match role {
         Role::User => ("› ", SECONDARY.add_modifier(Modifier::BOLD)),
         Role::Assistant => ("• ", SECONDARY),
@@ -566,6 +569,61 @@ mod tests {
             .iter()
             .any(|line| line.to_string() == "! Task failed."));
         assert!(lines.iter().all(|line| !line.to_string().starts_with("• ")));
+    }
+
+    #[test]
+    fn submitted_wrap_and_editable_end_caret_share_the_reference_text_capacity() {
+        use ratatui::backend::Backend;
+
+        for (width, height) in [(80, 24), (47, 16)] {
+            let text_width = usize::from(width - 3);
+            let content = "x".repeat(text_width + 1);
+            let mut user = Vec::new();
+            append_role(&mut user, [Line::raw(&content)], Role::User, width);
+            assert_eq!(user.len(), 2);
+            assert_eq!(user[0].width(), usize::from(width - 1));
+            assert_eq!(user[1].to_string(), "  x");
+
+            let mut assistant = Vec::new();
+            append_role(
+                &mut assistant,
+                [Line::raw(&content)],
+                Role::Assistant,
+                width,
+            );
+            assert_eq!(assistant.len(), 1);
+            assert_eq!(assistant[0].width(), usize::from(width));
+
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        NativeFrame {
+                            history: &PreviewHistory::default(),
+                            prompt: "",
+                            reply_text: "",
+                            activity: None,
+                            reply_complete: false,
+                            draft: &content,
+                            caret: content.len(),
+                            directory: Path::new("/tmp/example"),
+                            route: Some(("ollama", "fixture")),
+                            warning: None,
+                            status: ComposerStatus::Task(None),
+                            theme: NativeTheme::Dark,
+                        },
+                        &mut ReplyViewport::default(),
+                    )
+                })
+                .unwrap();
+            let caret = terminal.backend_mut().get_cursor_position().unwrap();
+            assert_eq!(caret.x, width - 1);
+            let cells = terminal.backend().buffer();
+            assert_eq!(cells[(width - 2, caret.y)].symbol(), "x");
+            assert_eq!(cells[(width - 1, caret.y)].symbol(), " ");
+            assert_eq!(cells[(width - 1, caret.y)].bg, Color::Rgb(55, 55, 55));
+        }
     }
 
     #[test]
