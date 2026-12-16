@@ -1,5 +1,10 @@
 //! Native renderer qualification shell. No provider calls or simulated agent output.
 
+// Qualified in isolation until the authoritative chat adapter is connected.
+// Do not mount fixture messages or imply a connected runtime.
+#[allow(dead_code)]
+mod streaming_presentation;
+
 use opentui::prelude::*;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
