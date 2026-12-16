@@ -180,17 +180,25 @@ def invoke(binary, home, workspace, goal, expected, map_mode):
     if map_mode:
         args.append("--repository-map")
 
-    started = time.perf_counter_ns()
-    result = subprocess.run(
-        args,
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env={"HOME": str(home), "PATH": os.defpath},
-        timeout=180,
-    )
-    elapsed_us = (time.perf_counter_ns() - started) // 1000
     mode = "map" if map_mode else "search"
+    started = time.perf_counter_ns()
+    try:
+        result = subprocess.run(
+            args,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env={"HOME": str(home), "PATH": os.defpath},
+            timeout=180,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "mode": mode,
+            "available": False,
+            "error": "timeout",
+            "elapsed_us": (time.perf_counter_ns() - started) // 1000,
+        }
+    elapsed_us = (time.perf_counter_ns() - started) // 1000
     if result.returncode != 0:
         stderr = result.stderr.decode("utf-8", errors="replace")
         error = "non_utf8_search_error" if "not valid UTF-8" in stderr else f"exit_{result.returncode}"
