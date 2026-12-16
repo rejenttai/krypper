@@ -58,6 +58,20 @@ which fixtures actually ran. Do not treat ignored tests or a local mock as
 host-containment evidence. Live provider checks require explicit credentials;
 never put those credentials or private request content in a pull request.
 
+## Product version identity
+
+The root `Cargo.toml` workspace package version is the canonical product
+version. Both first-party Cargo packages inherit it; keep their `Cargo.lock`
+entries in sync without updating unrelated dependency versions. The private
+sandbox path dependency has an exact version constraint for the dependency
+audit; the bundle tests check it against the workspace source. The CLI and
+TUI report the full package version, including any pre-release suffix.
+Bundle metadata records the built CLI version. Protocol and schema versions
+remain separate.
+
+Choose a release version explicitly and change it through a reviewed pull
+request. Merging a version change does not create a tag or publish a release.
+
 ## Local source archive dry run
 
 On Linux, generate a source archive from a committed revision using Bash,
