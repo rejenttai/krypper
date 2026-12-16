@@ -43,9 +43,8 @@ jobs:
               "verify": "github-actions",
               "msrv": "github-actions",
               "coverage": "github-actions",
-              "verify-platforms (ubuntu-latest, true)": "github-actions",
-              "verify-platforms (macos-15, false)": "github-actions",
-              "verify-platforms (windows-latest, false)": "github-actions",
+              # The aggregate verify gate requires the planner and every
+              # selected platform job. Unselected jobs do not exist.
               "Analyze (rust)": "github-actions",
               "CodeQL": "github-advanced-security",
           }

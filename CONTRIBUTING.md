@@ -28,8 +28,10 @@ cargo test --all-targets --locked
 ```
 
 The required GitHub checks are the final evidence for the exact pull request
-head. The platform matrix runs all-target tests and documentation examples on
-Linux and macOS. Windows compiles all Rust targets, runs focused TUI tests, and
+head. Linux runs on every PR; macOS and Windows are selected conservatively
+by the base-revision platform planner. Main pushes and manual Verify runs
+always select the full matrix. The selected Linux and macOS jobs run all-target
+tests and documentation examples. Windows compiles all Rust targets, runs focused TUI tests, and
 executes native pseudoconsole and extracted-bundle smoke checks; it does not run
 the full all-target test suite, Clippy, or documentation examples. Catalog
 changes also need the offline catalog check:
@@ -337,9 +339,9 @@ esac
 
 ## CI queue and recovery
 
-Verify runs Linux and macOS tests and Windows compile checks on separate standard GitHub-hosted runners. The macOS ARM64 image is pinned to `macos-15` to avoid automatic OS image changes; it does not guarantee shorter runner queues. The required `verify` check succeeds only when all platform jobs succeed. PR and main-push validation remain enabled.
+Verify runs Linux on every PR, and selects macOS and Windows for native, build, dependency, workflow, unknown or ambiguous changes. Only explicitly allowlisted renderer-neutral source modifications or documentation-only changes can use Linux-only PR verification. The planner uses the PR base revision and falls back to the full matrix when unavailable. Main pushes and manual runs always select all three platforms. The required `verify` gate requires successful planning and all selected jobs; unselected platforms are not tested, not passes. The standard macOS ARM64 image remains pinned to `macos-15`. Before any release, require full selected-revision platform and applicable native packaging evidence; merging alone does not authorize release.
 
-Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped platform verification as a pass. The default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than weakening required checks.
+Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped selected platform verification as a pass. The default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than bypassing the selected required checks.
 
 ## Pull requests
 

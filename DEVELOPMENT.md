@@ -36,8 +36,11 @@ Linux process sandbox and supervisor are not compiled there. Do not replace
 these outcomes with an unconfined implementation; native containment and
 process supervision require a separate reviewed port.
 
-The Verify workflow runs all-target tests and documentation examples on Linux
-and macOS. On Windows it compiles all Rust targets, runs the focused TUI tests,
+The Verify workflow always selects Linux on PRs. A conservative base-revision
+planner selects macOS and Windows unless the changes are limited to reviewed
+portable paths or documentation. Main pushes and manual runs use the full
+matrix. Selected Linux and macOS jobs run all-target tests and documentation
+examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
 and exercises the TUI in a native pseudoconsole plus an extracted CLI/TUI
 bundle. It does not run the full all-target test suite, Clippy, or documentation
 tests on Windows. The MSRV workflow runs all-target tests and documentation
