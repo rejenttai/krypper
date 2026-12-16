@@ -2,7 +2,7 @@
 
 use opentui::prelude::*;
 use std::io::{self, IsTerminal};
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const COMPACT_MAX_ROWS: u16 = 20;
 const OUTER_HORIZONTAL: u16 = 2;
@@ -20,8 +20,8 @@ struct Shell {
 }
 
 impl Shell {
-    fn mount(app: &App, workspace: &Path) -> Self {
-        let workspace = Text::new(app, workspace_label(workspace))
+    fn mount(app: &App, workspace: &Path, home: Option<&Path>) -> Self {
+        let workspace = Text::new(app, workspace_label(workspace, home))
             .fg(app.theme().muted)
             .truncate(true)
             .height(1)
@@ -120,7 +120,7 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
     let composer = View::new(app)
         .row()
         .bg(theme.background)
-        .border(BorderStyle::Single)
+        .border(BorderStyle::Rounded)
         .border_color(theme.muted)
         .shrink(0.0)
         .child(&prompt)
@@ -130,8 +130,8 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
 
 // The path is actual process state. Prevent control characters and directional
 // overrides from becoming terminal instructions or misleading visible labels.
-fn workspace_label(path: &Path) -> String {
-    path.to_string_lossy()
+fn workspace_label(path: &Path, home: Option<&Path>) -> String {
+    display_workspace_path(path, home)
         .chars()
         .map(|ch| {
             if ch.is_control()
@@ -145,6 +145,69 @@ fn workspace_label(path: &Path) -> String {
         .collect()
 }
 
+// Use native path components rather than textual prefixes or separator
+// heuristics. This never resolves symlinks or changes the actual workspace.
+fn display_workspace_path(path: &Path, home: Option<&Path>) -> String {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return path.to_string_lossy().into_owned();
+    }
+    let relative = home
+        .filter(|home| {
+            home.is_absolute() && !home.components().any(|part| part == Component::ParentDir)
+        })
+        .and_then(|home| path.strip_prefix(home).ok());
+    let source = relative.unwrap_or(path);
+    let count = source
+        .components()
+        .filter(|part| matches!(part, Component::Normal(_)))
+        .count();
+    if relative.is_some() {
+        let mut label = String::from("~");
+        for (index, part) in source.components().enumerate() {
+            let Component::Normal(name) = part else {
+                continue;
+            };
+            label.push('/');
+            let name = name.to_string_lossy();
+            if index + 2 < count {
+                label.push_str(short_directory(&name));
+            } else {
+                label.push_str(&name);
+            }
+        }
+        return label;
+    }
+    if count <= 2 {
+        return path.to_string_lossy().into_owned();
+    }
+    // Prefix/root components (including Windows drive or UNC share) are
+    // preserved. Only actual directory names before the last two shorten.
+    let mut label = PathBuf::new();
+    let mut remaining = count;
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => {
+                if remaining > 2 {
+                    label.push(short_directory(&name.to_string_lossy()));
+                } else {
+                    label.push(name);
+                }
+                remaining -= 1;
+            }
+            _ => label.push(part.as_os_str()),
+        }
+    }
+    label.to_string_lossy().into_owned()
+}
+
+fn short_directory(name: &str) -> &str {
+    // Keep leading dots, and end on a Unicode scalar boundary.
+    match name.char_indices().find(|(_, ch)| *ch != '.') {
+        Some((index, ch)) => &name[..index + ch.len_utf8()],
+        None => name,
+    }
+}
+
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
@@ -155,7 +218,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     }
     let workspace = std::env::current_dir()?;
     let app = App::new(AppOptions::default())?;
-    let shell = Shell::mount(&app, &workspace);
+    let home = std::env::home_dir();
+    let shell = Shell::mount(&app, &workspace, home.as_deref());
     app.on_resize(move |_cx, cols, rows| shell.resize(cols, rows));
     app.run()?;
     Ok(())
@@ -169,7 +233,7 @@ mod tests {
     #[test]
     fn native_editor_preserves_draft_across_resize() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         app.paste("hello\nภาษาไทย");
         assert_eq!(shell.draft.text(), "hello\nภาษาไทย");
@@ -183,12 +247,15 @@ mod tests {
     #[test]
     fn native_shell_has_real_border_and_no_model_or_usage_claim() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let frame = app.render();
         assert!(frame.row(1).contains("/workspace"));
         assert!(frame.row(22).contains("Draft only (not connected)"));
         let area = shell.composer.rect();
-        assert!(frame.row(area.screen_y as u32).contains('┌'));
+        let top = frame.row(area.screen_y as u32);
+        let bottom = frame.row((area.screen_y + f64::from(area.height) - 1.0) as u32);
+        assert!(top.contains('╭') && top.contains('╮'));
+        assert!(bottom.contains('╰') && bottom.contains('╯'));
         assert!(area.screen_y + f64::from(area.height) <= 21.0);
         assert!(shell.draft.text().is_empty());
     }
@@ -196,7 +263,7 @@ mod tests {
     #[test]
     fn short_terminal_keeps_editor_and_draft() {
         let app = TestApp::new(36, 12);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.paste("draft");
         app.resize(12, 2);
         shell.resize(12, 2);
@@ -210,7 +277,7 @@ mod tests {
     #[test]
     fn main_layout_aligns_regions_and_anchors_composer() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         let header = shell.workspace.rect();
         let history = shell.transcript.rect();
@@ -242,7 +309,7 @@ mod tests {
     #[test]
     fn compact_threshold_preserves_draft_and_restores_spacing() {
         let app = TestApp::new(80, 21);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         app.paste("retained draft");
         for (rows, inset, top, footer) in [(20, 1.0, 0.0, 19.0), (21, 2.0, 1.0, 19.0)] {
@@ -259,7 +326,7 @@ mod tests {
     #[test]
     fn native_transcript_scrolls_without_moving_composer() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         let composer_y = shell.composer.rect().screen_y;
         // Fixture data exists only in this test. The production shell has
@@ -286,7 +353,7 @@ mod tests {
     #[test]
     fn composer_grows_and_caps_native_editor_without_losing_text() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         let initial_height = shell.draft.rect().height;
         let text = (0..12).map(|_| "draft line").collect::<Vec<_>>().join("\n");
@@ -308,7 +375,7 @@ mod tests {
     #[test]
     fn composer_keyboard_and_resize_preserve_real_edit_state() {
         let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"));
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
         app.type_text("first");
         app.press("shift+enter");
@@ -332,7 +399,76 @@ mod tests {
     }
 
     #[test]
+    fn rounded_composer_survives_compact_resize() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        app.paste("retained draft");
+        app.resize(36, 12);
+        shell.resize(36, 12);
+        let frame = app.render();
+        let area = shell.composer.rect();
+        let top = frame.row(area.screen_y as u32);
+        let bottom = frame.row((area.screen_y + f64::from(area.height) - 1.0) as u32);
+        assert!(top.contains('╭') && top.contains('╮'));
+        assert!(bottom.contains('╰') && bottom.contains('╯'));
+        assert_eq!(shell.draft.text(), "retained draft");
+    }
+
+    #[test]
+    fn workspace_header_uses_home_and_keeps_last_two_directories() {
+        let app = TestApp::new(80, 24);
+        let home = std::env::current_dir().unwrap().join("test-home");
+        let workspace = home.join("projects").join("group").join("rejentt");
+        let shell = Shell::mount(&app, &workspace, Some(&home));
+        let frame = app.render();
+        assert!(frame.row(1).contains("~/p/group/rejentt"));
+        assert_eq!(workspace_label(&home, Some(&home)), "~");
+        assert_eq!(
+            workspace_label(&home.join("projects").join("rejentt"), Some(&home)),
+            "~/projects/rejentt"
+        );
+        assert_eq!(shell.draft.text(), "");
+    }
+
+    #[test]
+    fn workspace_home_match_is_component_safe_and_preserves_unicode() {
+        let root = std::env::current_dir().unwrap();
+        let home = root.join("alice");
+        let neighbor = root.join("alice-backup").join("repo");
+        assert!(!workspace_label(&neighbor, Some(&home)).starts_with('~'));
+        assert!(!workspace_label(&home, Some(Path::new("alice"))).starts_with('~'));
+        assert!(!workspace_label(&home, None).starts_with('~'));
+        let workspace = home.join(".ภาษาไทย").join("group").join("repo");
+        assert_eq!(workspace_label(&workspace, Some(&home)), "~/.ภ/group/repo");
+        let parent = home.join("..").join("other");
+        assert!(!workspace_label(&parent, Some(&home)).starts_with('~'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_home_paths_keep_root_and_native_filename_separators() {
+        assert_eq!(
+            workspace_label(Path::new("/work/team\\notes/repo"), None),
+            "/w/team\\notes/repo"
+        );
+        assert_eq!(workspace_label(Path::new("/opt/rejentt"), None), "/opt/rejentt");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn non_home_paths_keep_drive_and_unc_share() {
+        assert_eq!(
+            workspace_label(Path::new(r"C:\projects\group\repo"), None),
+            r"C:\p\group\repo"
+        );
+        assert_eq!(
+            workspace_label(Path::new(r"\\server\share\projects\group\repo"), None),
+            r"\\server\share\p\group\repo"
+        );
+    }
+
+    #[test]
     fn path_controls_are_not_rendered() {
-        assert_eq!(workspace_label(Path::new("a\x1bb\u{202e}c")), "a�b�c");
+        assert_eq!(workspace_label(Path::new("a\x1bb\u{202e}c"), None), "a�b�c");
     }
 }
