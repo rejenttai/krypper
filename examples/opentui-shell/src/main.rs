@@ -7,6 +7,7 @@ use std::path::Path;
 const COMPACT_MAX_ROWS: u16 = 20;
 const OUTER_HORIZONTAL: u16 = 2;
 const OUTER_VERTICAL: u16 = 1;
+const MAX_DRAFT_ROWS: u16 = 6;
 
 struct Shell {
     root: View,
@@ -30,20 +31,7 @@ impl Shell {
             .sticky(true)
             .min_height(0)
             .grow(1.0);
-        let prompt = Text::new(app, "❯ ").width(2).shrink(0.0);
-        let draft = Textarea::new(app)
-            .grow(1.0)
-            .min_height(1)
-            .max_height(6)
-            .max_length(4096)
-            .unbind("alt+enter");
-        let composer = View::new(app)
-            .row()
-            .border(BorderStyle::Single)
-            .border_color(app.theme().muted)
-            .shrink(0.0)
-            .child(&prompt)
-            .child(&draft);
+        let (composer, prompt, draft) = mount_composer(app);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
             .truncate(true)
@@ -89,15 +77,55 @@ impl Shell {
         let border = cols >= 5 && rows >= 3;
         self.workspace.visible(chrome);
         self.footer.visible(chrome);
-        self.prompt.visible(cols >= if border { 5 } else { 3 });
+        // Keep the prompt outside the editable buffer. Drop the inner
+        // inset first on narrow screens, then the prompt if necessary.
+        let inset = u16::from(border && cols >= 9);
         self.composer
-            .border_sides(if border { Sides::ALL } else { Sides::NONE });
+            .border_sides(if border { Sides::ALL } else { Sides::NONE })
+            .padding_x(inset);
+        let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
+        self.prompt.visible(content_cols >= 3);
 
         let reserved = u16::from(chrome) * 2 + u16::from(border) * 2 + gap * 2;
-        let editor_rows = rows.saturating_sub(reserved).clamp(1, 6);
-        self.draft.max_height(editor_rows);
-        self.transcript.visible(rows > reserved + 1);
+        let available = rows.saturating_sub(reserved);
+        // A long draft must not consume the last visible conversation row.
+        let history_rows = u16::from(available >= 2);
+        self.draft
+            .max_height(available.saturating_sub(history_rows).clamp(1, MAX_DRAFT_ROWS));
+        self.transcript.visible(history_rows != 0);
     }
+}
+
+// Native editor state is owned by one widget for its entire lifetime.
+// Resize adjusts constraints rather than replacing text, cursor or undo history.
+fn mount_composer(app: &App) -> (View, Text, Textarea) {
+    let theme = app.theme();
+    let prompt = Text::new(app, "❯ ")
+        .fg(theme.foreground)
+        .width(2)
+        .height(1)
+        .shrink(0.0);
+    let draft = Textarea::new(app)
+        .grow(1.0)
+        .min_height(1)
+        .max_height(MAX_DRAFT_ROWS)
+        .max_length(4096)
+        .wrap(WrapMode::Word)
+        .colors(theme.foreground, theme.background)
+        .focused_colors(theme.foreground, theme.background)
+        .bind("shift+enter", EditorAction::Newline)
+        // Until there is a real submission route, neither Enter nor
+        // Alt+Enter sends a turn. Never clear the buffer on a fake submit.
+        .unbind("alt+enter");
+    let composer = View::new(app)
+        .row()
+        .bg(theme.background)
+        .border(BorderStyle::Single)
+        .border_color(theme.muted)
+        .shrink(0.0)
+        .child(&prompt)
+        .child(&draft);
+    (composer, prompt, draft)
 }
 
 // The path is actual process state. Prevent control characters and directional
@@ -253,6 +281,54 @@ mod tests {
         shell.transcript.scroll_to_bottom();
         app.render();
         assert!(shell.transcript.scroll_position().1 >= bottom);
+    }
+
+    #[test]
+    fn composer_grows_and_caps_native_editor_without_losing_text() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"));
+        app.render();
+        let initial_height = shell.draft.rect().height;
+        let text = (0..12).map(|_| "draft line").collect::<Vec<_>>().join("\n");
+        app.paste(&text);
+        app.render();
+        assert!(shell.draft.rect().height > initial_height);
+        assert!(shell.draft.rect().height <= f32::from(MAX_DRAFT_ROWS));
+        assert!(shell.transcript.rect().height >= 1.0);
+        assert_eq!(shell.draft.text(), text);
+        assert_eq!(shell.prompt.rect().screen_y, shell.draft.rect().screen_y);
+        assert_eq!(shell.draft.rect().screen_x, shell.prompt.rect().screen_x + 2.0);
+        shell.draft.perform(EditorAction::SelectAll);
+        shell.draft.perform(EditorAction::Backspace);
+        app.render();
+        assert!(shell.draft.text().is_empty());
+        assert_eq!(shell.draft.rect().height, initial_height);
+    }
+
+    #[test]
+    fn composer_keyboard_and_resize_preserve_real_edit_state() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"));
+        app.render();
+        app.type_text("first");
+        app.press("shift+enter");
+        app.type_text("second");
+        assert_eq!(shell.draft.text(), "first\nsecond");
+        app.press("alt+enter");
+        assert_eq!(shell.draft.text(), "first\nsecond");
+        shell.draft.perform(EditorAction::MoveLeft);
+        let offset = shell.draft.cursor_offset();
+        app.resize(12, 6);
+        shell.resize(12, 6);
+        app.render();
+        assert_eq!(shell.draft.cursor_offset(), offset);
+        assert!(shell.draft.is_focused());
+        assert_eq!(shell.draft.text(), "first\nsecond");
+        assert!(shell.draft.rect().height >= 1.0);
+        shell.draft.perform(EditorAction::Backspace);
+        assert_ne!(shell.draft.text(), "first\nsecond");
+        shell.draft.perform(EditorAction::Undo);
+        assert_eq!(shell.draft.text(), "first\nsecond");
     }
 
     #[test]
