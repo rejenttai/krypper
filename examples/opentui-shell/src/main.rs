@@ -133,7 +133,7 @@ mod tests {
         assert!(frame.row(0).contains("/workspace"));
         assert!(frame.row(23).contains("Draft only (not connected)"));
         let area = shell.composer.rect();
-        assert!(frame.row(area.screen_y as u16).contains('┌'));
+        assert!(frame.row(area.screen_y as u32).contains('┌'));
         assert!(area.screen_y + f64::from(area.height) <= 23.0);
         assert!(shell.draft.text().is_empty());
     }
