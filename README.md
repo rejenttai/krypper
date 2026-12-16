@@ -99,11 +99,14 @@ From a source checkout after building:
 
 If Rejentt is already on your `PATH`, run `rejentt --version`.
 
-On Linux or macOS with the CLI/TUI test bundle installed, type `rejentt`
-in a terminal to open interactive chat. The executable and its `rejentt-tui`
-companion must remain in the same directory. The default source build above
-is CLI-only, and interactive chat is not currently available on native
-Windows. Use an explicit CLI command for redirected or scripted runs.
+On Linux or macOS, open interactive chat from a terminal with
+`./bin/rejentt` in the installed CLI/TUI bundle directory, or run the installed
+executable by its full path from your workspace (for example,
+`"$HOME/rejentt-local/bin/rejentt"`). If the installed executable is already on
+your `PATH`, type `rejentt` from your workspace. Keep the executable and its
+`rejentt-tui` companion together. The default source build above is CLI-only,
+and interactive chat is not currently available on native Windows. Use an
+explicit CLI command for redirected or scripted runs.
 
 ### 3. Run your first task without an API key
 
