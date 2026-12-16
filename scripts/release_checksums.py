@@ -44,19 +44,23 @@ def replace_manifest(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="local artifact staging directory")
-    parser.add_argument("artifacts", nargs="+", help="explicit artifact basenames")
+    parser.add_argument(
+        "artifacts", nargs="+", help="explicit basenames, unique ignoring ASCII case"
+    )
     parser.add_argument(
         "--write", action="store_true", help="atomically replace SHA256SUMS instead of printing"
     )
     args = parser.parse_args()
-    if len(set(args.artifacts)) != len(args.artifacts):
-        parser.error("artifact names must be unique")
+    if any(name == "SHA256SUMS" or not portable_artifact_name(name)
+           for name in args.artifacts):
+        parser.error("expected a portable artifact basename other than SHA256SUMS")
+    # Different local files may become the same path on a destination volume.
+    if len({name.lower() for name in args.artifacts}) != len(args.artifacts):
+        parser.error("artifact basenames must be unique ignoring ASCII case")
 
     lines = []
     manifest = args.directory / "SHA256SUMS"
     for name in sorted(args.artifacts):
-        if name == "SHA256SUMS" or not portable_artifact_name(name):
-            parser.error("expected a portable artifact basename other than SHA256SUMS")
         path = args.directory / name
         if path.is_symlink() or not path.is_file():
             parser.error(f"not a regular artifact file: {name}")
