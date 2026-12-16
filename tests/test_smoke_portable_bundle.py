@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -15,6 +16,15 @@ SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "smoke-portable-bundl
 SPEC = importlib.util.spec_from_file_location("smoke_portable_bundle", SCRIPT)
 SMOKE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(SMOKE)
+
+
+class WorkspaceVersionTest(unittest.TestCase):
+    def test_private_sandbox_requirement_matches_the_workspace_version(self):
+        root = SCRIPT.parents[1]
+        with (root / "Cargo.toml").open("rb") as manifest:
+            workspace = tomllib.load(manifest)
+        version = workspace["workspace"]["package"]["version"]
+        self.assertEqual(workspace["dependencies"]["rejentt-sandbox"].get("version"), f"={version}")
 
 
 @unittest.skipUnless(shutil.which("git"), "requires Git")

@@ -62,7 +62,9 @@ never put those credentials or private request content in a pull request.
 
 The root `Cargo.toml` workspace package version is the canonical product
 version. Both first-party Cargo packages inherit it; keep their `Cargo.lock`
-entries in sync without updating unrelated dependency versions. The CLI and
+entries in sync without updating unrelated dependency versions. The private
+sandbox path dependency has an exact version constraint for the dependency
+audit; the bundle tests check it against the workspace source. The CLI and
 TUI report the full package version, including any pre-release suffix.
 Bundle metadata records the built CLI version. Protocol and schema versions
 remain separate.
