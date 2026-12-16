@@ -379,6 +379,29 @@ impl CredentialFileLock {
         Ok(Self(file))
     }
 
+    #[cfg(feature = "tui")]
+    fn try_acquire_named(
+        path: &Path,
+        file_name: &str,
+        description: &str,
+    ) -> Result<Option<Self>, CredentialStoreError> {
+        let (file, lock_path) = Self::open_named(path, file_name, description)?;
+        match FileExt::try_lock_exclusive(&file) {
+            Ok(()) => Ok(Some(Self(file))),
+            Err(cause)
+                if cause.raw_os_error().is_some()
+                    && cause.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                Ok(None)
+            }
+            Err(cause) => Err(CredentialStoreError::io(
+                SettingsIoAction::Inspect,
+                &lock_path,
+                cause,
+            )),
+        }
+    }
+
     fn open_named(
         path: &Path,
         file_name: &str,
@@ -1458,6 +1481,18 @@ pub(super) fn lock_provider_settings(
     paths: &UserSettingsPaths,
 ) -> Result<CredentialFileLock, CredentialStoreError> {
     CredentialFileLock::acquire_named(
+        &paths.model,
+        "provider-settings.lock",
+        "provider settings lock",
+    )
+}
+
+/// Attempt the same provider settings lock without blocking the terminal UI.
+#[cfg(feature = "tui")]
+pub(super) fn try_lock_provider_settings(
+    paths: &UserSettingsPaths,
+) -> Result<Option<CredentialFileLock>, CredentialStoreError> {
+    CredentialFileLock::try_acquire_named(
         &paths.model,
         "provider-settings.lock",
         "provider settings lock",

@@ -307,7 +307,7 @@ fn validate_model_goal(goal: &str) -> io::Result<()> {
 }
 
 /// Validate a local pilot model before starting a task.
-fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
+pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
     crate::brain::validate_model_name_for_provider(model, crate::brain::ModelProvider::Ollama)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     // The pilot accepts local names/tags, not endpoint-like strings or paths.

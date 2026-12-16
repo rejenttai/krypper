@@ -2450,20 +2450,175 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
         print("Unix PTY: chat model modal keeps draft/caret and switches only the current session")
 
 
+def smoke_first_connection(binary, cli):
+    """Confirm once, check the CLI view and restart against owned loopback."""
+    for local in (False, True):
+        exercise_first_connection(binary, cli, local)
+    print("Unix PTY: connection cancellation, resize, restart and environment removal verified")
+
+
+def exercise_first_connection(binary, cli, local):
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        workspace = root / "workspace"
+        workspace.mkdir()
+        config = root / "rejentt" / "config.toml"
+        empty = b" No manual model selected. /connect or rejentt setup."
+        marker = "SYNTHETIC_ONLY"
+        cases = ("cancel", "save", "restart")
+        if not local:
+            cases += ("removed",)
+        for case in cases:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                env = {"HOME": directory, "XDG_CONFIG_HOME": directory, "PATH": os.defpath,
+                       "TERM": "xterm-256color"}
+                if not local and case != "removed":
+                    env["OPENAI_API_KEY"] = marker
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(workspace)],
+                    stdin=slave, stdout=slave, stderr=slave, start_new_session=True, env=env,
+                )
+                screen = StatusRow(80, rows=(1, 2, 3, 4, 22, 23))
+                def wait_for_draft(text, column):
+                    deadline = time.monotonic() + 5
+                    while screen.rows[22].strip() != text or (screen.row, screen.column) != (22, column):
+                        if not select.select([master], [], [], max(0, deadline - time.monotonic()))[0]:
+                            raise RuntimeError("connect draft or caret not restored")
+                        screen.feed(os.read(master, 4096))
+
+                if case == "removed":
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                    os.write(master, b"/model")
+                    wait_for_draft(b"/model", 10)
+                    os.write(master, b"\r")
+                    screen.feed(wait_for(master, b"setup."))
+                    os.write(master, b"\x1b")
+                    screen.wait_for(master, SELECTED_CHAT_FOOTER, row=23)
+                elif case == "restart":
+                    screen.wait_for(master, SAVED_CHAT_FOOTER if local else SELECTED_CHAT_FOOTER, row=23)
+                else:
+                    screen.wait_for(master, empty)
+                    if case == "cancel":
+                        os.write(master, b"abcd\x1b[D\x1b[D")
+                        wait_for_draft(b"abcd", 6)
+                        os.write(master, b"\x10connect")
+                        screen.feed(wait_for(master, b"Connect"))
+                    else:
+                        os.write(master, b"/connect")
+                        wait_for_draft(b"/connect", 12)
+                    os.write(master, b"\r")
+                    screen.feed(wait_for(master, b"Enter: choose"))
+                    if local:
+                        # Missing hosted configuration must keep the modal isolated.
+                        os.write(master, b"openai")
+                        screen.wait_for(master, b" > openai / OPENAI_API_KEY", row=3)
+                        os.write(master, b"\r")
+                        screen.feed(wait_for(master, b"First default"))
+                        os.write(master, b"gpt-4.1")
+                        screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                        os.write(master, b"\r")
+                        screen.wait_for(master, b"Set OPENAI_API_KEY before starting chat.", row=1)
+                        screen.wait_for(master, b"Enter: providers | Esc: cancel", row=3)
+                        os.write(master, b"\x1b[200~ignored-fixture\x1b[201~\r")
+                        screen.feed(wait_for(master, b"Enter: choose"))
+                        os.write(master, b"ollama")
+                        screen.wait_for(master, b" > ollama / manual local model", row=3)
+                        os.write(master, b"\r")
+                        screen.wait_for(master, b" No probe or download.", row=3)
+                        os.write(master, b"\x1b[200~fixture-model\x1b[201~")
+                        screen.feed(wait_for(master, b"fixture-model"))
+                    else:
+                        os.write(master, b"openai")
+                        screen.wait_for(master, b" > openai / OPENAI_API_KEY", row=3)
+                        os.write(master, b"\r")
+                        screen.feed(wait_for(master, b"First default"))
+                        os.write(master, b"gpt-4.1")
+                        screen.wait_for(master, b" > openai / gpt-4.1", row=3)
+                    os.write(master, b"\r")
+                    screen.wait_for(master, b" Y: save default | Esc: cancel", row=4)
+                    if case == "cancel":
+                        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 5, 24, 0, 0))
+                        process.send_signal(signal.SIGWINCH)
+                        screen.wait_for(master, b"Widen to save. Esc: canc", row=1)
+                        # Escape follows the denied key in the same input queue.
+                        # Wait for the modal to close before resizing the PTY.
+                        os.write(master, b"y\x1b")
+                        screen.feed(wait_for(master, b"abcd"))
+                        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                        process.send_signal(signal.SIGWINCH)
+                    if (root / "rejentt").exists():
+                        raise RuntimeError("connection wrote settings before confirmation")
+                    if case == "cancel":
+                        screen.wait_for(master, empty)
+                        wait_for_draft(b"abcd", 6)
+                    else:
+                        os.write(master, b"y")
+                        screen.wait_for(
+                            master,
+                            b" Chat and CLI default saved. Not verified. Start a new chat to use it.",
+                            row=3,
+                        )
+                        screen.wait_for(master, empty)
+                os.write(master, b"\x1b")
+                screen.feed(wait_for(master, b"\x1b[?1049l"))
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original or any(workspace.iterdir()):
+                    raise RuntimeError("connection changed the workspace or left the terminal active")
+                if case == "cancel":
+                    if set(root.iterdir()) != {workspace}:
+                        raise RuntimeError("cancelling setup changed the isolated home")
+                elif marker in config.read_text(encoding="utf-8"):
+                    raise RuntimeError("the saved default contained credential material")
+                if case in ("restart", "removed"):
+                    saved = config.read_bytes()
+                    check = subprocess.run([str(cli), "setup", "--status", "--json"], env=env,
+                                           cwd=workspace, capture_output=True, timeout=10, check=True)
+                    if marker.encode() in check.stdout + check.stderr or config.read_bytes() != saved:
+                        raise RuntimeError("status revealed the credential or changed the saved route")
+                    status = json.loads(check.stdout)
+                    expected = ("ollama", "fixture-model") if local else ("openai", "gpt-4.1")
+                    readiness = status["provider_readiness"]
+                    if ((status["provider"], status["model"]) != expected
+                            or readiness["configured"] != (case != "removed")
+                            or readiness["verification"] != "unknown"):
+                        raise RuntimeError("CLI and composer disagree on route, readiness or evidence")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+
+        if local:
+            exercise_saved_session(binary, root, config, workspace, override=False)
+
+
 def smoke_chat_uses_saved_session_model(binary):
+    """Exercise a separate, explicit defaults override."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        exercise_saved_session(binary, root, config, work, override=True)
+
+
+def exercise_saved_session(binary, root, config, work, *, override):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
+    saved = config.read_text(encoding="utf-8")
+    env = {"HOME": str(root), "XDG_CONFIG_HOME": str(root), "PATH": os.defpath, "TERM": "xterm-256color"}
+    if override:
+        env["REJENTT_CONFIG"] = str(config)
     with OllamaFixture(
         [("complete_task", {"result": "fixture completed"})],
         port=11434,
         literal_goal=goal,
-    ) as provider, tempfile.TemporaryDirectory() as directory:
-        root = Path(directory)
-        config = root / "config.toml"
-        saved = 'provider = "ollama"\nmodel = "fixture-model"\n'
-        config.write_text(saved, encoding="utf-8")
-        work = root / "workspace"
-        work.mkdir()
+    ) as provider:
         master, slave = pty.openpty()
         original = termios.tcgetattr(slave)
         process = None
@@ -2472,8 +2627,7 @@ def smoke_chat_uses_saved_session_model(binary):
             process = subprocess.Popen(
                 [str(binary), "--take-terminal", "--chat", str(work)],
                 stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
-                env={"HOME": directory, "XDG_CONFIG_HOME": directory, "REJENTT_CONFIG": str(config),
-                     "PATH": os.defpath, "TERM": "xterm-256color"},
+                env=env,
             )
             screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
             screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
@@ -2749,6 +2903,7 @@ def main():
     if args.cli_binary:
         smoke_chat_uses_saved_session_model(binary)
         smoke_chat_model_modal(binary)
+        smoke_first_connection(binary, args.cli_binary.resolve(strict=True))
         check_fragmented_status_row()
         cli = args.cli_binary.resolve(strict=True)
         smoke_live_events(binary, cli)
