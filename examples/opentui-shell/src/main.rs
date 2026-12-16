@@ -5,7 +5,9 @@ use std::io::{self, IsTerminal};
 use std::path::Path;
 
 struct Shell {
+    root: View,
     workspace: Text,
+    transcript: ScrollBox,
     prompt: Text,
     draft: Textarea,
     composer: View,
@@ -16,9 +18,14 @@ impl Shell {
     fn mount(app: &App, workspace: &Path) -> Self {
         let workspace = Text::new(app, workspace_label(workspace))
             .fg(app.theme().muted)
+            .truncate(true)
             .height(1)
             .shrink(0.0);
-        let transcript = View::new(app).grow(1.0);
+        let transcript = ScrollBox::new(app)
+            .axes(false, true)
+            .sticky(true)
+            .min_height(0)
+            .grow(1.0);
         let prompt = Text::new(app, "❯ ").width(2).shrink(0.0);
         let draft = Textarea::new(app)
             .grow(1.0)
@@ -35,18 +42,21 @@ impl Shell {
             .child(&draft);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
+            .truncate(true)
             .height(1)
             .shrink(0.0);
 
-        app.root()
-            .column()
+        let root = app.root();
+        root.column()
             .child(&workspace)
             .child(&transcript)
             .child(&composer)
             .child(&footer);
 
         let shell = Self {
+            root,
             workspace,
+            transcript,
             prompt,
             draft,
             composer,
@@ -59,6 +69,11 @@ impl Shell {
     }
 
     fn resize(&self, cols: u16, rows: u16) {
+        // Keep every region aligned at ordinary widths, and reclaim the
+        // inset at narrow widths so the editor does not lose usable cells.
+        let inset = u16::from(cols >= 40);
+        self.root.padding_x(inset);
+        let cols = cols.saturating_sub(inset * 2);
         let chrome = rows >= 6;
         let border = cols >= 5 && rows >= 3;
         self.workspace.visible(chrome);
@@ -70,6 +85,7 @@ impl Shell {
         let reserved = u16::from(chrome) * 2 + u16::from(border) * 2;
         let editor_rows = rows.saturating_sub(reserved).clamp(1, 6);
         self.draft.max_height(editor_rows);
+        self.transcript.visible(rows > reserved + 1);
     }
 }
 
@@ -150,6 +166,62 @@ mod tests {
         assert_eq!(shell.draft.text(), "draft");
         assert!(!shell.workspace.is_visible());
         assert!(!shell.footer.is_visible());
+    }
+
+    #[test]
+    fn main_layout_aligns_regions_and_anchors_composer() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"));
+        app.render();
+        let header = shell.workspace.rect();
+        let history = shell.transcript.rect();
+        let composer = shell.composer.rect();
+        let footer = shell.footer.rect();
+
+        assert_eq!(header.screen_x, 1.0);
+        assert_eq!(history.screen_x, header.screen_x);
+        assert_eq!(composer.screen_x, header.screen_x);
+        assert_eq!(footer.screen_x, header.screen_x);
+        assert_eq!(header.width, 78.0);
+        assert_eq!(composer.width, header.width);
+        assert!(history.height > 0.0);
+        assert_eq!(history.screen_y + f64::from(history.height), composer.screen_y);
+        assert_eq!(composer.screen_y + f64::from(composer.height), footer.screen_y);
+        assert_eq!(footer.screen_y, 23.0);
+
+        app.resize(36, 12);
+        shell.resize(36, 12);
+        app.render();
+        assert_eq!(shell.workspace.rect().screen_x, 0.0);
+        assert_eq!(shell.composer.rect().width, 36.0);
+        assert_eq!(shell.footer.rect().screen_y, 11.0);
+    }
+
+    #[test]
+    fn native_transcript_scrolls_without_moving_composer() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"));
+        app.render();
+        let composer_y = shell.composer.rect().screen_y;
+        // Fixture data exists only in this test. The production shell has
+        // no conversation until a real runtime is connected.
+        for index in 0..80 {
+            shell.transcript.add(&Text::new(&app, format!("test row {index}")).height(1));
+        }
+        app.render();
+        let bottom = shell.transcript.scroll_position().1;
+        assert!(bottom > 0.0);
+        assert_eq!(shell.composer.rect().screen_y, composer_y);
+        shell.transcript.scroll_to(0.0, 0.0);
+        app.render();
+        assert_eq!(shell.transcript.scroll_position().1, 0.0);
+        shell.transcript.add(&Text::new(&app, "test appended row").height(1));
+        app.render();
+        assert_eq!(shell.transcript.scroll_position().1, 0.0);
+        assert_eq!(shell.composer.rect().screen_y, composer_y);
+        shell.transcript.scroll_to_bottom();
+        app.render();
+        assert!(shell.transcript.scroll_position().1 >= bottom);
     }
 
     #[test]
