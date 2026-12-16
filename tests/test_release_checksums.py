@@ -47,6 +47,23 @@ class ReleaseChecksumsTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 2)
                 self.assertFalse(result.stdout)
 
+    def test_rejects_case_colliding_artifact_names(self):
+        manifest = self.root / "SHA256SUMS"
+        manifest.write_bytes(b"prior manifest\n")
+        names = ("candidate.zip", "Candidate.ZIP")
+        for name in names:
+            (self.root / name).write_bytes(name.encode("ascii"))
+
+        for order in (names, names[::-1]):
+            for options in ((), ("--write",)):
+                with self.subTest(order=order, options=options):
+                    result = self.run_checksums(*options, *order)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(result.stdout)
+                    self.assertIn(b"unique ignoring ASCII case", result.stderr)
+                    self.assertEqual(manifest.read_bytes(), b"prior manifest\n")
+        self.assertEqual(list(self.root.glob(".SHA256SUMS.*")), [])
+
     def test_rejects_nonportable_names_without_replacing_the_manifest(self):
         manifest = self.root / "SHA256SUMS"
         manifest.write_bytes(b"prior manifest\n")
