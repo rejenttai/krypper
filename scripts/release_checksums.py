@@ -1,4 +1,4 @@
-"""Generate a SHA256SUMS list for explicitly selected local release candidates."""
+"""Generate or verify SHA256SUMS for explicitly selected local release candidates."""
 
 import argparse
 import hashlib
@@ -47,8 +47,12 @@ def main():
     parser.add_argument(
         "artifacts", nargs="+", help="explicit basenames, unique ignoring ASCII case"
     )
-    parser.add_argument(
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--write", action="store_true", help="atomically replace SHA256SUMS instead of printing"
+    )
+    output.add_argument(
+        "--verify", action="store_true", help="check the existing SHA256SUMS without writing"
     )
     args = parser.parse_args()
     if any(name == "SHA256SUMS" or not portable_artifact_name(name)
@@ -60,6 +64,8 @@ def main():
 
     lines = []
     manifest = args.directory / "SHA256SUMS"
+    if args.verify and (manifest.is_symlink() or not manifest.is_file()):
+        parser.error("expected a regular SHA256SUMS file")
     for name in sorted(args.artifacts):
         path = args.directory / name
         if path.is_symlink() or not path.is_file():
@@ -78,7 +84,11 @@ def main():
     # Emit nothing until every artifact has been read; use LF on every host.
     data = "".join(lines).encode("ascii")
     try:
-        if args.write:
+        if args.verify:
+            with manifest.open("rb") as recorded:
+                if recorded.read(len(data) + 1) != data:
+                    parser.error("SHA256SUMS does not match the selected artifacts")
+        elif args.write:
             replace_manifest(manifest, data)
         else:
             sys.stdout.buffer.write(data)

@@ -61,7 +61,7 @@ never put those credentials or private request content in a pull request.
 ## Local source archive dry run
 
 On Linux, generate a source archive from a committed revision using Bash,
-Git and gzip, then verify it with Python 3 and `sha256sum`. Run the whole
+Git and gzip, then verify it with Python 3. Run the whole
 block from the checkout root. Each run creates a private staging directory
 and uses the full commit ID when recording evidence.
 
@@ -72,11 +72,17 @@ commit="$(git rev-parse --verify HEAD)" &&
   bash scripts/build-source-archive.sh "$commit" > "$stage/$archive_name.partial" &&
   mv -- "$stage/$archive_name.partial" "$stage/$archive_name" &&
   python3 scripts/release_checksums.py --write "$stage" "$archive_name" &&
-  (cd "$stage" && sha256sum --check SHA256SUMS)
+  python3 scripts/release_checksums.py --verify "$stage" "$archive_name"
 ```
 
 If any command fails, stop and start again with a fresh directory. Discard
 any `.partial` file from the failed run without checksumming or installing it.
+
+The verifier uses Python 3 and does not require `sha256sum`. Supply the same
+complete list of artifact basenames used to write `SHA256SUMS`. Verification
+is read-only and exits
+nonzero if the selected set or any digest differs. Use a trusted manifest;
+this check establishes byte integrity, not publisher identity.
 
 The archive uses the committed Git tree, not staged, modified or untracked
 files. It ignores local Git replacement refs, omits checkout metadata and

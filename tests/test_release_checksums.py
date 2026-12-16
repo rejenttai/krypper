@@ -134,6 +134,52 @@ class ReleaseChecksumsTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(result.stdout.endswith(b"  sha256sums\n"))
 
+    def test_verify_matches_the_explicit_artifact_set_without_writing(self):
+        manifest = self.root / "SHA256SUMS"
+        written = self.run_checksums("--write", "a.tar.gz", "z.zip")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        original = manifest.read_bytes()
+        timestamp = manifest.stat().st_mtime_ns
+
+        result = self.run_checksums("--verify", "z.zip", "a.tar.gz")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(result.stdout)
+        self.assertEqual(manifest.stat().st_mtime_ns, timestamp)
+        self.assertEqual(manifest.read_bytes(), original)
+
+    def test_verify_rejects_mismatch_without_changing_the_manifest(self):
+        manifest = self.root / "SHA256SUMS"
+        written = self.run_checksums("--write", "a.tar.gz", "z.zip")
+        self.assertEqual(written.returncode, 0, written.stderr)
+        original = manifest.read_bytes()
+
+        subset = self.run_checksums("--verify", "a.tar.gz")
+        self.assertEqual(subset.returncode, 2)
+        self.assertFalse(subset.stdout)
+        self.assertIn(b"SHA256SUMS does not match the selected artifacts", subset.stderr)
+        self.assertEqual(manifest.read_bytes(), original)
+
+        (self.root / "z.zip").write_bytes(b"changed")
+        changed = self.run_checksums("--verify", "a.tar.gz", "z.zip")
+        self.assertEqual(changed.returncode, 2)
+        self.assertFalse(changed.stdout)
+        self.assertIn(b"SHA256SUMS does not match the selected artifacts", changed.stderr)
+        self.assertEqual(manifest.read_bytes(), original)
+        self.assertEqual(list(self.root.glob(".SHA256SUMS.*")), [])
+
+    def test_verify_requires_an_existing_manifest_and_cannot_write(self):
+        manifest = self.root / "SHA256SUMS"
+        missing = self.run_checksums("--verify", "a.tar.gz")
+        self.assertEqual(missing.returncode, 2)
+        self.assertFalse(missing.stdout)
+        self.assertIn(b"expected a regular SHA256SUMS file", missing.stderr)
+
+        mixed = self.run_checksums("--verify", "--write", "a.tar.gz")
+        self.assertEqual(mixed.returncode, 2)
+        self.assertFalse(mixed.stdout)
+        self.assertIn(b"not allowed with argument", mixed.stderr)
+        self.assertFalse(manifest.exists())
+
     def test_write_preserves_existing_manifest_on_failure_then_replaces_it(self):
         manifest = self.root / "SHA256SUMS"
         manifest.write_bytes(b"prior manifest\n")
