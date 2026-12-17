@@ -282,17 +282,13 @@ mod tests {
         assert_eq!(first[0].content, later[0].content);
         assert_ne!(first[0].style.fg, later[0].style.fg);
         assert_ne!(first[3].style.fg, later[3].style.fg);
+        // At rest both reversed grayscale palettes share the same midpoint.
+        // Compare during a sweep when the highlighted cells favor foreground.
+        let elapsed = Duration::from_millis(1000);
         let light = status_spans(
-            "Working",
-            Duration::ZERO,
-            Duration::ZERO,
-            Duration::ZERO,
-            true,
-            true,
-            true,
-            Some((bg, fg)),
+            "Working", elapsed, elapsed, elapsed, true, true, true, Some((bg, fg)),
         );
-        assert_ne!(first[1].style.fg, light[1].style.fg);
+        assert_ne!(later[3].style.fg, light[3].style.fg);
     }
 
     #[test]
