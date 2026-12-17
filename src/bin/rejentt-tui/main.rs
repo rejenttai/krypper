@@ -1284,6 +1284,20 @@ fn interact(
                                     pending_local = Some(pending);
                                     local_warning = None;
                                 }
+                                Err(error)
+                                    if error.get_ref().is_some_and(|cause| {
+                                        cause.is::<local_read::IncompatibleSessionModel>()
+                                    }) =>
+                                {
+                                    local_warning = Some(
+                                        "Selected model cannot run this chat. Choose another model.",
+                                    );
+                                    if let Ok(menu) = model_picker::ModelMenu::open_for_chat(false)
+                                    {
+                                        model_menu = Some(menu);
+                                        finishes_activation = true;
+                                    }
+                                }
                                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                                     local_warning = Some(if task.is_model() {
                                         "Enter a valid local model goal."

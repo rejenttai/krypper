@@ -131,6 +131,45 @@ fn parse_records(records: Vec<Value>) -> Result<Vec<ModelSpec>, serde_json::Erro
     Ok(result)
 }
 
+/// Checks the requirements of the current text-and-tool session driver.
+/// Unknown metadata remains compatible; this does not establish that a
+/// particular connection is authorized, configured or verified.
+pub fn builtin_text_tool_session_supported(
+    selector: &str,
+    model: &str,
+) -> Result<bool, serde_json::Error> {
+    let Some(descriptor) = crate::brain::provider_descriptor_by_selector(selector) else {
+        return Ok(true);
+    };
+    let index = embedded_model_index()?;
+    // Use the picker’s first exact match within the ordered descriptor.
+    // Do not fall through to another record after a known mismatch.
+    Ok(descriptor
+        .catalog_provider_ids
+        .iter()
+        .find_map(|catalog| index.get(catalog, model))
+        .is_none_or(model_is_session_selectable))
+}
+
+pub(crate) fn model_is_session_selectable(spec: &ModelSpec) -> bool {
+    spec.status.as_deref() != Some("deprecated") && model_supports_text_tool_session(spec)
+}
+
+/// Use the same interpretation for a host-resolved exact catalog model.
+pub fn model_supports_text_tool_session(spec: &ModelSpec) -> bool {
+    spec.tool_calling != Some(false)
+        && includes_text(spec.modalities.as_ref(), "input") != Some(false)
+        && includes_text(spec.modalities.as_ref(), "output") != Some(false)
+}
+
+fn includes_text(modalities: Option<&Value>, direction: &str) -> Option<bool> {
+    let values = modalities?.get(direction)?.as_array()?;
+    if values.is_empty() || values.iter().any(|value| !value.is_string()) {
+        return None;
+    }
+    Some(values.iter().any(|value| value.as_str() == Some("text")))
+}
+
 /// Unknown models are not rejected; the catalog is descriptive, not restrictive.
 pub fn lookup(provider: &str, model_id: &str) -> Result<Option<ModelSpec>, serde_json::Error> {
     let index = embedded_model_index()?;
@@ -150,6 +189,28 @@ pub fn lookup(provider: &str, model_id: &str) -> Result<Option<ModelSpec>, serde
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn text_tool_session_distinguishes_explicit_incompatibility_from_unknown_metadata() {
+        assert!(
+            !builtin_text_tool_session_supported("gemini", "gemini-3.1-flash-tts-preview").unwrap()
+        );
+        assert!(builtin_text_tool_session_supported("ollama", "uncatalogued-fixture").unwrap());
+
+        let mut spec = lookup("gemini", "gemini-3.1-flash-tts-preview")
+            .unwrap()
+            .unwrap();
+        spec.tool_calling = None;
+        spec.modalities = Some(serde_json::json!({"input": ["text", "image"]}));
+        assert!(model_supports_text_tool_session(&spec));
+        spec.modalities = Some(serde_json::json!({"input": ["image"], "output": ["text"]}));
+        assert!(!model_supports_text_tool_session(&spec));
+        spec.modalities = Some(serde_json::json!({"input": ["text"], "output": ["audio"]}));
+        assert!(!model_supports_text_tool_session(&spec));
+        spec.modalities = Some(serde_json::json!({"input": ["text"], "output": ["text"]}));
+        spec.tool_calling = Some(false);
+        assert!(!model_supports_text_tool_session(&spec));
+    }
+
     #[test]
     fn snapshot_has_models() {
         let all = models().expect("valid vendored JSON");
