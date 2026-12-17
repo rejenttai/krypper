@@ -61,6 +61,7 @@ struct Running {
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
     activity: Text,
+    prompt: Text,
     submitted: Option<String>,
     projection: Projection,
 }
@@ -198,6 +199,7 @@ pub(crate) struct Chat {
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
+    last_unstarted_prompt: Option<Text>,
 }
 
 impl Chat {
@@ -214,6 +216,7 @@ impl Chat {
             running: None,
             timer: None,
             invocations: 0,
+            last_unstarted_prompt: None,
         }));
         state.borrow().idle_footer();
         let weak = Rc::downgrade(&state);
@@ -520,6 +523,7 @@ impl Chat {
             cancellation,
             worker,
             activity,
+            prompt,
             submitted: Some(goal),
             projection: Projection::default(),
         });
@@ -622,10 +626,19 @@ impl Chat {
         let submitted = running.submitted;
         drop(running.rx);
         let joined = running.worker.join().is_ok();
+        let reported_turn = result.as_ref().and_then(|result| result.as_ref().ok());
+        let delivery_incomplete =
+            reported_turn.is_some_and(|turn| turn.event_delivery_error.is_some());
+        // The budget reservation belongs to an admitted task. A missing UI
+        // event alone is not evidence of rejection, nor is a lost worker.
+        let rejected_before_start = joined
+            && result.is_some()
+            && !delivery_incomplete
+            && !reported_turn.is_some_and(|turn| turn.final_message.is_some())
+            && projection.task.is_none()
+            && !running.cancellation.task_was_bound();
         let mut label = "Task result unavailable";
-        let mut delivery_incomplete = false;
         if let (true, Some(Ok(result))) = (joined, result) {
-            delivery_incomplete = result.event_delivery_error.is_some();
             let outcome = terminal_outcome(&projection, &result);
             match (outcome, result.exit_code) {
                 (Some(TaskInvocationOutcome::Succeeded), 0) => {
@@ -654,14 +667,20 @@ impl Chat {
                 _ => {}
             }
         }
-        // A missing start is not proof of setup failure if event delivery
-        // itself failed. Do not suggest replaying an already executed goal.
-        if joined && !delivery_incomplete && projection.task.is_none() {
+        if rejected_before_start {
             if let Some(goal) = submitted {
+                self.invocations = self.invocations.saturating_sub(1);
+                running.activity.detach();
                 if self.shell.draft.text().is_empty() {
+                    running.prompt.detach();
                     self.shell.draft.set_text(&goal);
                     label = "Task not started · check model connection · draft restored";
                 } else {
+                    // Preserve recovery without allowing repeated rejections
+                    // to bypass the history bound using provisional widgets.
+                    if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
+                        previous.detach();
+                    }
                     label = "Task not started · check model connection · submitted text in history";
                 }
             }
@@ -793,10 +812,104 @@ mod tests {
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
             activity: Text::new(app, ""),
+            prompt: Text::new(app, ""),
             submitted: None,
             projection: Projection::default(),
         });
         cancellation
+    }
+
+    fn select_audio_only_fixture(chat: &mut Chat) {
+        chat.host.route = Some(SessionModelRoute {
+            provider: "gemini".into(),
+            model: "gemini-3.1-flash-tts-preview".into(),
+        });
+    }
+
+    fn drain_until_idle(app: &App, chat: &Rc<RefCell<Chat>>) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while chat.borrow().running.is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "fixture worker did not finish"
+            );
+            chat.borrow_mut().drain(app);
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn last_history_slot_is_available_after_real_prestart_rejection() {
+        let (app, chat) = test_chat(24);
+        select_audio_only_fixture(&mut chat.borrow_mut());
+        chat.borrow_mut().invocations = MAX_INVOCATIONS - 1;
+        let baseline = chat.borrow().shell.transcript.children().len();
+        app.type_text("retained goal");
+        app.press("enter");
+        assert_eq!(chat.borrow().invocations, MAX_INVOCATIONS);
+        drain_until_idle(&app, &chat);
+        assert_eq!(chat.borrow().invocations, MAX_INVOCATIONS - 1);
+        assert_eq!(chat.borrow().shell.draft.text(), "retained goal");
+        assert_eq!(chat.borrow().shell.transcript.children().len(), baseline);
+
+        // Feed an accepted replacement's lifecycle without a hosted request.
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.invocations += 1;
+        let running = chat.running.as_mut().unwrap();
+        running.submitted = Some("retained goal".into());
+        let start = StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        };
+        assert!(running.projection.accept(&start));
+        assert!(!running.projection.accept(&start));
+        chat.finish(
+            &app,
+            Some(Err(io::Error::other("worker failed after start"))),
+        );
+        assert_eq!(chat.invocations, MAX_INVOCATIONS);
+    }
+
+    #[test]
+    fn failed_event_delivery_or_missing_worker_result_keeps_the_slot_charged() {
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        for result in [
+            None,
+            Some(Ok(TuiMessageTurn {
+                exit_code: 1,
+                final_message: None,
+                event_delivery_error: Some(io::Error::from(io::ErrorKind::BrokenPipe)),
+            })),
+        ] {
+            idle_worker(&app, &mut chat);
+            chat.running.as_mut().unwrap().submitted = Some("already sent".into());
+            chat.invocations = 1;
+            chat.finish(&app, result);
+            assert_eq!(chat.invocations, 1);
+            assert!(chat.shell.draft.text().is_empty());
+        }
+    }
+
+    #[test]
+    fn repeat_rejection_does_not_accumulate_provisional_rows_with_a_newer_draft() {
+        let (app, chat) = test_chat(24);
+        select_audio_only_fixture(&mut chat.borrow_mut());
+        let baseline = chat.borrow().shell.transcript.children().len();
+        app.type_text("first goal");
+        for _ in 0..3 {
+            app.press("enter");
+            // Submit clears the old draft, then the user begins another.
+            app.type_text("newer draft");
+            drain_until_idle(&app, &chat);
+            assert_eq!(chat.borrow().invocations, 0);
+            assert_eq!(chat.borrow().shell.draft.text(), "newer draft");
+            assert_eq!(
+                chat.borrow().shell.transcript.children().len(),
+                baseline + 1
+            );
+        }
     }
 
     #[test]

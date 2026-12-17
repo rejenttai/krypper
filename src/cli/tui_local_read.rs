@@ -80,6 +80,16 @@ impl LocalReadCancellation {
             .requested
     }
 
+    /// Whether the host bound a prepared task to this invocation. Check after
+    /// the host returns to distinguish rejected admission from lost UI events.
+    pub fn task_was_bound(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_flag
+            .is_some()
+    }
+
     fn bind(&self, flag: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
@@ -651,8 +661,10 @@ mod tests {
         let control = LocalReadCancellation::default();
         let request_handle = control.clone();
         let active = Arc::new(AtomicBool::new(false));
+        assert!(!control.task_was_bound());
         control.bind(Arc::clone(&active)).unwrap();
         assert!(!control.requested());
+        assert!(control.task_was_bound());
         assert!(!active.load(Ordering::SeqCst));
 
         request_handle.request();
