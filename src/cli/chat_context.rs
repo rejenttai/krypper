@@ -456,28 +456,29 @@ mod tests {
         assert!(goal.contains("important middle fact"));
         assert!(goal.contains("recent exact reply"));
         assert!(goal.len() <= 4096);
-        let (resumed, _) = semantic_projection(
-            &exchanges,
-            "continue",
-            4096,
-            Some(checkpoint),
-            |_, _| panic!("validated summary should be reused"),
-        )
-        .unwrap();
+        let (resumed, _) =
+            semantic_projection(&exchanges, "continue", 4096, Some(checkpoint), |_, _| {
+                panic!("validated summary should be reused")
+            })
+            .unwrap();
         assert_eq!(resumed, goal);
     }
 
     #[test]
     fn semantic_failure_is_not_silent_truncation() {
         let history = [json!({"user":"first", "assistant":"x".repeat(5000)}).to_string()];
-        assert!(semantic_projection(&history, "continue", 4096, None, |_, _| {
-            Err(io::Error::other("provider unavailable"))
-        })
-        .is_err());
-        assert!(semantic_projection(&history, "continue", 4096, None, |_, _| {
-            Ok(String::new())
-        })
-        .is_err());
+        assert!(
+            semantic_projection(&history, "continue", 4096, None, |_, _| {
+                Err(io::Error::other("provider unavailable"))
+            })
+            .is_err()
+        );
+        assert!(
+            semantic_projection(&history, "continue", 4096, None, |_, _| {
+                Ok(String::new())
+            })
+            .is_err()
+        );
     }
 
     #[test]

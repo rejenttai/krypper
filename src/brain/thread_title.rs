@@ -234,8 +234,8 @@ mod tests {
             Protocol::Anthropic,
             Protocol::Gemini,
         ] {
-            let bytes = request(protocol, "fixture", &"ก".repeat(1000), MetadataKind::Title)
-                .unwrap();
+            let bytes =
+                request(protocol, "fixture", &"ก".repeat(1000), MetadataKind::Title).unwrap();
             let body: Value = serde_json::from_slice(&bytes).unwrap();
             assert!(body.get("tools").is_none());
             assert!(body.get("tool_choice").is_none());
@@ -275,8 +275,13 @@ mod tests {
             "finish_reason": "stop",
             "message": {"role": "assistant", "content": "{\"title\":\"Fix parser\"}"}
         }]});
-        let parse_response =
-            |value: &Value| parse(Protocol::Chat, value.to_string().as_bytes(), MetadataKind::Title);
+        let parse_response = |value: &Value| {
+            parse(
+                Protocol::Chat,
+                value.to_string().as_bytes(),
+                MetadataKind::Title,
+            )
+        };
         assert_eq!(parse_response(&response).unwrap(), "Fix parser");
         response["choices"][0]["message"]["tool_calls"] = json!([{"id": "unexpected"}]);
         assert!(parse_response(&response).is_err());

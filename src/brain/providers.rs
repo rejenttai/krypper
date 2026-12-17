@@ -207,7 +207,9 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
         _prompt: &str,
         _kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        Err(ModelError::InvalidToolCall("metadata generation unavailable"))
+        Err(ModelError::InvalidToolCall(
+            "metadata generation unavailable",
+        ))
     }
 
     fn supports_text_deltas(&self) -> bool {

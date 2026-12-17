@@ -326,11 +326,8 @@ pub fn run_chat_session_message_events(
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
-    let context = std::cell::RefCell::new(super::chat_context::prepare(
-        chat.session(),
-        route,
-        goal,
-    )?);
+    let context =
+        std::cell::RefCell::new(super::chat_context::prepare(chat.session(), route, goal)?);
     let args = session_turn_arguments(route, goal);
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
