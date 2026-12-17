@@ -240,7 +240,9 @@ fn binding_fingerprint(profile: &ProviderProfile) -> [u8; 32] {
 #[derive(Deserialize, Serialize)]
 #[serde(untagged)]
 enum CatalogLink {
-    Generated(([u8; 32], uuid::Uuid)),
+    // Keep the canonical UUID string on disk without relying on transitive
+    // activation of uuid/serde on a particular target.
+    Generated(([u8; 32], String)),
     Legacy([u8; 32]),
 }
 
@@ -256,13 +258,17 @@ fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError>
     if links.len() > MAX_PROVIDER_PROFILES {
         return Err(ProviderProfilesLoadError::InvalidProfile(path));
     }
-    Ok(links
+    links
         .into_iter()
         .map(|link| match link {
-            CatalogLink::Generated((digest, generation)) => (digest, Some(generation)),
-            CatalogLink::Legacy(digest) => (digest, None),
+            CatalogLink::Generated((digest, generation)) => {
+                let generation = uuid::Uuid::parse_str(&generation)
+                    .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.clone()))?;
+                Ok((digest, Some(generation)))
+            }
+            CatalogLink::Legacy(digest) => Ok((digest, None)),
         })
-        .collect())
+        .collect()
 }
 
 #[cfg(feature = "tui")]
@@ -391,7 +397,7 @@ fn save_profiles_with_link_policy(
         let records: Vec<_> = links
             .into_iter()
             .map(|(digest, generation)| match generation {
-                Some(generation) => CatalogLink::Generated((digest, generation)),
+                Some(generation) => CatalogLink::Generated((digest, generation.to_string())),
                 None => CatalogLink::Legacy(digest),
             })
             .collect();
@@ -681,6 +687,30 @@ mod tests {
         assert_eq!(selected.into_target().1, profile.endpoint);
         profile.catalog_provider_id = Some("invalid/provider".into());
         assert!(validate_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn catalog_link_generations_use_uuid_strings_and_reject_invalid_strings() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        let mut profile = compatible_profile("fixture", "https://one.invalid/v1");
+        profile.label = catalog_profile_label("cerebras");
+        profile.catalog_provider_id = Some("cerebras".into());
+        add_profile(&path, profile.clone()).unwrap();
+        let links_path = catalog_links_path(&path);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&links_path).unwrap()).unwrap();
+        let generation = catalog_links(&path).unwrap()[&binding_fingerprint(&profile)].unwrap();
+        assert_eq!(document[0][1], generation.to_string());
+        document[0][1] = "not-a-uuid".into();
+        fs::write(links_path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(matches!(
+            catalog_links(&path),
+            Err(ProviderProfilesLoadError::InvalidJson(_))
+        ));
+        assert!(load_provider_profiles(&path).unwrap()[0]
+            .catalog_provider_id
+            .is_none());
     }
 
     #[test]
