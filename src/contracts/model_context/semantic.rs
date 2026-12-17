@@ -114,23 +114,62 @@ pub(crate) fn semantic_projection(
             (checkpoint.covered, checkpoint.summary)
         });
     let prompt_limit = (budget / 2).min(32 * 1024);
-    let history = prefix[start..].join("\n");
-    let mut remaining = history.as_str();
+    let raw_capacity = prompt_limit.saturating_mul(MAX_COMPACTION_REQUESTS);
+    let uncovered = &prefix[start..];
+    let raw_bytes = uncovered
+        .iter()
+        .map(String::len)
+        .fold(uncovered.len().saturating_sub(1), usize::saturating_add);
+    // Even without JSON framing or a prior summary, these bytes cannot fit
+    // this bounded refinement. Do not make calls that cannot finish.
+    if raw_bytes > raw_capacity {
+        return Err(compaction_failed());
+    }
+    // Keep one request-sized input window, not a second copy of an
+    // unbounded historical prefix. Conceptual input is still exactly the
+    // same newline-joined list, including across record and UTF-8 boundaries.
+    let mut fragments = prefix[start..]
+        .iter()
+        .enumerate()
+        .flat_map(|(i, record)| {
+            (i != 0)
+                .then_some("\n")
+                .into_iter()
+                .chain(std::iter::once(record.as_str()))
+        })
+        .peekable();
+    let mut remaining = String::with_capacity(prompt_limit);
     let mut requests = 0;
-    while !remaining.is_empty() {
+    loop {
+        while let Some(fragment) = fragments.peek_mut() {
+            if fragment.is_empty() {
+                fragments.next();
+                continue;
+            }
+            let room = prompt_limit.saturating_sub(remaining.len());
+            let part = prefix_at_boundary(fragment, room);
+            if part.is_empty() {
+                break;
+            }
+            remaining.push_str(part);
+            *fragment = &fragment[part.len()..];
+        }
+        if remaining.is_empty() && fragments.peek().is_none() {
+            break;
+        }
         if requests == MAX_COMPACTION_REQUESTS {
             return Err(compaction_failed());
         }
         let mut take = remaining.len().min(prompt_limit);
         let (prompt, consumed) = loop {
-            let fragment = prefix_at_boundary(remaining, take);
+            let fragment = prefix_at_boundary(&remaining, take);
             if fragment.is_empty() {
                 return Err(compaction_failed());
             }
             let prompt = json!({
                 "previous_summary": summary,
                 "exchange_fragment": fragment,
-                "more_fragments": fragment.len() < remaining.len(),
+                "more_fragments": fragment.len() < remaining.len() || fragments.peek().is_some(),
                 "max_summary_bytes": max_summary,
             })
             .to_string();
@@ -144,7 +183,7 @@ pub(crate) fn semantic_projection(
             return Err(compaction_failed());
         }
         summary = next;
-        remaining = &remaining[consumed..];
+        remaining.drain(..consumed);
         requests += 1;
     }
     let goal = render_compacted(&summary, &exchanges[covered..], current);

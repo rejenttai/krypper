@@ -21,6 +21,7 @@ pub(crate) struct ActiveContext {
     checkpoint: Option<SummaryCheckpoint>,
     measured_prompt: Option<u64>,
     previous_raw_bytes: usize,
+    semantic_unavailable: bool,
 }
 
 impl ActiveContext {
@@ -31,6 +32,7 @@ impl ActiveContext {
             checkpoint: None,
             measured_prompt: None,
             previous_raw_bytes: 0,
+            semantic_unavailable: false,
         }
     }
 
@@ -45,6 +47,9 @@ impl ActiveContext {
         source: &ModelDecisionSource,
         cancellation: Option<&AtomicBool>,
     ) -> io::Result<(Option<(String, usize)>, bool)> {
+        if self.semantic_unavailable {
+            return Err(compaction_failed());
+        }
         let mut generated = false;
         let projection = self.prepare(goal, observations, |prompt, max_bytes| {
             if task_cancellation_requested(cancellation) {
@@ -60,6 +65,21 @@ impl ActiveContext {
             Ok(summary)
         })?;
         Ok((projection, generated))
+    }
+
+    /// Use the existing structural fallback only if its model-facing view
+    /// fits the same allowance. No observation events or authority change.
+    pub(crate) fn bounded_observation_fallback(
+        &mut self,
+        observations: &[WorkspaceObservation],
+    ) -> io::Result<Option<Vec<WorkspaceObservation>>> {
+        self.semantic_unavailable = true;
+        crate::contracts::model_context::compact_observations_for_model(
+            observations,
+            self.allowance,
+        )
+        .map(|projection| projection.map(|compact| compact.observations))
+        .map_err(|_| context_too_large())
     }
 
     /// Return a summary-enriched goal and the number of old observations
@@ -128,6 +148,24 @@ impl ActiveContext {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn bounded_fallback_preserves_authoritative_observations() {
+        let mut active = ActiveContext::new(ContextBudget::new(None, None));
+        let observations = vec![WorkspaceObservation::FileRead {
+            path: PathBuf::from("large.txt"),
+            contents: "a".repeat(5000),
+        }];
+        let original = observations.clone();
+        let projected = active
+            .bounded_observation_fallback(&observations)
+            .unwrap()
+            .unwrap();
+        assert_ne!(projected, observations);
+        assert_eq!(observations, original);
+        assert!(active.semantic_unavailable);
+        assert!(projected[0].to_model_value().to_string().len() <= 4096);
+    }
 
     #[test]
     fn measured_prompt_usage_reduces_budget_without_changing_history() {

@@ -121,12 +121,29 @@ impl ChatContext {
         source: &crate::brain::ModelDecisionSource,
         cancelled: impl Fn() -> bool,
     ) -> io::Result<(String, bool)> {
+        self.compact_with(path, current, cancelled, |prompt, max_bytes| {
+            source
+                .summarize_chat(prompt, max_bytes)
+                .map_err(|_| compaction_failed())
+        })
+    }
+
+    fn compact_with(
+        &mut self,
+        path: &std::path::Path,
+        current: &str,
+        cancelled: impl Fn() -> bool,
+        mut summarize: impl FnMut(&str, usize) -> io::Result<String>,
+    ) -> io::Result<(String, bool)> {
+        if cancelled() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         if self.report.omitted_exchanges == 0 {
             return Ok((self.goal.clone(), false));
         }
         let cache = load_summary(path);
         let mut generated = false;
-        let (goal, checkpoint) = semantic_projection(
+        let projection = semantic_projection(
             &self.exchanges,
             current,
             self.report.estimated_history_budget_bytes,
@@ -135,20 +152,33 @@ impl ChatContext {
                 if cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                let summary = source
-                    .summarize_chat(prompt, max_bytes)
-                    .map_err(|_| compaction_failed())?;
+                let summary = summarize(prompt, max_bytes)?;
                 if cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
                 generated = true;
                 Ok(summary)
             },
-        )?;
+        );
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        save_summary(path, &checkpoint)?;
+        let (goal, checkpoint) = match projection {
+            Ok(projection) => projection,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            // 'prepare' already rendered and checked this explicit bounded
+            // projection. Do not retry a summary, increase the budget, or
+            // describe omitted/excerpted records as semantically summarized.
+            Err(_) if self.goal.len() <= self.report.estimated_history_budget_bytes => {
+                return Ok((self.goal.clone(), false));
+            }
+            Err(error) => return Err(error),
+        };
+        // This sidecar is a cache. A failed regeneration write doesn't
+        // invalidate a summary already validated for this exact projection.
+        if generated {
+            let _ = save_summary(path, &checkpoint);
+        }
         self.report.omitted_exchanges = 0;
         self.report.semantic_compacted_exchanges = checkpoint.covered;
         Ok((goal, generated))
@@ -178,9 +208,13 @@ fn project(exchanges: &[String], goal: &str, budget: usize) -> io::Result<(Strin
              Current user message (JSON):\n{current}"
         )
     };
-    let all = render(&exchanges.join(","), 0);
-    if all.len() <= budget {
-        return Ok((all, 0));
+    let overhead = render("", 0).len();
+    let total = exchanges.iter().map(String::len).fold(
+        overhead.saturating_add(exchanges.len().saturating_sub(1)),
+        usize::saturating_add,
+    );
+    if total <= budget {
+        return Ok((render(&exchanges.join(","), 0), 0));
     }
     if exchanges.len() <= 2 {
         return excerpt_projection(exchanges, goal, budget);
@@ -333,6 +367,63 @@ mod tests {
             })
             .is_err()
         );
+    }
+
+    #[test]
+    fn prevalidated_excerpts_survive_automatic_summary_failure() {
+        let state = crate::test_support::TempDir::with_prefix("rejentt-summary-fallback-");
+        let path = state.path().join("summary");
+        let goal = "continue";
+        let exchanges = vec![json!({"user":"first", "assistant":"x".repeat(5000)}).to_string()];
+        let (bounded, omitted) = project(&exchanges, goal, 4096).unwrap();
+        let mut context = ChatContext {
+            goal: bounded.clone(),
+            report: ChatContextReport {
+                context_window: None,
+                max_output_tokens: None,
+                estimated_history_budget_bytes: 4096,
+                omitted_exchanges: omitted,
+                semantic_compacted_exchanges: 0,
+            },
+            exchanges,
+            budget: ContextBudget::new(None, None),
+        };
+        let result = context
+            .compact_with(
+                &path,
+                goal,
+                || false,
+                |_, _| Err(io::Error::other("provider unavailable")),
+            )
+            .unwrap();
+        assert_eq!(result, (bounded, false));
+        assert!(result.0.contains("excerpts are not summaries"));
+        assert_eq!(context.report.omitted_exchanges, 1);
+        assert_eq!(context.report.semantic_compacted_exchanges, 0);
+        assert!(!path.exists());
+        assert_eq!(
+            context
+                .compact_with(
+                    &path,
+                    goal,
+                    || true,
+                    |_, _| { panic!("cancelled turn must not call provider") }
+                )
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
+    }
+
+    #[test]
+    fn impossible_cold_prefix_is_not_sent_to_summarizer() {
+        let history = [json!({"user":"first","assistant":"x".repeat(150_000)}).to_string()];
+        let error = semantic_projection(&history, "continue", 4096, None, |_, _| {
+            panic!("uncached prefix is larger than all request capacity")
+        })
+        .err()
+        .expect("too large");
+        assert_eq!(error.to_string(), compaction_failed().to_string());
     }
 
     #[test]

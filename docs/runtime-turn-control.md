@@ -173,9 +173,12 @@ and current user message remain intact when they fit. Oversized exchanges
 are processed in UTF-8-safe fragments rather than silently truncated. The
 private summary sidecar records the covered count and SHA-256 digest of the
 exact prefix; stale or malformed caches are regenerated. The canonical Core
-history remains unchanged and resume can reuse a matching summary. Failed or
-cancelled compaction stops the admitted turn without deleting history or executing
-workspace actions. The per-attempt request cap is 64; exceeding it is an explicit failure.
+history remains unchanged and resume can reuse a matching summary. Automatic
+summary failure uses the already validated, explicitly marked bounded projection
+when it fits; omitted or excerpted entries are never reported as summarized.
+Cancellation still stops the admitted turn. The per-attempt limit is 64 requests;
+a prefix that cannot fit even before framing is rejected before any summary call.
+Summary-cache persistence is best effort; it is not the authoritative history.
 
 This is pre-turn local orchestration, not provider-native context compaction.
 The pre-turn trigger uses conservative estimated input budgets, not measured total
@@ -197,7 +200,10 @@ later decisions together with a conservative estimate of newly added evidence.
 The known-window threshold is 90% of input capacity after reserving output;
 unknown windows retain the explicit conservative estimate. No cumulative cost
 or cached-token double counting is used. The existing correlated ContextCompacted
-phase is emitted when compaction has actually generated a summary.
+phase is emitted when compaction has actually generated a summary. On active
+summary failure, the existing typed observation projection may continue only if
+it fits the same allowance without dropping observation structure. It does not
+emit a semantic-success phase or automatically retry summarization in that turn.
 
 This is enabled for the experimental retained-chat route only. Other task modes
 and automatic fallback retain their current behavior. Exact full-request token

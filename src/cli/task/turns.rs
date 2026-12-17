@@ -280,40 +280,54 @@ pub(super) fn run_task_turns(
                             }
                             let decision_goal =
                                 conversation_goal.as_deref().unwrap_or(decision_goal);
-                            let semantic =
-                                if let (Some(context), TaskDecisionSource::Single { source, .. }) =
-                                    (active_context.as_mut(), &mut *decision_source)
-                                {
-                                    match context.prepare_with_model(
-                                        decision_goal,
-                                        observations,
-                                        source,
-                                        cancellation,
-                                    ) {
-                                        Ok((projection, generated)) => {
-                                            semantic_compacted |= generated;
-                                            projection
-                                        }
-                                        Err(_) => {
-                                            let action =
-                                                if task_cancellation_requested(cancellation) {
-                                                    WorkspaceAction::Cancel
-                                                } else {
+                            let mut bounded_fallback = None;
+                            let semantic = if let (
+                                Some(context),
+                                TaskDecisionSource::Single { source, .. },
+                            ) = (active_context.as_mut(), &mut *decision_source)
+                            {
+                                match context.prepare_with_model(
+                                    decision_goal,
+                                    observations,
+                                    source,
+                                    cancellation,
+                                ) {
+                                    Ok((projection, generated)) => {
+                                        semantic_compacted |= generated;
+                                        projection
+                                    }
+                                    Err(error)
+                                        if error.kind() == io::ErrorKind::Interrupted
+                                            || task_cancellation_requested(cancellation) =>
+                                    {
+                                        return selection_without_id(WorkspaceAction::Cancel);
+                                    }
+                                    Err(_) => {
+                                        match context.bounded_observation_fallback(observations) {
+                                            Ok(projection) => {
+                                                bounded_fallback = projection;
+                                                None
+                                            }
+                                            Err(_) => {
+                                                return selection_without_id(
                                                     crate::brain::action_from_error(
-                                                crate::brain::ModelError::ObservationsTooLarge,
-                                            )
-                                                };
-                                            return selection_without_id(action);
+                                                        crate::brain::ModelError::ObservationsTooLarge,
+                                                    ),
+                                                );
+                                            }
                                         }
                                     }
-                                } else {
-                                    None
-                                };
-                            let (decision_goal, model_observations) = semantic
-                                .as_ref()
-                                .map_or((decision_goal, observations), |(goal, covered)| {
-                                    (goal.as_str(), &observations[*covered..])
-                                });
+                                }
+                            } else {
+                                None
+                            };
+                            let (decision_goal, model_observations) = semantic.as_ref().map_or(
+                                (
+                                    decision_goal,
+                                    bounded_fallback.as_deref().unwrap_or(observations),
+                                ),
+                                |(goal, covered)| (goal.as_str(), &observations[*covered..]),
+                            );
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
