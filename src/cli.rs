@@ -33,12 +33,12 @@ mod tui_local_read;
 mod tui_reasoning;
 #[cfg(feature = "tui")]
 pub use self::tui_local_read::{
-    run_session_input_events, run_tui_access_message_events, run_tui_local_model_read_only,
-    run_tui_local_read, run_tui_local_read_cancellable, run_tui_session_message_events,
-    run_tui_session_message_turn, run_tui_session_turn, run_tui_work_mode_message_events,
+    run_session_input_events, run_tui_local_model_read_only, run_tui_local_read,
+    run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
+    run_tui_session_turn, run_tui_work_mode_message_events,
     run_tui_work_mode_message_events_with_reasoning, LocalReadCancellation, LocalReadWorkspace,
-    TuiBuildApproval, TuiFinalMessage, TuiMessageTurn, TuiSandboxScope, TuiSessionTurn,
-    TuiTurnAccess, TuiWorkMode, TuiWorkModeState, TuiWorkspacePermission,
+    TuiBuildApproval, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn, TuiWorkMode,
+    TuiWorkModeState,
 };
 #[cfg(feature = "tui")]
 pub use self::tui_reasoning::{

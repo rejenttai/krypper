@@ -3,10 +3,7 @@
 
 use crate::Shell;
 use opentui::prelude::*;
-use rejentt::cli::{
-    configured_model_groups_for_current_user, TuiReasoning, TuiSandboxScope, TuiWorkMode,
-    TuiWorkspacePermission,
-};
+use rejentt::cli::{configured_model_groups_for_current_user, TuiReasoning, TuiWorkMode};
 use rejentt::frontend::{
     configured_models::ConfiguredModelGroup,
     provider_directory::{browse, ProviderDirectoryEntry},
@@ -140,19 +137,15 @@ pub(crate) enum Command {
     Settings,
     Mode,
     Reasoning,
-    Permissions,
-    Sandbox,
 }
 
 impl Command {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 5] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
         Self::Mode,
         Self::Reasoning,
-        Self::Permissions,
-        Self::Sandbox,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -161,8 +154,6 @@ impl Command {
             Self::Models => "/models",
             Self::Mode => "/mode",
             Self::Reasoning => "/reasoning",
-            Self::Permissions => "/permissions",
-            Self::Sandbox => "/sandbox",
             Self::Settings => "/settings",
         }
     }
@@ -173,8 +164,6 @@ impl Command {
             Self::Models => "Switch model",
             Self::Mode => "Mode",
             Self::Reasoning => "Reasoning",
-            Self::Permissions => "Permissions",
-            Self::Sandbox => "Sandbox",
             Self::Settings => "Open settings",
         }
     }
@@ -204,8 +193,6 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Settings,
             Command::Mode,
             Command::Reasoning,
-            Command::Permissions,
-            Command::Sandbox,
         ]
     };
     order
@@ -249,8 +236,6 @@ enum Target {
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
-    WorkspacePermission(TuiWorkspacePermission),
-    SandboxScope(TuiSandboxScope),
 }
 
 #[derive(Clone)]
@@ -702,8 +687,6 @@ pub(crate) enum MenuAction {
     ApproveBuild(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
-    SetWorkspacePermission(TuiWorkspacePermission),
-    SetSandboxScope(TuiSandboxScope),
 }
 
 struct BrowseSnapshot {
@@ -728,8 +711,6 @@ pub(crate) struct ProviderMenu {
     page: Page,
     follow_up: FollowUpBehavior,
     work_mode: TuiWorkMode,
-    build_permission: TuiWorkspacePermission,
-    build_sandbox: TuiSandboxScope,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
@@ -833,8 +814,6 @@ impl ProviderMenu {
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
             work_mode: TuiWorkMode::Plan,
-            build_permission: TuiWorkspacePermission::Ask,
-            build_sandbox: TuiSandboxScope::Workspace,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
             history: Vec::new(),
@@ -1032,8 +1011,6 @@ impl ProviderMenu {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
-            Command::Permissions => self.open_permissions(app),
-            Command::Sandbox => self.open_sandbox(app),
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
@@ -1044,73 +1021,13 @@ impl ProviderMenu {
         self.work_mode = mode;
     }
 
-    pub(crate) fn set_build_permission(&mut self, permission: TuiWorkspacePermission) {
-        self.build_permission = permission;
-    }
-
-    pub(crate) fn set_build_sandbox(&mut self, scope: TuiSandboxScope) {
-        self.build_sandbox = scope;
-    }
-
-    fn open_permissions(&mut self, app: &App) {
-        let rows = [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto]
-            .into_iter()
-            .map(|permission| Row {
-                label: if permission == self.build_permission {
-                    format!("✓ {}", permission.label())
-                } else {
-                    permission.label().into()
-                },
-                description: match permission {
-                    TuiWorkspacePermission::Ask => "Confirm each file edit",
-                    TuiWorkspacePermission::Auto => "Edit without asking",
-                    TuiWorkspacePermission::ReadOnly => "",
-                }
-                .into(),
-                category: "Build approval preference".into(),
-                target: Target::WorkspacePermission(permission),
-            })
-            .collect();
-        self.show_rows(app, "Permissions", rows);
-        let chosen = usize::from(self.build_permission == TuiWorkspacePermission::Auto);
-        self.browser.borrow_mut().select(app, &self.list, chosen);
-    }
-
-    fn open_sandbox(&mut self, app: &App) {
-        let title = if self.work_mode == TuiWorkMode::Plan {
-            "Sandbox · Plan: Read-only"
-        } else {
-            "Sandbox"
-        };
-        let rows = [TuiSandboxScope::ReadOnly, TuiSandboxScope::Workspace]
-            .into_iter()
-            .map(|scope| Row {
-                label: if scope == self.build_sandbox {
-                    format!("✓ {}", scope.label())
-                } else {
-                    scope.label().into()
-                },
-                description: match scope {
-                    TuiSandboxScope::ReadOnly => "Read workspace only",
-                    TuiSandboxScope::Workspace => "Files in workspace",
-                }
-                .into(),
-                category: "Build sandbox · no shell".into(),
-                target: Target::SandboxScope(scope),
-            })
-            .collect();
-        self.show_rows(app, title, rows);
-        let chosen = usize::from(self.build_sandbox == TuiSandboxScope::Workspace);
-        self.browser.borrow_mut().select(app, &self.list, chosen);
-    }
-
     fn open_mode(&mut self, app: &App) {
         let rows = [TuiWorkMode::Build, TuiWorkMode::Plan]
             .into_iter()
             .map(|mode| Row {
                 label: mode.label().into(),
                 description: match mode {
-                    TuiWorkMode::Build => "Use Build permissions",
+                    TuiWorkMode::Build => "Confirm each edit",
                     TuiWorkMode::Plan => "No file edits",
                 }
                 .into(),
@@ -1439,16 +1356,6 @@ impl ProviderMenu {
                             return MenuAction::SetReasoning(choice);
                         }
                     }
-                    Some(Target::SandboxScope(scope)) => {
-                        if !self.busy {
-                            return MenuAction::SetSandboxScope(scope);
-                        }
-                    }
-                    Some(Target::WorkspacePermission(permission)) => {
-                        if !self.busy {
-                            return MenuAction::SetWorkspacePermission(permission);
-                        }
-                    }
                     Some(Target::WorkMode(mode)) => {
                         if !self.busy {
                             return MenuAction::SetMode(mode);
@@ -1729,7 +1636,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 7);
+        assert_eq!(menu.browser.borrow().rows.len(), 5);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -1739,7 +1646,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 7);
+        assert_eq!(menu.browser.borrow().rows.len(), 5);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -1772,39 +1679,6 @@ mod tests {
         assert_eq!(Command::parse("/mode"), Some(Command::Mode));
         assert_eq!(Command::parse("draft /mode"), None);
         assert!(slash_query("draft /mode").is_none());
-    }
-
-    #[test]
-    fn permission_and_sandbox_pickers_have_independent_choices() {
-        let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"), None);
-        let mut menu = ProviderMenu::mount(&app, &shell);
-        menu.set_mode(TuiWorkMode::Plan);
-        menu.set_build_permission(TuiWorkspacePermission::Auto);
-        menu.set_build_sandbox(TuiSandboxScope::Workspace);
-        menu.open_permissions(&app);
-        let frame = app.render().text();
-        assert!(frame.contains("✓ Auto"));
-        assert!(!frame.contains("Read-only"));
-        assert!(matches!(
-            menu.activate(&app),
-            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::Auto)
-        ));
-        menu.open_sandbox(&app);
-        let frame = app.render().text();
-        assert!(frame.contains("Plan: Read-only"));
-        assert!(frame.contains("✓ Workspace"));
-        assert!(matches!(
-            menu.activate(&app),
-            MenuAction::SetSandboxScope(TuiSandboxScope::Workspace)
-        ));
-        menu.move_selection(&app, false);
-        assert!(matches!(
-            menu.activate(&app),
-            MenuAction::SetSandboxScope(TuiSandboxScope::ReadOnly)
-        ));
-        assert!(!Command::Sandbox.allowed(true));
-        assert_eq!(Command::parse("already typing /sandbox"), None);
     }
 
     #[test]

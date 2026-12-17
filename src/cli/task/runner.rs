@@ -462,9 +462,7 @@ where
         None => ActionPermissionGate::new(permission_mode, false, None),
     };
     if host.workspace_reads_only {
-        permission_gate = if host.auto_workspace_build {
-            permission_gate.with_auto_workspace_build()
-        } else if has_workspace_build_prompt {
+        permission_gate = if has_workspace_build_prompt {
             permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
         } else {
             permission_gate.with_workspace_reads_only()

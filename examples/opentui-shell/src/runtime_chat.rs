@@ -11,7 +11,7 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_message_events, session_model_default, tui_reasoning_options,
+    run_tui_work_mode_message_events_with_reasoning, session_model_default, tui_reasoning_options,
     LocalReadCancellation, LocalReadWorkspace, TuiMessageTurn, TuiReasoning, TuiReasoningState,
     TuiWorkModeState,
 };
@@ -316,10 +316,6 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
-            let permission = chat.mode.build_approval();
-            chat.menu.set_build_permission(permission);
-            let scope = chat.mode.build_sandbox();
-            chat.menu.set_build_sandbox(scope);
             chat.shell.set_work_mode(Some(mode.label()));
             chat.idle_footer();
         }
@@ -516,23 +512,6 @@ impl Chat {
                     }
                 }
             }
-            MenuAction::SetWorkspacePermission(permission) => {
-                if self.running.is_none()
-                    && self.mode.select_build_approval(permission, true).is_ok()
-                {
-                    self.menu.set_build_permission(permission);
-                    self.close_menu(app);
-                    self.idle_footer();
-                }
-            }
-            MenuAction::SetSandboxScope(scope) => {
-                if self.running.is_none() {
-                    self.mode.select_build_sandbox(scope);
-                    self.menu.set_build_sandbox(scope);
-                    self.close_menu(app);
-                    self.idle_footer();
-                }
-            }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
             }
@@ -585,12 +564,12 @@ impl Chat {
                 ));
                 footer.push(Span::raw(" · "));
             }
+            let work_access = match self.mode.selected() {
+                rejentt::cli::TuiWorkMode::Plan => "Ask / read-only · ",
+                rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes · ",
+            };
             footer.extend(crate::RejenttDark::shortcut(
-                format!(
-                    "{} · {} · ",
-                    self.mode.build_approval().label(),
-                    self.mode.snapshot().effective_sandbox().label(),
-                ),
+                work_access,
                 "Ctrl+P",
                 " commands",
             ));
@@ -759,7 +738,7 @@ impl Chat {
             return;
         }
         let workspace = chat.host.workspace.clone();
-        let access = chat.mode.snapshot();
+        let mode = chat.mode.selected();
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -801,11 +780,11 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_message_events(
+                let result = run_tui_work_mode_message_events_with_reasoning(
                     &workspace,
                     &route,
                     &worker_goal,
-                    access,
+                    mode,
                     reasoning,
                     &worker_control,
                     Some(approve),
@@ -1224,6 +1203,25 @@ mod tests {
     }
 
     #[test]
+    fn confirmed_reasoning_appears_beside_the_model_without_changing_work_access() {
+        let (_app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        chat.host.route = Some(SessionModelRoute {
+            provider: "ollama".into(),
+            model: "qwen3:0.6b".into(),
+        });
+        chat.shown_reasoning = Some(TuiReasoning::Thinking);
+        chat.idle_footer();
+        let footer = chat.shell.footer.text();
+        assert!(footer.starts_with("ollama · qwen3:0.6b · Thinking · "));
+        assert!(footer.contains("Ask / read-only"));
+        chat.shown_reasoning = None;
+        chat.idle_footer();
+        assert!(!chat.shell.footer.text().contains("Thinking"));
+        assert!(chat.shell.footer.text().contains("Ask / read-only"));
+    }
+
+    #[test]
     fn last_history_slot_is_available_after_real_prestart_rejection() {
         let (app, chat) = test_chat(24);
         select_audio_only_fixture(&mut chat.borrow_mut());
@@ -1600,41 +1598,6 @@ mod tests {
             prompt.chars().position(|ch| ch == '❯')
         );
         assert!(!compact.contains("95 tokens"));
-    }
-
-    #[test]
-    fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
-        use rejentt::cli::{TuiSandboxScope, TuiWorkMode, TuiWorkspacePermission};
-        let (app, chat) = test_chat(24);
-        let mut chat = chat.borrow_mut();
-        chat.host.route = Some(SessionModelRoute {
-            provider: "ollama".into(),
-            model: "qwen3:0.6b".into(),
-        });
-        chat.shell.set_work_mode(Some("Build"));
-        chat.shown_reasoning = Some(TuiReasoning::Thinking);
-        chat.mode.select(TuiWorkMode::Build, true).unwrap();
-        for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
-            chat.mode.select_build_approval(choice, true).unwrap();
-            chat.idle_footer();
-            assert_eq!(
-                chat.shell.footer.text(),
-                format!(
-                    "ollama · qwen3:0.6b · Thinking · {} · Workspace · Ctrl+P commands",
-                    choice.label()
-                )
-            );
-            let frame = app.render();
-            assert!(!frame.text().contains("Build · Thinking"));
-            assert!(frame.text().contains("qwen3:0.6b · Thinking"));
-        }
-        chat.mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
-        chat.idle_footer();
-        assert!(chat.shell.footer.text().contains(" · Auto · Read-only · "));
-        chat.mode.select_build_sandbox(TuiSandboxScope::Workspace);
-        chat.mode.select(TuiWorkMode::Plan, true).unwrap();
-        chat.idle_footer();
-        assert!(chat.shell.footer.text().contains(" · Auto · Read-only · "));
     }
 
     #[test]
