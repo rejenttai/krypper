@@ -390,7 +390,10 @@ mod tests {
         let turn = uuid::Uuid::new_v4();
         let result = "ภาษาไทย\nanswer\x1b[31m";
         let reply = final_message(session, task, turn, result);
-        assert_eq!((reply.session_id, reply.task_id, reply.turn_id), (session, task, turn));
+        assert_eq!(
+            (reply.session_id, reply.task_id, reply.turn_id),
+            (session, task, turn)
+        );
         assert_eq!(reply.text, clean_chat_answer(result));
         assert_eq!(reply.text, "ภาษาไทย\nanswer[31m");
         let large = "x".repeat(4097);
