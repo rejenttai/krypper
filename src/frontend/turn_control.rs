@@ -5,6 +5,9 @@
 //! decision boundary, and explicitly admit any queued follow-up. Merely
 //! creating a mailbox does not enable a frontend capability.
 
+mod session_queue;
+pub use session_queue::{LaunchOutcome, SessionFollowUpQueue};
+
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;

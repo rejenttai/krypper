@@ -87,6 +87,16 @@ impl LocalReadCancellation {
             .requested
     }
 
+    /// Reports whether this control was bound to a task, even if event
+    /// delivery did not expose its start. This is not a completion signal.
+    pub fn task_was_bound(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_flag
+            .is_some()
+    }
+
     fn bind(&self, flag: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
