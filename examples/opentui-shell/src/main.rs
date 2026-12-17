@@ -13,6 +13,7 @@ mod runtime_chat;
 mod working_status;
 
 mod appearance;
+mod transcript_layout;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
@@ -157,6 +158,7 @@ impl Shell {
             (if compact { 1 } else { OUTER_HORIZONTAL }).min(cols.saturating_sub(5) / 2);
         let vertical = if compact { 0 } else { OUTER_VERTICAL };
         self.root.padding_x(horizontal).padding_y(vertical);
+        transcript_layout::resize(&self.transcript, cols, horizontal);
         let cols = cols.saturating_sub(horizontal * 2);
         let rows = rows.saturating_sub(vertical * 2);
         let chrome = rows >= 6;

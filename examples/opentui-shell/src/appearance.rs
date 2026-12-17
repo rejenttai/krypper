@@ -42,11 +42,14 @@ impl RejenttDark {
             .shrink(0.0);
         // Paint the trailing space of each wrapped visual row without changing
         // the editable draft, any assistant cell, or transcript scroll policy.
-        View::new(app)
+        let band = View::new(app)
             .column()
             .shrink(0.0)
+            .padding_y(1)
             .bg(Self::USER_MESSAGE)
-            .child(&prompt)
+            .child(&prompt);
+        crate::transcript_layout::align_message(app, &band);
+        band
     }
 
     #[cfg(feature = "runtime-host")]
@@ -75,26 +78,41 @@ mod tests {
     use opentui::testing::TestApp;
 
     #[test]
-    fn only_submitted_rows_receive_the_band_and_keep_wrapping_on_resize() {
+    fn only_submitted_rows_have_a_symmetric_band_and_wrap_after_resize() {
         let t = TestApp::with_options(140, 44, AppOptions::default().with_theme(RejenttDark::theme()));
         let app = t.app();
-        let root = app.root().column();
-        root.add(&Text::new(app, "assistant stays on canvas").height(1));
-        let before = t.render();
-        assert_eq!(before.cell(130, 1).unwrap().bg, app.theme().background);
+        let shell = crate::Shell::mount(app, std::path::Path::new("/workspace"), None);
         let goal = "Submitted prompt has enough ordinary words to wrap over a compact terminal without clipping";
-        root.add(&RejenttDark::submitted_prompt(app, goal));
-        root.add(&Text::new(app, "another assistant line").height(1));
+        let band = RejenttDark::submitted_prompt(app, goal);
+        shell.transcript.add(&band);
+        let assistant = Text::new(app, "another assistant line").height(1);
+        crate::transcript_layout::align_message(app, &assistant);
+        shell.transcript.add(&assistant);
+
         let wide = t.render();
-        assert_eq!(wide.cell(130, 1).unwrap().bg, RejenttDark::USER_MESSAGE);
-        assert_eq!(wide.cell(130, 2).unwrap().bg, app.theme().background);
-        assert!(wide.text().contains(goal));
+        let rect = band.rect();
+        assert_eq!((rect.screen_x, rect.width, rect.height), (2.0, 136.0, 3.0));
+        let y = rect.screen_y as u32;
+        for y in y..y + 3 {
+            assert_eq!(wide.cell(1, y).unwrap().bg, app.theme().background);
+            assert_eq!(wide.cell(2, y).unwrap().bg, RejenttDark::USER_MESSAGE);
+            assert_eq!(wide.cell(137, y).unwrap().bg, RejenttDark::USER_MESSAGE);
+            assert_eq!(wide.cell(138, y).unwrap().bg, app.theme().background);
+        }
+        assert!(wide.text().lines().any(|line| line.starts_with("     ❯ Submitted prompt")));
+        assert_eq!(wide.cell(2, y + 3).unwrap().bg, app.theme().background);
+
         t.resize(47, 16);
+        shell.resize(47, 16);
         let narrow = t.render();
-        assert_eq!(narrow.cell(45, 0).unwrap().bg, app.theme().background);
-        assert_eq!(narrow.cell(45, 1).unwrap().bg, RejenttDark::USER_MESSAGE);
-        assert_eq!(narrow.cell(45, 2).unwrap().bg, RejenttDark::USER_MESSAGE);
+        let rect = band.rect();
+        assert_eq!((rect.screen_x, rect.width), (2.0, 43.0));
+        assert!(rect.height > 3.0);
+        let y = rect.screen_y as u32;
+        assert_eq!(narrow.cell(1, y).unwrap().bg, app.theme().background);
+        assert_eq!(narrow.cell(2, y).unwrap().bg, RejenttDark::USER_MESSAGE);
+        assert_eq!(narrow.cell(44, y).unwrap().bg, RejenttDark::USER_MESSAGE);
+        assert_eq!(narrow.cell(45, y).unwrap().bg, app.theme().background);
         assert!(narrow.text().contains("without clipping"));
-        assert!(narrow.text().contains("another assistant line"));
     }
 }

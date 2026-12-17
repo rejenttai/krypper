@@ -513,6 +513,7 @@ impl Chat {
             .truncate(true)
             .shrink(0.0)
             .visible(false);
+        crate::transcript_layout::align_message(app, &activity);
         chat.shell.transcript.add(&activity);
         chat.shell.draft.set_text("");
         chat.shell.footer.set_text("Starting task…");
