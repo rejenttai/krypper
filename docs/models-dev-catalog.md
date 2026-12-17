@@ -58,3 +58,27 @@ The HTTP transport sends unauthenticated GET requests only to the adapters'
 fixed HTTPS URLs, follows no redirects, and has no API-key or custom-header
 surface. Tests inject a local transport fixture; routine tests do not contact
 either upstream service.
+
+## Catalog-selected custom connections
+
+`rejentt providers` lists available catalog identities without connecting.
+`rejentt models --provider ID` accepts an exact catalog provider ID as well as
+existing built-in selectors. On Unix, `rejentt setup --add-profile ID` starts
+from a catalog-only entry and asks for a new profile ID. Reviewed initial
+Chat Completions defaults cover Cerebras, Fireworks AI, Together AI and
+Moonshot AI; other catalog entries require a user-selected supported protocol
+and endpoint. The original `--add-profile` flow remains available.
+
+The existing confirmation, endpoint validation, credential reference and
+profile store still apply. Setup neither reads a key from the catalog nor
+probes the provider. Select a model by exact ID using the saved profile and
+configure its dedicated environment credential as prompted. These connections
+use the existing generic adapter and remain final-response-only; tool and
+streaming compatibility, cloud identity and subscription authentication need
+separate evidence. No catalog entry confers runtime authority.
+
+Connection references: [OpenCode provider configuration](https://opencode.ai/docs/providers/),
+[Cerebras](https://inference-docs.cerebras.ai/api-reference/chat-completions),
+[Fireworks](https://docs.fireworks.ai/api-reference/post-chatcompletions),
+[Together](https://docs.together.ai/reference/chat-completions), and
+[Moonshot](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/configuration/providers.md).

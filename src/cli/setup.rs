@@ -85,7 +85,7 @@ pub(super) fn run(
         [option, runtime] if option == "--list-local-models" => {
             return local_models::list(runtime, output, error);
         }
-        [option] if option == "--add-profile" => (SetupMode::AddProfile, false),
+        [option] | [option, _] if option == "--add-profile" => (SetupMode::AddProfile, false),
         [option, _] if option == "--enable-profile" || option == "--disable-profile" => {
             (SetupMode::Activation(option == "--enable-profile"), false)
         }
@@ -143,7 +143,14 @@ pub(super) fn run(
         return activation::run(&paths, &arguments[1], enabled, input, output, error);
     }
     if mode == SetupMode::AddProfile {
-        return add_profile::run(&paths, input, output, error);
+        let catalog_id = match arguments.get(1) {
+            None => None,
+            Some(id) => match id.to_str() {
+                Some(id) if !id.is_empty() => Some(id),
+                _ => return usage_error(error, Some("setup"), "invalid catalog provider ID"),
+            },
+        };
+        return add_profile::run(&paths, input, output, error, catalog_id);
     }
     if let SetupMode::SavedKey(change) = mode {
         return change.run(&paths, input, output, error, input::prompt_required_secret);

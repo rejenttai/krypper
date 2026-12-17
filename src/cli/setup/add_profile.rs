@@ -13,7 +13,43 @@ use crate::cli::settings::{
 };
 use std::io::{self, Read, Write};
 
-fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfile, &'static str> {
+// Reviewed connection defaults, not executable metadata imported from the catalog.
+// The existing profile validator and explicit confirmation remain authoritative.
+fn catalog_endpoint(id: &str) -> Option<&'static str> {
+    match id {
+        "cerebras" => Some("https://api.cerebras.ai/v1/chat/completions"),
+        "fireworks-ai" => Some("https://api.fireworks.ai/inference/v1/chat/completions"),
+        "togetherai" => Some("https://api.together.ai/v1/chat/completions"),
+        "moonshotai" => Some("https://api.moonshot.ai/v1/chat/completions"),
+        _ => None,
+    }
+}
+
+fn prepare(
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    catalog_id: Option<&str>,
+) -> Result<ProviderProfile, &'static str> {
+    let preset = if let Some(id) = catalog_id {
+        let entries = crate::frontend::provider_directory::browse()
+            .map_err(|_| "cannot read provider directory")?;
+        let entry = entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .ok_or("unknown catalog provider ID")?;
+        if entry.protocol.is_some() {
+            return Err("use standard setup for a built-in provider");
+        }
+        writeln!(
+            output,
+            "Catalog provider: {} ({} models; live compatibility unknown)",
+            entry.id, entry.catalog_model_count
+        )
+        .map_err(|_| "cannot display catalog provider")?;
+        catalog_endpoint(id)
+    } else {
+        None
+    };
     let mut lines = input.take(4096);
     let mut ask = |prompt| {
         prompt_required_line(&mut lines, output, prompt)
@@ -23,7 +59,10 @@ fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfi
     if !is_profile_id_candidate(&id) {
         return Err("invalid or reserved profile ID");
     }
-    let choice = ask("Protocol (openai-compatible-chat, openai-responses, anthropic-messages, gemini-generate-content or ollama-chat): ")?;
+    let choice = match preset {
+        Some(_) => "openai-compatible-chat".to_owned(),
+        None => ask("Protocol (openai-compatible-chat, openai-responses, anthropic-messages, gemini-generate-content or ollama-chat): ")?,
+    };
     let protocol = match choice.as_str() {
         "openai-compatible-chat" => ProfileProtocol::OpenAiCompatibleChat,
         "openai-responses" => ProfileProtocol::OpenAiResponses,
@@ -32,12 +71,15 @@ fn prepare(input: &mut dyn Read, output: &mut dyn Write) -> Result<ProviderProfi
         "ollama-chat" => ProfileProtocol::OllamaChat,
         _ => return Err("unsupported profile protocol"),
     };
-    let endpoint = ask(match protocol {
-        ProfileProtocol::OllamaChat | ProfileProtocol::GeminiGenerateContent => {
-            "Trusted base URL (no secrets): "
-        }
-        _ => "Trusted full request URL (no secrets): ",
-    })?;
+    let endpoint = match preset {
+        Some(endpoint) => endpoint.to_owned(),
+        None => ask(match protocol {
+            ProfileProtocol::OllamaChat | ProfileProtocol::GeminiGenerateContent => {
+                "Trusted base URL (no secrets): "
+            }
+            _ => "Trusted full request URL (no secrets): ",
+        })?,
+    };
     let uri = endpoint
         .parse::<ureq::http::Uri>()
         .map_err(|_| "invalid endpoint")?;
@@ -135,6 +177,7 @@ pub(super) fn run(
     input: &mut dyn Read,
     output: &mut dyn Write,
     error: &mut dyn Write,
+    catalog_id: Option<&str>,
 ) -> io::Result<i32> {
     let epoch = match provider_profile_epoch(paths) {
         Ok(epoch) => epoch,
@@ -144,7 +187,7 @@ pub(super) fn run(
         Ok(present) => present,
         Err(e) => return usage_error(error, Some("setup"), &e.to_string()),
     };
-    let profile = match prepare(input, output) {
+    let profile = match prepare(input, output, catalog_id) {
         Ok(p) => p,
         Err(e) => return usage_error(error, Some("setup"), e),
     };
@@ -171,13 +214,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn catalog_presets_keep_profile_credentials_separate() {
+        let endpoint = catalog_endpoint("cerebras").unwrap();
+        let mut output = Vec::new();
+        let profile = prepare(&mut &b"my-cerebras\n"[..], &mut output, Some("cerebras")).unwrap();
+        assert_eq!(profile.endpoint, endpoint);
+        assert_eq!(profile.protocol, ProfileProtocol::OpenAiCompatibleChat);
+        assert_eq!(
+            profile.credential_ref.as_deref(),
+            Some("profile:my-cerebras:api-key")
+        );
+        assert!(String::from_utf8(output).unwrap().contains(endpoint));
+        assert!(catalog_endpoint("Cerebras").is_none());
+        assert!(catalog_endpoint("openai").is_none());
+        assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("openai")).is_err());
+        assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("missing-provider")).is_err());
+    }
+
+    #[test]
     fn a_pending_add_requires_confirmation_after_reset() {
         let directory = crate::test_support::TempDir::new();
         let paths = crate::cli::setup::tests::settings_paths(&directory);
         let epoch = provider_profile_epoch(&paths).unwrap();
         let had_profiles = profiles_present(&paths).unwrap();
         let form = b"fresh-local\nollama-chat\nhttp://127.0.0.1:11434\n";
-        let profile = prepare(&mut &form[..], &mut Vec::new()).unwrap();
+        let profile = prepare(&mut &form[..], &mut Vec::new(), None).unwrap();
 
         crate::cli::settings::remove_settings(&paths).unwrap();
         assert!(save(&paths, profile, epoch, had_profiles).is_err());
