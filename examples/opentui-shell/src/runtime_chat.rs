@@ -50,7 +50,7 @@ impl Host {
 }
 
 enum Update {
-    Event(StreamEnvelope),
+    Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
 }
 
@@ -62,6 +62,8 @@ struct Running {
     prompt_time: Option<Text>,
     submitted: Option<String>,
     projection: Projection,
+    started: Option<Instant>,
+    elapsed_success: Option<Duration>,
 }
 
 #[derive(Default)]
@@ -476,7 +478,7 @@ impl Chat {
                     &worker_goal,
                     &worker_control,
                     &mut |event| {
-                        tx.send(Update::Event(event))
+                        tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                     },
                 );
@@ -501,6 +503,8 @@ impl Chat {
             prompt_time: time,
             submitted: Some(goal),
             projection: Projection::default(),
+            started: None,
+            elapsed_success: None,
         });
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
@@ -524,13 +528,15 @@ impl Chat {
                 return;
             };
             match running.rx.try_recv() {
-                Ok(Update::Event(envelope)) => {
+                Ok(Update::Event(envelope, received_at)) => {
                     if !running.projection.accept(&envelope.event) {
                         continue;
                     }
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
+                            running.started = Some(received_at);
+                            running.elapsed_success = None;
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
                                 self.shell.status.update(app, "Cancelling", false);
@@ -547,7 +553,16 @@ impl Chat {
                         // The history event remains authoritative, but only
                         // phase/outcome signals drive live presentation.
                         StreamEvent::TaskActivityRecorded { .. } => {}
-                        StreamEvent::TaskOutcome { .. } => {
+                        StreamEvent::TaskOutcome {
+                            turn_id, outcome, ..
+                        } => {
+                            if outcome == TaskInvocationOutcome::Succeeded
+                                && running.projection.turn.as_ref() == Some(&turn_id)
+                            {
+                                running.elapsed_success = running
+                                    .started
+                                    .and_then(|start| received_at.checked_duration_since(start));
+                            }
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -622,6 +637,11 @@ impl Chat {
                             time.as_ref(),
                         );
                         label = if message.complete(&reply.text).is_ok() {
+                            if !delivery_incomplete {
+                                if let Some(elapsed) = running.elapsed_success {
+                                    add_worked_line(app, &self.shell.transcript, elapsed);
+                                }
+                            }
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
                             } else {
@@ -698,6 +718,17 @@ fn finish_worker_on_exit(worker: JoinHandle<()>) {
     }
     // Dropping the handle detaches the stalled worker only while the
     // executable exits. No further invocation can be started here.
+}
+
+fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
+    let note = Text::new(app, format!("Worked for {:.1}s", elapsed.as_secs_f64()))
+        .fg(app.theme().muted)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0)
+        .margin_edge(Edge::Top, 1);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
 }
 
 // The same in-process invocation returns a canonical reply independently of
@@ -790,6 +821,8 @@ mod tests {
             prompt_time: None,
             submitted: None,
             projection: Projection::default(),
+            started: None,
+            elapsed_success: None,
         });
         cancellation
     }
@@ -1071,6 +1104,28 @@ mod tests {
     }
 
     #[test]
+    fn worked_line_has_one_blank_row_and_preserves_transcript_inset() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        let mut answer = AssistantMessage::mount(&app, &chat.shell.transcript, 4096);
+        answer.append("Response body").unwrap();
+        answer.paint_tick().unwrap();
+        let row = |text: &str, body: &str| {
+            text.lines()
+                .position(|line| line.starts_with(body))
+                .unwrap()
+        };
+        let preview = app.render().text();
+        let y = row(&preview, "     Response body");
+        answer.complete("Response body").unwrap();
+        add_worked_line(&app, &chat.shell.transcript, Duration::from_millis(550));
+        let final_frame = app.render().text();
+        assert_eq!(row(&final_frame, "     Response body"), y);
+        assert_eq!(row(&final_frame, "     Worked for 0.6s"), y + 2);
+        assert_eq!(final_frame.matches("Worked for").count(), 1);
+    }
+
+    #[test]
     fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
         let (app, chat) = test_chat(24);
         let (tx, rx) = mpsc::sync_channel(8);
@@ -1079,11 +1134,14 @@ mod tests {
         chat.running.as_mut().unwrap().rx = rx;
         let baseline = chat.shell.transcript.children().len();
         let send = |sequence, event| {
-            tx.send(Update::Event(StreamEnvelope {
-                version: 1,
-                sequence,
-                event,
-            }))
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
             .unwrap();
         };
         send(
@@ -1129,6 +1187,8 @@ mod tests {
         );
         chat.drain(&app);
         assert!(!app.render().text().contains("Cancelling"));
+        assert!(chat.running.as_ref().unwrap().elapsed_success.is_none());
+        assert!(!app.render().text().contains("Worked for"));
         drop(tx);
         chat.drain(&app);
         assert!(chat.running.is_none());

@@ -34,7 +34,10 @@ impl AssistantMessage {
     /// Mount only after an authoritative assistant item has started.
     /// The caller supplies the existing message/presentation byte budget.
     pub(crate) fn mount(app: &App, transcript: &ScrollBox, max_bytes: usize) -> Self {
-        let document = Markdown::new(app).streaming(true).shrink(0.0);
+        let document = Markdown::new(app)
+            .streaming(true)
+            .shrink(0.0)
+            .margin_edge(Edge::Top, 1);
         crate::transcript_layout::align_message(app, &document);
         transcript.add(&document);
         Self {
@@ -56,7 +59,8 @@ impl AssistantMessage {
             return Self::mount(app, transcript, max_bytes);
         };
         let document = Markdown::new(app).streaming(true);
-        transcript.add(&crate::message_clock::row(app, &document, Some(time)));
+        transcript
+            .add(&crate::message_clock::row(app, &document, Some(time)).margin_edge(Edge::Top, 1));
         Self {
             document,
             pending: String::new(),
@@ -185,17 +189,24 @@ mod tests {
         let app = TestApp::new(140, 44);
         let shell = Shell::mount(app.app(), Path::new("/workspace"), None);
         let mut message = AssistantMessage::mount(app.app(), &shell.transcript, 4096);
-        let first = "Shared body span followed by enough ordinary words to wrap at a narrow terminal.";
+        let first =
+            "Shared body span followed by enough ordinary words to wrap at a narrow terminal.";
         message.append(first).unwrap();
         message.paint_tick().unwrap();
         let wide = app.render();
-        assert!(wide.text().lines().any(|line| line.starts_with("     Shared body span")));
+        assert!(wide
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
         assert_eq!(message.document.rect().width, 136.0);
 
         app.resize(47, 16);
         shell.resize(47, 16);
         let compact = app.render();
-        assert!(compact.text().lines().any(|line| line.starts_with("     Shared body span")));
+        assert!(compact
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
         assert!(compact
             .text()
             .lines()
@@ -208,7 +219,10 @@ mod tests {
         app.render();
         shell.transcript.scroll_to(0.0, 0.0);
         let complete = app.render();
-        assert!(complete.text().lines().any(|line| line.starts_with("     Shared body span")));
+        assert!(complete
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
         assert_eq!(message.document.rect().width, 43.0);
         assert_eq!(message.document.markdown(), final_text);
     }
