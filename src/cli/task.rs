@@ -102,6 +102,7 @@ where
             pinned_setup_source: None,
             bind_cancellation: None,
             on_answer: None,
+            frontend_usage: false,
         },
         load_configured_selection,
     )
@@ -117,6 +118,7 @@ struct TaskHost<'a> {
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
     on_answer: Option<&'a DeliverAnswer<'a>>,
+    frontend_usage: bool,
 }
 
 pub(super) fn run_pinned_setup_probe(
@@ -139,6 +141,7 @@ pub(super) fn run_pinned_setup_probe(
             pinned_setup_source: Some(source),
             bind_cancellation: None,
             on_answer: None,
+            frontend_usage: false,
         },
         |_| Ok(None),
     )
@@ -166,6 +169,7 @@ pub(super) fn run_pinned_local_task(
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: None,
+            frontend_usage: false,
         },
         |_| Ok(None),
     )
@@ -178,6 +182,7 @@ pub(super) fn run_pinned_frontend_task(
     session: TaskSession,
     bind_cancellation: &BindCancellation<'_>,
     on_answer: &DeliverAnswer<'_>,
+    frontend_usage: bool,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -192,6 +197,7 @@ pub(super) fn run_pinned_frontend_task(
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
+            frontend_usage,
         },
         |_| Ok(None),
     )

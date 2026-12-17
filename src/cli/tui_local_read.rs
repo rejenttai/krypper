@@ -245,7 +245,7 @@ pub fn run_tui_session_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiSessionTurn> {
-    let turn = run_tui_session_message_turn(workspace, route, goal, events, cancellation)?;
+    let turn = run_session_message_turn(workspace, route, goal, events, cancellation, false)?;
     Ok(TuiSessionTurn {
         exit_code: turn.exit_code,
         final_answer: turn.final_message.map(|message| message.text),
@@ -254,13 +254,25 @@ pub fn run_tui_session_turn(
 
 /// Same authorized host path as the legacy session turn, but preserves the
 /// final answer identity for a renderer to reconcile with the actual turn.
-/// The JSONL sink stays metadata-only. No raw provider deltas are forwarded.
+/// The JSONL sink stays metadata-only, with final usage when supported.
+/// No raw provider deltas are forwarded. Unsupported usage remains unknown.
 pub fn run_tui_session_message_turn(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
+) -> io::Result<TuiMessageTurn> {
+    run_session_message_turn(workspace, route, goal, events, cancellation, true)
+}
+
+fn run_session_message_turn(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+    report_usage: bool,
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
@@ -284,6 +296,7 @@ pub fn run_tui_session_message_turn(
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
+        report_usage,
     )?;
     Ok(TuiMessageTurn {
         exit_code,

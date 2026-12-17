@@ -41,10 +41,41 @@ impl TaskArguments {
         if !self.task_model_usage_events {
             return None;
         }
+        self.eligible_final_usage_route()
+    }
+
+    // Optional frontend reporting must not turn an unsupported route into
+    // a task preflight failure. Use the same bounded identity contract.
+    pub(super) fn eligible_final_usage_route(&self) -> Option<(&'static str, &str)> {
         let provider = final_usage_provider(self.provider.as_ref())?;
         let model = self.model.as_deref()?;
+        if !bounded_usage_model(provider, model) {
+            return None;
+        }
         Some((provider_descriptor(provider).selector, model))
     }
+}
+
+fn bounded_usage_model(provider: ModelProvider, model: &str) -> bool {
+    let workers_ai = matches!(
+        provider,
+        ModelProvider::OpenAiCompatible(
+            OpenAiCompatibleProvider::Cloudflare | OpenAiCompatibleProvider::CloudflareAiGateway
+        )
+    );
+    let stem = if workers_ai {
+        model.strip_prefix("@cf/").unwrap_or(model)
+    } else {
+        model
+    };
+    model.len() <= 256
+        && stem
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && model
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-._/:@".contains(&byte))
 }
 
 fn final_usage_provider(provider: Option<&ProviderSelection>) -> Option<ModelProvider> {
@@ -412,30 +443,10 @@ pub(super) fn parse_task_arguments(
         if !json {
             return Err(Cow::Borrowed("--task-model-usage-events requires --json"));
         }
-        let has_usage_route = final_usage_provider(provider.as_ref()).is_some();
-        let is_workers_ai_route = matches!(
-            provider,
-            Some(ProviderSelection::BuiltIn(ModelProvider::OpenAiCompatible(
-                OpenAiCompatibleProvider::Cloudflare
-                    | OpenAiCompatibleProvider::CloudflareAiGateway,
-            )))
-        );
-        let bounded_model_id = model.as_deref().is_some_and(|name| {
-            let stem = if is_workers_ai_route {
-                name.strip_prefix("@cf/").unwrap_or(name)
-            } else {
-                name
-            };
-            name.len() <= 256
-                && stem
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && name
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"-._/:@".contains(&byte))
-        });
-        if !has_usage_route || !bounded_model_id {
+        let eligible = final_usage_provider(provider.as_ref())
+            .zip(model.as_deref())
+            .is_some_and(|(provider, model)| bounded_usage_model(provider, model));
+        if !eligible {
             return Err(Cow::Borrowed(
                 "--task-model-usage-events requires an explicit built-in Ollama, OpenAI Responses or OpenAI-compatible --provider and model ID",
             ));
