@@ -262,7 +262,9 @@ where
     }
 
     let mut owned_session;
-    let (session, task_id, turn_id, goal, history_start) = if let Some(chat) = host.retained_chat {
+    let mut conversation_goal = None;
+    let retained = host.retained_chat;
+    let (session, task_id, turn_id, goal, history_start) = if let Some((chat, context)) = retained {
         if early_task_session.is_some()
             || host.pinned_session.is_some()
             || workspace.is_some()
@@ -273,6 +275,7 @@ where
         let Some(goal) = goal else {
             return usage_error(error, Some("task"), "chat needs a goal");
         };
+        conversation_goal = Some(context);
         let (task_id, turn_id) = chat.begin_submission(&goal)?;
         (chat.session_mut(), task_id, turn_id, goal, None)
     } else {
@@ -494,6 +497,7 @@ where
         TaskTurnOptions {
             task_id,
             goal: &goal,
+            conversation_goal,
             max_actions,
             verified,
             verify_files: &verify_files,

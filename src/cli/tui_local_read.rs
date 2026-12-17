@@ -293,15 +293,16 @@ pub fn run_tui_session_message_events(
 pub struct TuiChatMessageTurn {
     pub turn: TuiMessageTurn,
     pub save_error: Option<io::Error>,
+    pub context: super::ChatContextReport,
 }
 
 /// Execute a submission through the existing task host while borrowing the
 /// chat's TaskSession. No new TaskSession is created here. The read-only
 /// permission boundary and existing per-invocation cancellation are retained.
 ///
-/// This API retains lifecycle identity and checkpoint history, not yet model
-/// conversation context. The native UI must not advertise full chat parity
-/// until the conversation context and compaction path is integrated.
+/// Previous completed user messages and canonical final replies are projected
+/// into the model goal under a conservative catalog-derived history budget.
+/// This is not full provider-native conversation replay or semantic compaction.
 pub fn run_chat_session_message_events(
     chat: &mut super::ChatSession,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -320,6 +321,7 @@ pub fn run_chat_session_message_events(
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     validate_model_goal(goal)?;
+    let context = super::chat_context::prepare(chat.session(), route, goal)?;
     let args = session_turn_arguments(route, goal);
     let mut sink = FrontendFrameSink::new(deliver);
     let answer = std::cell::RefCell::new(None);
@@ -327,6 +329,7 @@ pub fn run_chat_session_message_events(
         &args,
         &mut sink,
         chat,
+        &context.goal,
         &|flag| cancellation.bind(flag),
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
@@ -334,7 +337,11 @@ pub fn run_chat_session_message_events(
     );
     let turn = complete_frontend_result(execution, answer.into_inner())?;
     let save_error = chat.save().err();
-    Ok(TuiChatMessageTurn { turn, save_error })
+    Ok(TuiChatMessageTurn {
+        turn,
+        save_error,
+        context: context.report,
+    })
 }
 
 // JsonlSink writes one encoded envelope and flushes it. Adapt that existing

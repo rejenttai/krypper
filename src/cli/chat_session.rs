@@ -10,10 +10,24 @@ use super::settings::{
 use crate::task_lifecycle::{TaskSession, TaskState, TurnState, MAX_TASK_SESSION_CHECKPOINT_BYTES};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 const NEW_CHAT: &str = "New chat";
 const MAX_TITLE_CHARS: usize = 80;
+
+/// Read-only metadata from a validated, saved thread in the selected workspace.
+pub struct ChatSessionSummary {
+    pub thread_id: Uuid,
+    pub title: String,
+    pub updated_at: Option<SystemTime>,
+}
+
+pub struct ChatSessionList {
+    pub sessions: Vec<ChatSessionSummary>,
+    /// Invalid, unreadable or mismatched snapshots are not selectable.
+    pub skipped: usize,
+}
 
 pub struct ChatSession {
     session: TaskSession,
@@ -35,6 +49,12 @@ impl ChatSession {
         Self::resume_at(id, workspace, &session_directory()?)
     }
 
+    /// List saved threads in the selected workspace without taking writer locks.
+    /// Entries are snapshots, not proof that a thread can be opened right now.
+    pub fn list(workspace: &Path) -> io::Result<ChatSessionList> {
+        Self::list_at(workspace, &session_directory()?)
+    }
+
     /// The public chat identifier is the existing Core session ID, not a task ID.
     /// Internal execution tasks keep their own lifecycle identities.
     pub fn thread_id(&self) -> Uuid {
@@ -44,8 +64,7 @@ impl ChatSession {
     /// Deterministic, bounded first-message title (no extra model request).
     /// A future model-generated topic title can replace this fallback.
     pub fn title(&self) -> String {
-        let task = &self.session.list_tasks()[0];
-        title_from_first_message(task.description())
+        session_title(&self.session)
     }
 
     pub fn session(&self) -> &TaskSession {
@@ -138,33 +157,87 @@ impl ChatSession {
     fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
         let path = session_path(directory, id);
         let lock = acquire_lock(&path, id)?;
-        let file = open_private_file(&path)?;
-        let metadata = file.metadata()?;
-        if !metadata.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "expected a regular chat checkpoint",
-            ));
-        }
-        ensure_private_permissions_with_source(&path, &metadata, "chat session")
-            .map_err(io::Error::other)?;
-        let mut bytes = Vec::new();
-        file.take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        let session = TaskSession::restore_checkpoint_in_workspace(&bytes, workspace)
-            .map_err(io::Error::other)?;
-        if session.id() != id || session.list_tasks().is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "chat checkpoint identity does not match",
-            ));
-        }
+        let (session, _) = read_saved_session(&path, id, workspace)?;
         Ok(Self {
             session,
             path,
             _lock: lock,
         })
     }
+    fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
+        let mut result = ChatSessionList {
+            sessions: Vec::new(),
+            skipped: 0,
+        };
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(result),
+            Err(cause) => return Err(cause),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| Uuid::parse_str(name).ok())
+            else {
+                result.skipped += 1;
+                continue;
+            };
+            match read_saved_session(&path, id, workspace) {
+                Ok((session, updated_at)) => result.sessions.push(ChatSessionSummary {
+                    thread_id: id,
+                    title: session_title(&session),
+                    updated_at,
+                }),
+                Err(_) => result.skipped += 1,
+            }
+        }
+        result.sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.thread_id.cmp(&right.thread_id))
+        });
+        Ok(result)
+    }
+}
+
+fn read_saved_session(
+    path: &Path,
+    id: Uuid,
+    workspace: &Path,
+) -> io::Result<(TaskSession, Option<SystemTime>)> {
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular chat checkpoint",
+        ));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat session")
+        .map_err(io::Error::other)?;
+    let mut bytes = Vec::new();
+    file.take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    let session = TaskSession::restore_checkpoint_in_workspace(&bytes, workspace)
+        .map_err(io::Error::other)?;
+    if session.id() != id || session.list_tasks().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chat checkpoint identity does not match",
+        ));
+    }
+    Ok((session, metadata.modified().ok()))
+}
+
+fn session_title(session: &TaskSession) -> String {
+    title_from_first_message(session.list_tasks()[0].description())
 }
 
 fn session_directory() -> io::Result<PathBuf> {
@@ -266,6 +339,12 @@ mod tests {
         assert_ne!(other.thread_id(), id);
         assert_ne!(other.session().list_tasks()[0].id(), first_task);
         assert_eq!(other.title(), NEW_CHAT);
+        let listed = ChatSession::list_at(workspace.path(), &directory).unwrap();
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(listed.skipped, 0);
+        assert!(listed.sessions.iter().any(|entry| {
+            entry.thread_id == id && entry.title == "Fix parser"
+        }));
     }
 
     #[test]

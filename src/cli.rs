@@ -2,8 +2,12 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
+#[cfg(feature = "tui")]
+mod chat_context;
+#[cfg(feature = "tui")]
+pub use self::chat_context::ChatContextReport;
 mod chat_session;
-pub use self::chat_session::ChatSession;
+pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};

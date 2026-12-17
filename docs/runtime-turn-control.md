@@ -62,3 +62,29 @@ recovery, session listing, `/new`, `/resume`, provider binding integration,
 and model-aware auto compaction remain integration work. A lifecycle checkpoint
 is not full conversation context. The native UI must not advertise those
 capabilities yet.
+
+## Bounded context projection and session listing
+
+The retained chat entrypoint now projects completed Core tasks into explicit
+user / assistant / outcome exchanges for the existing provider decision path.
+The canonical successful final reply is used, never a partial streaming
+preview. The latest user message remains the actual task goal in Core. The
+projection reads the exact selected built-in model's catalog context window
+and output allowance when both exist, with a conservative byte budget and
+an explicitly unknown fallback otherwise. It reserves most input capacity
+for the existing decision prompt and tool observations. This is an estimate,
+not exact provider token accounting.
+
+When necessary it keeps the first exchange and newest contiguous suffix and
+reports the number omitted from model input. No persisted history is removed.
+It rejects input that cannot retain the protected exchanges. This is bounded
+history projection, not semantic summary compaction: preservation of all
+important middle-turn information, provider-native role messages, and
+measured token-aware compaction still require integration.
+
+The read-only session listing returns validated Thread IDs, first-message
+titles and modification times for the selected workspace, newest first, and
+reports skipped snapshots. The resume path still acquires its own exclusive
+writer lock. The native Switch Session UI must consume this listing instead
+of inventing another store. UI wiring and live-provider evidence remain
+pending.
