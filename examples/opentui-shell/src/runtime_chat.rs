@@ -219,7 +219,7 @@ impl Chat {
                 } else if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.menu.move_selection(key.matches("down"));
+                    chat.menu.move_selection(cx.app(), key.matches("down"));
                 } else if key.matches("enter") {
                     cx.prevent_default();
                     cx.stop_propagation();
