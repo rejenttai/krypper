@@ -321,8 +321,6 @@ impl Chat {
             chat.menu.set_mode(mode);
             let permission = chat.mode.build_approval();
             chat.menu.set_build_permission(permission);
-            let scope = chat.mode.build_sandbox();
-            chat.menu.set_build_sandbox(scope);
             chat.refresh_full_access_availability();
             chat.refresh_access_display();
         }
@@ -530,14 +528,6 @@ impl Chat {
                     self.refresh_access_display();
                 }
             }
-            MenuAction::SetSandboxScope(scope) => {
-                if self.running.is_none() {
-                    self.mode.select_build_sandbox(scope);
-                    self.menu.set_build_sandbox(scope);
-                    self.close_menu(app);
-                    self.refresh_access_display();
-                }
-            }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
             }
@@ -647,16 +637,7 @@ impl Chat {
                 ));
                 footer.push(Span::raw(" · "));
             }
-            footer.extend(crate::RejenttDark::shortcut(
-                if self.mode.snapshot().effective_permission() == TuiWorkspacePermission::FullAccess
-                {
-                    "Confirm per turn · ".to_owned()
-                } else {
-                    format!("{} · ", self.mode.snapshot().effective_sandbox().label())
-                },
-                "Ctrl+P",
-                " commands",
-            ));
+            footer.extend(crate::RejenttDark::shortcut("", "Ctrl+P", " commands"));
         } else {
             footer.extend(crate::RejenttDark::shortcut(
                 "Manual model required · ",
@@ -1689,7 +1670,7 @@ mod tests {
 
     #[test]
     fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
-        use rejentt::cli::{TuiSandboxScope, TuiWorkMode, TuiWorkspacePermission};
+        use rejentt::cli::{TuiWorkMode, TuiWorkspacePermission};
         let (app, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
@@ -1704,7 +1685,7 @@ mod tests {
             chat.refresh_access_display();
             assert_eq!(
                 chat.shell.footer.text(),
-                "ollama · qwen3:0.6b · Thinking · Workspace · Ctrl+P commands"
+                "ollama · qwen3:0.6b · Thinking · Ctrl+P commands"
             );
             assert!(app
                 .render()
@@ -1714,13 +1695,10 @@ mod tests {
             assert!(!frame.text().contains("Build · Thinking"));
             assert!(frame.text().contains("qwen3:0.6b · Thinking"));
         }
-        chat.mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
-        chat.idle_footer();
-        assert!(chat.shell.footer.text().contains(" · Read-only · "));
-        chat.mode.select_build_sandbox(TuiSandboxScope::Workspace);
         chat.mode.select(TuiWorkMode::Plan, true).unwrap();
-        chat.idle_footer();
-        assert!(chat.shell.footer.text().contains(" · Read-only · "));
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Plan · Read-only"));
+        assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
     #[test]
