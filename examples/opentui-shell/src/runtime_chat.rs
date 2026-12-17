@@ -308,6 +308,10 @@ impl Chat {
             return;
         };
         let goal = self.shell.draft.text();
+        if goal.trim_start().starts_with('/') {
+            self.shell.footer.set_text("Command retained · finish current task first");
+            return;
+        }
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
             self.shell.footer.set_text("Enter a nonempty, bounded message");
             return;
@@ -359,6 +363,12 @@ impl Chat {
 
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
         let goal = state.borrow().shell.draft.text();
+        if state.borrow().running.is_some() {
+            // Queue is the supported default until the host provides an
+            // authoritative in-flight steering contract.
+            state.borrow_mut().queue_draft(app);
+            return;
+        }
         Self::start(state, app, goal, true);
     }
 
@@ -369,7 +379,7 @@ impl Chat {
             // read-only host does not offer in-flight steering.
             chat.shell
                 .footer
-                .set_text("Task active · Tab to queue · Esc to interrupt");
+                .set_text("Task active · Enter or Tab to queue · Esc to interrupt");
             return false;
         }
         if chat.invocations >= MAX_INVOCATIONS {
