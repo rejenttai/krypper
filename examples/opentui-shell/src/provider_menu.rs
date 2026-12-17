@@ -14,6 +14,9 @@ use rejentt::frontend::{
     session_model::SessionModelRoute,
 };
 use std::cell::RefCell;
+
+const DIALOG_WIDTH: u16 = 60;
+const DIALOG_INSET: u16 = 3;
 use std::rc::Rc;
 
 #[derive(Clone)]
@@ -27,6 +30,7 @@ enum Target {
 struct Row {
     label: String,
     description: String,
+    category: String,
     target: Target,
 }
 
@@ -34,26 +38,109 @@ struct Row {
 struct Browser {
     rows: Vec<Row>,
     matches: Vec<usize>,
+    items: Vec<(usize, Text)>,
+    selected_index: usize,
 }
 
 impl Browser {
-    fn filter(&mut self, query: &str, list: &Select) {
+    // Render real category headings separately from selectable rows. Use
+    // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
+    fn filter(
+        state: &Rc<RefCell<Self>>,
+        app: &App,
+        query: &str,
+        list: &ScrollBox,
+        content: &View,
+    ) {
         let needle = query.trim().to_ascii_lowercase();
-        self.matches = self
+        let mut browser = state.borrow_mut();
+        browser.matches = browser
             .rows
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                row.label.to_ascii_lowercase().contains(&needle)
-                    || row.description.to_ascii_lowercase().contains(&needle)
+                matches_query(&row.label, &needle)
+                    || matches_query(&row.category, &needle)
+                    || matches_query(&row.description, &needle)
             })
             .map(|(index, _)| index)
             .collect();
-        list.options(self.matches.iter().map(|&index| {
-            let row = &self.rows[index];
-            SelectOption::new(&row.label, &row.description)
-        }))
-        .select(0);
+        browser.items.clear();
+        browser.selected_index = 0;
+        content.clear();
+        let theme = app.theme();
+        let mut previous = String::new();
+        let mut line = 0;
+        let matches = browser.matches.clone();
+        for (index, row_index) in matches.into_iter().enumerate() {
+            let row = &browser.rows[row_index];
+            if row.category != previous {
+                if !row.category.is_empty() {
+                    if line != 0 {
+                        content.add(&Text::new(app, "").height(1).shrink(0.0));
+                        line += 1;
+                    }
+                    content.add(
+                        &Text::new(app, row.category.clone())
+                            .fg(theme.muted)
+                            .bold()
+                            .height(1)
+                            .shrink(0.0)
+                            .truncate(true),
+                    );
+                    line += 1;
+                }
+                previous = row.category.clone();
+            }
+            let label = format!("  {}  {}", row.label, row.description);
+            let item = Text::new(app, label)
+                .height(1)
+                .shrink(0.0)
+                .truncate(true);
+            let weak = Rc::downgrade(state);
+            let scroll = list.clone();
+            item.on_click(move |cx, _event| {
+                if let Some(state) = weak.upgrade() {
+                    state.borrow_mut().select(cx.app(), &scroll, index);
+                }
+            });
+            content.add(&item);
+            browser.items.push((line, item));
+            line += 1;
+        }
+        if browser.items.is_empty() {
+            content.add(
+                &Text::new(app, "No results found")
+                    .fg(theme.muted)
+                    .height(1)
+                    .shrink(0.0),
+            );
+        }
+        list.scroll_to(0.0, 0.0);
+        browser.select(app, list, 0);
+    }
+
+    fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
+        let Some((line, _)) = self.items.get(index) else {
+            return;
+        };
+        let theme = app.theme();
+        self.selected_index = index;
+        for (position, (_, item)) in self.items.iter().enumerate() {
+            if position == index {
+                item.fg(theme.background).bg(theme.focus);
+            } else {
+                item.fg(theme.foreground).bg(theme.background);
+            }
+        }
+        let (_, offset) = list.scroll_position();
+        let height = f64::from(list.rect().height).max(1.0);
+        let line = *line as f64;
+        if line < offset {
+            list.scroll_to(0.0, line);
+        } else if line + 1.0 > offset + height {
+            list.scroll_to(0.0, (line + 1.0 - height).max(0.0));
+        }
     }
 
     fn selected(&self, index: usize) -> Option<Target> {
@@ -61,6 +148,35 @@ impl Browser {
             .get(index)
             .and_then(|&index| self.rows.get(index))
             .map(|row| row.target.clone())
+    }
+}
+
+// Case-insensitive subsequence matching with exact substring matches included.
+// The selection identity is the actual row, never its visible label.
+fn matches_query(text: &str, needle: &str) -> bool {
+    let mut chars = text.to_ascii_lowercase().chars().collect::<Vec<_>>().into_iter();
+    needle.chars().all(|wanted| chars.any(|ch| ch == wanted))
+}
+
+fn provider_priority(id: &str) -> usize {
+    match id {
+        "opencode" | "opencode-zen" => 0,
+        "opencode-go" => 1,
+        "google-ai-plan" => 2,
+        "openai" => 3,
+        "anthropic" => 4,
+        "claude-agent" => 5,
+        "github-copilot" => 6,
+        "google" | "gemini" => 7,
+        _ => 99,
+    }
+}
+
+fn provider_category(id: &str) -> &'static str {
+    if provider_priority(id) < 99 {
+        "Popular"
+    } else {
+        "Services"
     }
 }
 
@@ -84,7 +200,8 @@ pub(crate) struct ProviderMenu {
     panel: View,
     heading: Text,
     input: Input,
-    list: Select,
+    list: ScrollBox,
+    content: View,
     details: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
@@ -93,15 +210,18 @@ pub(crate) struct ProviderMenu {
 impl ProviderMenu {
     pub(crate) fn mount(app: &App, shell: &Shell) -> Self {
         let theme = app.theme();
-        let heading = Text::new(app, "").height(1).shrink(0.0);
+        let heading = Text::new(app, "").bold().height(1).shrink(0.0).truncate(true);
         let input = Input::new(app)
             .height(1)
             .shrink(0.0)
             .max_length(2048);
-        let list = Select::new(app)
+        let content = View::new(app).column().width(Length::percent(100.0));
+        let list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(true)
             .min_height(0)
-            .grow(1.0)
-            .show_scroll_indicator(true);
+            .grow(1.0);
+        list.add(&content);
         let details = Text::new(app, "")
             .fg(theme.muted)
             .wrap(WrapMode::Word)
@@ -110,11 +230,12 @@ impl ProviderMenu {
             .visible(false);
         let panel = View::new(app)
             .column()
-            .border(BorderStyle::Rounded)
-            .border_color(theme.focus)
-            .padding_x(1)
+            .absolute()
+            .z_index(3000)
+            .bg(theme.background)
+            .padding_x(DIALOG_INSET)
+            .padding_y(1)
             .min_height(0)
-            .grow(1.0)
             .child(&heading)
             .child(&input)
             .child(&list)
@@ -124,13 +245,17 @@ impl ProviderMenu {
         let browser = Rc::new(RefCell::new(Browser::default()));
         let filter = browser.clone();
         let results = list.clone();
-        input.on_change(move |_cx, value| filter.borrow_mut().filter(value, &results));
+        let entries = content.clone();
+        input.on_change(move |cx, value| {
+            Browser::filter(&filter, cx.app(), value, &results, &entries);
+        });
         Self {
             shell: shell.clone(),
             panel,
             heading,
             input,
             list,
+            content,
             details,
             browser,
             page: Page::Closed,
@@ -145,9 +270,21 @@ impl ProviderMenu {
         if !self.is_open() {
             return;
         }
-        self.shell.transcript.visible(false);
-        self.shell.composer.visible(false);
-        self.shell.footer.visible(false);
+        let width = DIALOG_WIDTH.min(cols.saturating_sub(2)).max(1);
+        let top = rows / 4;
+        let available = rows.saturating_sub(top).max(1);
+        let height = if matches!(self.page, Page::Browse) {
+            (rows / 2).saturating_sub(6).max(1).saturating_add(4)
+        } else {
+            available
+        }
+        .min(available);
+        self.panel
+            .position(Edge::Left, cols.saturating_sub(width) / 2)
+            .position(Edge::Top, top)
+            .width(width)
+            .height(height)
+            .padding_x(DIALOG_INSET.min(width.saturating_sub(1) / 2));
         if let Page::Review(pending) = &self.page {
             self.details.set_text(review_text(pending, cols, rows));
         }
@@ -165,8 +302,7 @@ impl ProviderMenu {
         self.panel.visible(false);
         self.input.set_value("");
         self.browser.borrow_mut().rows.clear();
-        self.browser.borrow_mut().filter("", &self.list);
-        self.shell.composer.visible(true);
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
         let (cols, rows) = app.size();
         self.shell.resize(cols, rows);
         self.shell.draft.focus();
@@ -178,10 +314,8 @@ impl ProviderMenu {
         self.input.set_value("").placeholder("Search...");
         self.list.visible(true);
         self.details.visible(false);
-        let mut browser = self.browser.borrow_mut();
-        browser.rows = rows;
-        browser.filter("", &self.list);
-        drop(browser);
+        self.browser.borrow_mut().rows = rows;
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
 
@@ -192,10 +326,8 @@ impl ProviderMenu {
         self.list.visible(false);
         self.details.set_text(hint);
         self.details.visible(true);
-        let mut browser = self.browser.borrow_mut();
-        browser.rows.clear();
-        browser.filter("", &self.list);
-        drop(browser);
+        self.browser.borrow_mut().rows.clear();
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
 
@@ -219,15 +351,14 @@ impl ProviderMenu {
             .iter()
             .map(|entry| provider_row(entry, configured.as_deref()))
             .collect();
-        // Configured routes first, then explicit setup, then advisory entries.
-        rows.sort_by_key(|row| {
-            if row.description.starts_with("Configured") {
-                0
-            } else if row.description.starts_with("Set up") {
-                1
-            } else {
-                2
-            }
+        rows.sort_by(|a, b| {
+            let priority = |row: &Row| match &row.target {
+                Target::Provider(id) => provider_priority(id),
+                _ => 99,
+            };
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
         });
         self.show_rows(
             app,
@@ -250,21 +381,23 @@ impl ProviderMenu {
             Row {
                 label: "Connect a provider".into(),
                 description: "Browse connection methods".into(),
+                category: String::new(),
                 target: Target::Connect,
             },
         );
         self.show_rows(app, "Select model · Enter to choose · Esc close", rows);
     }
 
-    pub(crate) fn move_selection(&self, down: bool) {
+    pub(crate) fn move_selection(&self, app: &App, down: bool) {
         if matches!(self.page, Page::Browse) {
-            let selected = self.list.selected();
+            let mut browser = self.browser.borrow_mut();
+            let selected = browser.selected_index;
             let next = if down {
-                (selected + 1).min(self.list.option_count().saturating_sub(1))
+                (selected + 1).min(browser.matches.len().saturating_sub(1))
             } else {
                 selected.saturating_sub(1)
             };
-            self.list.select(next);
+            browser.select(app, &self.list, next);
         }
     }
 
@@ -273,7 +406,10 @@ impl ProviderMenu {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
             Page::Browse => {
-                let target = self.browser.borrow().selected(self.list.selected());
+                let target = {
+                    let browser = self.browser.borrow();
+                    browser.selected(browser.selected_index)
+                };
                 match target {
                     Some(Target::Connect) => self.open_providers(app),
                     Some(Target::Provider(id)) => self.select_provider(app, &id),
@@ -416,6 +552,7 @@ fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[ConfiguredModel
             format!("{} ({})", entry.label, entry.id)
         },
         description: format!("{method} · {} catalog models", entry.catalog_model_count),
+        category: provider_category(&entry.id).into(),
         target: Target::Provider(entry.id.clone()),
     }
 }
@@ -437,7 +574,8 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
                 }
                 Some(Row {
                     label: model.id.clone(),
-                    description: format!("{} · access unverified", group.provider_id),
+                    description: "access unverified".into(),
+                    category: group.label.into(),
                     target: Target::Model(SessionModelRoute {
                         provider: group.provider_id.into(),
                         model: model.id.clone(),
@@ -449,7 +587,7 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
 }
 
 fn review_lines(pending: &PendingCatalogProfile, cols: u16) -> String {
-    let width = usize::from(cols.saturating_sub(10)).max(1);
+    let width = usize::from(DIALOG_WIDTH.min(cols.saturating_sub(2)).saturating_sub(8)).max(1);
     let text = format!(
         "Profile: {}\nHTTPS destination:\n{}\nNo test or credential write.",
         pending.profile_id(),
@@ -494,19 +632,26 @@ mod tests {
                 Row {
                     label: "Azure".into(),
                     description: "cloud endpoint".into(),
+                    category: "Services".into(),
                     target: Target::Provider("azure".into()),
                 },
                 Row {
                     label: "OpenAI".into(),
                     description: "API key".into(),
+                    category: "Popular".into(),
                     target: Target::Provider("openai".into()),
                 },
             ],
         );
         app.render();
+        assert!(shell.transcript.is_visible());
+        assert!(shell.composer.is_visible());
+        assert_eq!(menu.panel.rect().width, 60.0);
+        menu.move_selection(&app, true);
+        assert_eq!(menu.browser.borrow().selected_index, 1);
         app.paste("az");
         app.render();
-        assert_eq!(menu.list.option_count(), 1);
+        assert_eq!(menu.browser.borrow().matches.len(), 1);
         assert!(matches!(
             menu.browser.borrow().selected(0),
             Some(Target::Provider(id)) if id == "azure"
@@ -515,5 +660,14 @@ mod tests {
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn provider_grouping_and_search_are_based_on_identity() {
+        assert_eq!(provider_category("gemini"), "Popular");
+        assert_eq!(provider_category("openai"), "Popular");
+        assert_eq!(provider_category("azure"), "Services");
+        assert!(matches_query("OpenRouter", "opr"));
+        assert!(!matches_query("Azure", "op"));
     }
 }
