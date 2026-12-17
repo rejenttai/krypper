@@ -314,8 +314,10 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
-            let permission = chat.mode.build_permission();
+            let permission = chat.mode.build_approval();
             chat.menu.set_build_permission(permission);
+            let scope = chat.mode.build_sandbox();
+            chat.menu.set_build_sandbox(scope);
             chat.shell.set_work_mode(Some(mode.label()));
             chat.idle_footer();
         }
@@ -514,9 +516,17 @@ impl Chat {
             }
             MenuAction::SetWorkspacePermission(permission) => {
                 if self.running.is_none()
-                    && self.mode.select_build_permission(permission, true).is_ok()
+                    && self.mode.select_build_approval(permission, true).is_ok()
                 {
                     self.menu.set_build_permission(permission);
+                    self.close_menu(app);
+                    self.idle_footer();
+                }
+            }
+            MenuAction::SetSandboxScope(scope) => {
+                if self.running.is_none() {
+                    self.mode.select_build_sandbox(scope);
+                    self.menu.set_build_sandbox(scope);
                     self.close_menu(app);
                     self.idle_footer();
                 }
@@ -563,9 +573,11 @@ impl Chat {
             || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · ",
+                    "{} · {} · {} · {} · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
+                    self.mode.build_approval().label(),
+                    self.mode.snapshot().effective_sandbox().label(),
                 )
             },
         );
@@ -1571,24 +1583,36 @@ mod tests {
     }
 
     #[test]
-    fn route_footer_does_not_duplicate_permissions_menu() {
-        let (_, chat) = test_chat(24);
+    fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
+        use rejentt::cli::{TuiSandboxScope, TuiWorkMode, TuiWorkspacePermission};
+        let (app, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
             provider: "ollama".into(),
             model: "qwen3:0.6b".into(),
         });
-        for mode in [
-            rejentt::cli::TuiWorkMode::Plan,
-            rejentt::cli::TuiWorkMode::Build,
-        ] {
-            chat.mode.select(mode, true).unwrap();
+        chat.shell.set_work_mode(Some("Build"));
+        chat.shell.set_reasoning(Some("Thinking"));
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
+            chat.mode.select_build_approval(choice, true).unwrap();
             chat.idle_footer();
             assert_eq!(
                 chat.shell.footer.text(),
-                "ollama · qwen3:0.6b · Ctrl+P commands"
+                format!(
+                    "ollama · qwen3:0.6b · {} · Workspace · Ctrl+P commands",
+                    choice.label()
+                )
             );
+            assert!(app.render().text().contains("Build · Thinking"));
         }
+        chat.mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        chat.idle_footer();
+        assert!(chat.shell.footer.text().contains(" · Auto · Read-only · "));
+        chat.mode.select_build_sandbox(TuiSandboxScope::Workspace);
+        chat.mode.select(TuiWorkMode::Plan, true).unwrap();
+        chat.idle_footer();
+        assert!(chat.shell.footer.text().contains(" · Auto · Read-only · "));
     }
 
     #[test]

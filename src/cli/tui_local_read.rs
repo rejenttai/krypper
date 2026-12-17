@@ -332,6 +332,7 @@ impl TuiWorkMode {
 pub enum TuiWorkspacePermission {
     ReadOnly,
     Ask,
+    Auto,
 }
 
 impl TuiWorkspacePermission {
@@ -339,6 +340,23 @@ impl TuiWorkspacePermission {
         match self {
             Self::ReadOnly => "Read-only",
             Self::Ask => "Ask",
+            Self::Auto => "Auto",
+        }
+    }
+}
+
+/// A bounded workspace scope independent of the edit-approval policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiSandboxScope {
+    ReadOnly,
+    Workspace,
+}
+
+impl TuiSandboxScope {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-only",
+            Self::Workspace => "Workspace",
         }
     }
 }
@@ -347,14 +365,22 @@ impl TuiWorkspacePermission {
 #[derive(Clone, Copy)]
 pub struct TuiTurnAccess {
     mode: TuiWorkMode,
-    build_permission: TuiWorkspacePermission,
+    build_scope: TuiSandboxScope,
+    build_approval: TuiWorkspacePermission,
 }
 
 impl TuiTurnAccess {
-    pub const fn effective_permission(self) -> TuiWorkspacePermission {
+    pub const fn effective_sandbox(self) -> TuiSandboxScope {
         match self.mode {
-            TuiWorkMode::Plan => TuiWorkspacePermission::ReadOnly,
-            TuiWorkMode::Build => self.build_permission,
+            TuiWorkMode::Plan => TuiSandboxScope::ReadOnly,
+            TuiWorkMode::Build => self.build_scope,
+        }
+    }
+
+    pub const fn effective_permission(self) -> TuiWorkspacePermission {
+        match self.effective_sandbox() {
+            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
+            TuiSandboxScope::Workspace => self.build_approval,
         }
     }
 }
@@ -367,7 +393,8 @@ impl TuiWorkModeState {
     pub fn new() -> Self {
         Self(TuiTurnAccess {
             mode: TuiWorkMode::Plan,
-            build_permission: TuiWorkspacePermission::Ask,
+            build_scope: TuiSandboxScope::Workspace,
+            build_approval: TuiWorkspacePermission::Ask,
         })
     }
 
@@ -376,7 +403,46 @@ impl TuiWorkModeState {
     }
 
     pub fn build_permission(&self) -> TuiWorkspacePermission {
-        self.0.build_permission
+        match self.0.build_scope {
+            TuiSandboxScope::ReadOnly => TuiWorkspacePermission::ReadOnly,
+            TuiSandboxScope::Workspace => self.0.build_approval,
+        }
+    }
+
+    pub fn build_sandbox(&self) -> TuiSandboxScope {
+        self.0.build_scope
+    }
+
+    pub fn build_approval(&self) -> TuiWorkspacePermission {
+        self.0.build_approval
+    }
+
+    pub fn select_build_sandbox(&mut self, scope: TuiSandboxScope) -> TuiSandboxScope {
+        self.0.build_scope = scope;
+        self.0.effective_sandbox()
+    }
+
+    /// Set how a Workspace-scoped Build requests permission for a file edit.
+    /// Plan and Read-only sandbox selections never turn into write authority.
+    pub fn select_build_approval(
+        &mut self,
+        approval: TuiWorkspacePermission,
+        supports_build_approvals: bool,
+    ) -> io::Result<TuiWorkspacePermission> {
+        if approval == TuiWorkspacePermission::ReadOnly {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Read-only is a sandbox scope, not an approval policy",
+            ));
+        }
+        if approval == TuiWorkspacePermission::Ask && !supports_build_approvals {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Ask requires workspace approval support",
+            ));
+        }
+        self.0.build_approval = approval;
+        Ok(approval)
     }
 
     pub fn snapshot(&self) -> TuiTurnAccess {
@@ -388,13 +454,15 @@ impl TuiWorkModeState {
         permission: TuiWorkspacePermission,
         supports_build_approvals: bool,
     ) -> io::Result<TuiWorkspacePermission> {
-        if permission == TuiWorkspacePermission::Ask && !supports_build_approvals {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Ask requires workspace approval support",
-            ));
+        match permission {
+            TuiWorkspacePermission::ReadOnly => {
+                self.select_build_sandbox(TuiSandboxScope::ReadOnly);
+            }
+            TuiWorkspacePermission::Ask | TuiWorkspacePermission::Auto => {
+                self.select_build_approval(permission, supports_build_approvals)?;
+                self.select_build_sandbox(TuiSandboxScope::Workspace);
+            }
         }
-        self.0.build_permission = permission;
         Ok(self.0.effective_permission())
     }
 
@@ -404,7 +472,7 @@ impl TuiWorkModeState {
         supports_build_approvals: bool,
     ) -> io::Result<TuiWorkMode> {
         if mode == TuiWorkMode::Build
-            && self.0.build_permission == TuiWorkspacePermission::Ask
+            && self.build_permission() == TuiWorkspacePermission::Ask
             && !supports_build_approvals
         {
             return Err(io::Error::new(
@@ -465,7 +533,8 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
         goal,
         TuiTurnAccess {
             mode,
-            build_permission: TuiWorkspacePermission::Ask,
+            build_scope: TuiSandboxScope::Workspace,
+            build_approval: TuiWorkspacePermission::Ask,
         },
         reasoning,
         cancellation,
@@ -490,7 +559,7 @@ pub fn run_tui_access_message_events(
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
     let approval = match (access.effective_permission(), approval) {
-        (TuiWorkspacePermission::ReadOnly, _) => None,
+        (TuiWorkspacePermission::ReadOnly | TuiWorkspacePermission::Auto, _) => None,
         (TuiWorkspacePermission::Ask, Some(approval)) => Some(approval),
         (TuiWorkspacePermission::Ask, None) => {
             return Err(io::Error::new(
@@ -508,6 +577,7 @@ pub fn run_tui_access_message_events(
         true,
         Some(access.mode),
         reasoning.value_for(route)?,
+        access.effective_permission(),
         approval,
     )
 }
@@ -607,6 +677,7 @@ fn run_session_message_turn(
         report_usage,
         None,
         None,
+        TuiWorkspacePermission::ReadOnly,
         None,
     )
 }
@@ -621,6 +692,7 @@ fn run_session_message_turn_with_mode(
     report_usage: bool,
     mode: Option<TuiWorkMode>,
     reasoning: Option<bool>,
+    permission: TuiWorkspacePermission,
     approval: Option<&mut TuiBuildApproval<'_>>,
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
@@ -668,6 +740,7 @@ fn run_session_message_turn_with_mode(
         },
         report_usage,
         reasoning,
+        permission == TuiWorkspacePermission::Auto,
         has_approval.then_some(&mut relay),
     );
     complete_frontend_result(execution, answer.into_inner())
@@ -809,6 +882,71 @@ mod tests {
             state.snapshot().effective_permission(),
             TuiWorkspacePermission::Ask
         );
+    }
+
+    #[test]
+    fn independent_sandbox_and_approval_combine_without_widening_read_only() {
+        let mut state = TuiWorkModeState::default();
+        assert_eq!(state.build_sandbox(), TuiSandboxScope::Workspace);
+        assert_eq!(state.build_approval(), TuiWorkspacePermission::Ask);
+        state.select(TuiWorkMode::Build, true).unwrap();
+        state.select_build_sandbox(TuiSandboxScope::ReadOnly);
+        let readonly = state.snapshot();
+        state
+            .select_build_approval(TuiWorkspacePermission::Auto, false)
+            .unwrap();
+        assert_eq!(state.build_sandbox(), TuiSandboxScope::ReadOnly);
+        assert_eq!(state.build_approval(), TuiWorkspacePermission::Auto);
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert!(state
+            .select_build_approval(TuiWorkspacePermission::ReadOnly, true)
+            .is_err());
+        state.select_build_sandbox(TuiSandboxScope::Workspace);
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::Auto
+        );
+        assert_eq!(
+            readonly.effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        state.select(TuiWorkMode::Plan, true).unwrap();
+        assert_eq!(
+            state.snapshot().effective_sandbox(),
+            TuiSandboxScope::ReadOnly
+        );
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+    }
+
+    #[test]
+    fn auto_is_explicit_and_plan_never_inherits_build_mutation_authority() {
+        let mut state = TuiWorkModeState::default();
+        let plan = state.snapshot();
+        assert_eq!(
+            state
+                .select_build_permission(TuiWorkspacePermission::Auto, false)
+                .unwrap(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        state.select(TuiWorkMode::Build, false).unwrap();
+        let build = state.snapshot();
+        assert_eq!(build.effective_permission(), TuiWorkspacePermission::Auto);
+        state.select(TuiWorkMode::Plan, false).unwrap();
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert_eq!(
+            plan.effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert_eq!(build.effective_permission(), TuiWorkspacePermission::Auto);
     }
 
     #[test]

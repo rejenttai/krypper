@@ -100,6 +100,7 @@ where
             workspace_reads_only: false,
             #[cfg(feature = "tui")]
             reasoning: None,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: None,
@@ -141,6 +142,7 @@ impl std::error::Error for FrontendDeliveryFailure {
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
+    auto_workspace_build: bool,
     #[cfg(feature = "tui")]
     reasoning: Option<bool>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
@@ -169,6 +171,7 @@ pub(super) fn run_pinned_setup_probe(
             workspace_reads_only: true,
             #[cfg(feature = "tui")]
             reasoning: None,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: Some(source),
@@ -200,6 +203,7 @@ pub(super) fn run_pinned_local_task(
             workspace_reads_only,
             #[cfg(feature = "tui")]
             reasoning: None,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             pinned_session: Some(session),
             pinned_setup_source: None,
@@ -212,6 +216,7 @@ pub(super) fn run_pinned_local_task(
 }
 
 #[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     arguments: &[OsString],
     output: &mut dyn Write,
@@ -220,6 +225,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     on_answer: &'a DeliverAnswer<'a>,
     frontend_usage: bool,
     reasoning: Option<bool>,
+    auto_workspace_build: bool,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
@@ -232,6 +238,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             use_config: true,
             workspace_reads_only: true,
             reasoning,
+            auto_workspace_build,
             workspace_build_prompt,
             pinned_session: Some(session),
             pinned_setup_source: None,

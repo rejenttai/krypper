@@ -30,6 +30,7 @@ pub(crate) struct ActionPermissionGate<'a> {
     mode: PermissionMode,
     offline_process_available: bool,
     workspace_reads_only: bool,
+    auto_workspace_build: bool,
     workspace_build_prompt: Option<&'a mut PermissionPrompt<'a>>,
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
@@ -46,6 +47,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available,
             workspace_reads_only: false,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             offline_policy: None,
             prompt,
@@ -64,6 +66,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available: true,
             workspace_reads_only: false,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             offline_policy: Some(offline_policy),
             prompt,
@@ -75,6 +78,8 @@ impl<'a> ActionPermissionGate<'a> {
     /// This cannot grant capabilities or replace the selected permission mode.
     pub(crate) fn with_workspace_reads_only(mut self) -> Self {
         self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
+        self.workspace_build_prompt = None;
         self
     }
 
@@ -85,7 +90,17 @@ impl<'a> ActionPermissionGate<'a> {
         prompt: &'a mut PermissionPrompt<'a>,
     ) -> Self {
         self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
         self.workspace_build_prompt = Some(prompt);
+        self
+    }
+
+    /// Allow the existing bounded file operations without the frontend
+    /// approval prompt. Everything else retains pinned read-only limits.
+    pub(crate) fn with_auto_workspace_build(mut self) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = true;
+        self.workspace_build_prompt = None;
         self
     }
 
@@ -282,6 +297,18 @@ impl<'a> ActionPermissionGate<'a> {
                             action: action_name,
                         });
                     }
+                    PermissionDecision::Allow
+                        if self.auto_workspace_build
+                            && matches!(
+                                action,
+                                WorkspaceAction::CreateDirectory { .. }
+                                    | WorkspaceAction::CreateFile { .. }
+                                    | WorkspaceAction::ReplaceText { .. }
+                                    | WorkspaceAction::ApplyPatch { .. }
+                            ) =>
+                    {
+                        return Ok(false);
+                    }
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
                 if let Some(prompt) = self.workspace_build_prompt.as_deref_mut() {
@@ -412,5 +439,41 @@ mod work_mode_tests {
             .is_err());
         assert!(!gate.allows_automatic_project_guidance());
         assert_eq!(requests, [allowed.clone(), allowed, denied]);
+    }
+    #[test]
+    fn auto_workspace_build_only_allows_bounded_registered_file_effects() {
+        let id = Uuid::new_v4();
+        let mut gate =
+            ActionPermissionGate::new(PermissionMode::Ask, false, None).with_auto_workspace_build();
+        let path = "file.txt".into();
+        let write = WorkspaceAction::CreateFile {
+            path,
+            contents: "test".into(),
+        };
+        assert!(gate.authorize(id, id, &write, None).is_ok());
+        assert!(gate
+            .authorize(
+                id,
+                id,
+                &WorkspaceAction::OfflineCargoTest { test_filter: None },
+                None
+            )
+            .is_err());
+        assert!(gate
+            .authorize(
+                id,
+                id,
+                &WorkspaceAction::Extension {
+                    name: "not-granted".into(),
+                    arguments: serde_json::Value::Null
+                },
+                None
+            )
+            .is_err());
+        assert!(!gate.allows_automatic_project_guidance());
+        assert!(gate
+            .with_workspace_reads_only()
+            .authorize(id, id, &write, None)
+            .is_err());
     }
 }
