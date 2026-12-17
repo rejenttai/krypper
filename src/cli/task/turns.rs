@@ -107,7 +107,7 @@ pub(super) fn run_task_turns(
     let mut output_error = None;
     let mut usage_delivery_error = None;
     let mut usage_stream_damaged = false;
-    let mut usage_turn_announced = true;
+    let mut usage_turn_announced = !frontend_progress;
     let mut actions_taken = 0;
     let mut turn_results = Vec::new();
     let mut verified_report = None;
@@ -138,6 +138,8 @@ pub(super) fn run_task_turns(
                 usage_stream_damaged = true;
                 usage_turn_announced = false;
                 usage_delivery_error = Some(cause);
+            } else {
+                usage_turn_announced = true;
             }
         }
     }
@@ -240,7 +242,8 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model decision progress".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged
+                            {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),
@@ -328,8 +331,8 @@ pub(super) fn run_task_turns(
                                     &mut stream_event_sequence,
                                     event,
                                 ) {
-                                    // A wholly unsent advisory event must not prevent normal
-                                    // events or the next turn. A started frame may be partial.
+                                    // Legacy CLI can continue after a wholly unsent report.
+                                    // Opt-in frontends detach on any delivery failure.
                                     usage_stream_damaged |= started || frontend_progress;
                                     if usage_delivery_error.is_none() {
                                         usage_delivery_error = Some(cause);
@@ -341,7 +344,8 @@ pub(super) fn run_task_turns(
                             }
                             let action = selection.action.clone();
                             if let Some(report) = decision_source.take_observation_compaction() {
-                                if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                                if frontend_progress && usage_turn_announced && !usage_stream_damaged
+                                {
                                     let event = StreamEvent::TaskPhaseChanged {
                                         task_id: task_id.to_string(),
                                         turn_id: turn_id.to_string(),
@@ -413,7 +417,8 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model action".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged
+                            {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),
@@ -1420,9 +1425,29 @@ mod text_stream_tests {
                 Ok(())
             }
         }
-        // Start, selecting, selected Continue, next start, selecting,
-        // selected Complete. Both wholly rejected and partial frames detach.
-        for target in 1..=6 {
+        // Obtain the exact normal frame count, including lifecycle/position
+        // events between continued turns. Reject each frame in turn.
+        let mut baseline = Vec::new();
+        let (run, _, _, _) = drive_text_source_to_outputs(
+            continuing_usage_probe(),
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut baseline,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        assert!(run.unwrap().usage_delivery_error.is_none());
+        let frames = baseline.iter().filter(|byte| **byte == b'\n').count();
+        assert!(frames >= 7);
+        for target in 1..=frames {
             for partial in [false, true] {
                 let mut stdout = RejectFrame {
                     target,

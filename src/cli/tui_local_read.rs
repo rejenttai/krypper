@@ -383,6 +383,13 @@ fn run_session_message_turn(
         },
         report_usage,
     );
+    complete_frontend_result(execution, answer.into_inner())
+}
+
+fn complete_frontend_result(
+    execution: io::Result<i32>,
+    final_message: Option<TuiFinalMessage>,
+) -> io::Result<TuiMessageTurn> {
     let (exit_code, event_delivery_error) = match execution {
         Ok(code) => (code, None),
         Err(cause) => {
@@ -397,7 +404,7 @@ fn run_session_message_turn(
     };
     Ok(TuiMessageTurn {
         exit_code,
-        final_message: answer.into_inner(),
+        final_message,
         event_delivery_error,
     })
 }
@@ -519,6 +526,32 @@ mod tests {
         assert!(sink.send(&envelope(3)).is_err());
         drop(sink);
         assert_eq!(received, vec![envelope(1)]);
+    }
+
+    #[test]
+    fn completed_frontend_reply_survives_delivery_error_but_not_execution_error() {
+        let reply = final_message(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            "canonical answer",
+        );
+        let result = complete_frontend_result(
+            Err(io::Error::other(super::super::task::FrontendDeliveryFailure {
+                exit_code: 0,
+                cause: io::ErrorKind::BrokenPipe.into(),
+            })),
+            Some(reply.clone()),
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.final_message, Some(reply.clone()));
+        assert!(result.event_delivery_error.is_some());
+        assert!(complete_frontend_result(
+            Err(io::Error::other("execution failed")),
+            Some(reply),
+        )
+        .is_err());
     }
 
     #[test]

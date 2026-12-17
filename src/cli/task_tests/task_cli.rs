@@ -428,6 +428,15 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
         let mut output = Vec::new();
         let mut error = Vec::new();
         let mut input = Cursor::new(STDIN.as_bytes());
+        let session = TaskSession::with_workspace_root(Arc::clone(&root));
+        let session_id = session.id();
+        let answer = std::cell::RefCell::new(None);
+        let deliver = |session, task, turn, text: &str| {
+            assert!(answer
+                .borrow_mut()
+                .replace((session, task, turn, text.to_owned()))
+                .is_none());
+        };
         let result = super::runner::run_task_impl(
             &args,
             &mut input,
@@ -438,9 +447,9 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 pinned_setup_source: None,
                 use_config: false,
                 workspace_reads_only: true,
-                pinned_session: Some(TaskSession::with_workspace_root(Arc::clone(&root))),
+                pinned_session: Some(session),
                 bind_cancellation: Some(&bind),
-                on_answer: None,
+                on_answer: Some(&deliver),
                 frontend_usage: false,
             },
             |_| panic!("explicit pinned fixture must not load saved routing settings"),
@@ -500,6 +509,15 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 }
                 _ => {}
             }
+        }
+        let answer = answer.into_inner();
+        if expected == TaskInvocationOutcome::Succeeded {
+            let (session, task, turn, text) = answer.expect("host delivered canonical reply");
+            assert_eq!(session, session_id);
+            assert_eq!(ids.as_ref(), Some(&(task.to_string(), turn.to_string())));
+            assert_eq!(text, "fixture complete");
+        } else {
+            assert!(answer.is_none());
         }
         match expected {
             TaskInvocationOutcome::Failed => {
