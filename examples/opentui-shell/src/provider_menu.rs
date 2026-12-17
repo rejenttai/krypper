@@ -690,6 +690,7 @@ enum Page {
     Browse,
     Info,
     BuildApproval,
+    FullAccessConfirmation,
     ReasoningWait,
 }
 
@@ -700,6 +701,7 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
     SetMode(TuiWorkMode),
     ApproveBuild(bool),
+    ConfirmFullAccess(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
     SetWorkspacePermission(TuiWorkspacePermission),
@@ -730,6 +732,7 @@ pub(crate) struct ProviderMenu {
     work_mode: TuiWorkMode,
     build_permission: TuiWorkspacePermission,
     build_sandbox: TuiSandboxScope,
+    full_access_available: bool,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
@@ -835,6 +838,7 @@ impl ProviderMenu {
             work_mode: TuiWorkMode::Plan,
             build_permission: TuiWorkspacePermission::Ask,
             build_sandbox: TuiSandboxScope::Workspace,
+            full_access_available: false,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
             history: Vec::new(),
@@ -891,7 +895,10 @@ impl ProviderMenu {
             return;
         }
         let width = dialog_width(DIALOG_WIDTH, cols);
-        let (top, height) = if matches!(self.page, Page::BuildApproval) {
+        let (top, height) = if matches!(
+            self.page,
+            Page::BuildApproval | Page::FullAccessConfirmation
+        ) {
             let height = rows.saturating_sub(2).clamp(1, 16);
             (rows.saturating_sub(height) / 2, height)
         } else {
@@ -1052,9 +1059,20 @@ impl ProviderMenu {
         self.build_sandbox = scope;
     }
 
+    pub(crate) fn set_full_access_available(&mut self, available: bool) {
+        self.full_access_available = available;
+    }
+
     fn open_permissions(&mut self, app: &App) {
-        let rows = [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto]
-            .into_iter()
+        let choices = [
+            TuiWorkspacePermission::Ask,
+            TuiWorkspacePermission::Auto,
+            TuiWorkspacePermission::FullAccess,
+        ];
+        let choices = &choices[..if self.full_access_available { 3 } else { 2 }];
+        let rows = choices
+            .iter()
+            .copied()
             .map(|permission| Row {
                 label: if permission == self.build_permission {
                     format!("✓ {}", permission.label())
@@ -1063,7 +1081,8 @@ impl ProviderMenu {
                 },
                 description: match permission {
                     TuiWorkspacePermission::Ask => "Confirm each file edit",
-                    TuiWorkspacePermission::Auto => "Edit without asking",
+                    TuiWorkspacePermission::Auto => "Ask on risky edits",
+                    TuiWorkspacePermission::FullAccess => "Confirm each turn",
                     TuiWorkspacePermission::ReadOnly => "",
                 }
                 .into(),
@@ -1072,8 +1091,9 @@ impl ProviderMenu {
             })
             .collect();
         self.show_rows(app, "Permissions", rows);
-        let chosen = usize::from(self.build_permission == TuiWorkspacePermission::Auto);
-        self.browser.borrow_mut().select(app, &self.list, chosen);
+        if let Some(chosen) = choices.iter().position(|p| *p == self.build_permission) {
+            self.browser.borrow_mut().select(app, &self.list, chosen);
+        }
     }
 
     fn open_sandbox(&mut self, app: &App) {
@@ -1182,6 +1202,22 @@ impl ProviderMenu {
         if let Some(index) = index {
             self.browser.borrow_mut().select(app, &self.list, index);
         }
+    }
+
+    pub(crate) fn open_full_access_confirmation(&mut self, app: &App) -> bool {
+        let (cols, rows) = app.size();
+        if cols < 44 || rows < 14 {
+            return false;
+        }
+        self.history.clear();
+        self.show_form(
+            app,
+            Page::FullAccessConfirmation,
+            "Confirm Full Access for this turn",
+            "Commands run without the workspace sandbox and can access host files, environment and network. Output may reach the model. Valid for this turn only.",
+            "Type yes · Esc cancels",
+        );
+        true
     }
 
     pub(crate) fn open_build_approval(&mut self, app: &App, preview: &str) -> bool {
@@ -1398,6 +1434,12 @@ impl ProviderMenu {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
             Page::ReasoningWait => MenuAction::Stay,
+            Page::FullAccessConfirmation => {
+                let (cols, rows) = app.size();
+                MenuAction::ConfirmFullAccess(
+                    cols >= 44 && rows >= 14 && self.input.value() == "yes",
+                )
+            }
             Page::BuildApproval => {
                 let (cols, rows) = app.size();
                 MenuAction::ApproveBuild(
@@ -1831,6 +1873,34 @@ mod tests {
         assert_eq!(Command::parse("/reasoning"), Some(Command::Reasoning));
         assert!(slash_query("draft /reasoning").is_none());
         assert!(!Command::Reasoning.allowed(true));
+    }
+
+    #[test]
+    fn full_access_has_separate_explicit_one_turn_confirmation() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_permissions(&app);
+        assert!(!app.render().text().contains("Full Access"));
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        assert!(app.render().text().contains("Full Access"));
+        assert!(menu.open_full_access_confirmation(&app));
+        assert!(app.render().text().contains("this turn only"));
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ConfirmFullAccess(false)
+        ));
+        menu.input.set_value("approve");
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ConfirmFullAccess(false)
+        ));
+        menu.input.set_value("yes");
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ConfirmFullAccess(true)
+        ));
     }
 
     #[test]

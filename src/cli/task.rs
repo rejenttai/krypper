@@ -101,6 +101,7 @@ where
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
+            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: None,
@@ -143,6 +144,7 @@ struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
+    frontend_full_access_confirmed: bool,
     #[cfg(feature = "tui")]
     reasoning: Option<bool>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
@@ -172,6 +174,7 @@ pub(super) fn run_pinned_setup_probe(
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
+            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: Some(source),
@@ -204,6 +207,7 @@ pub(super) fn run_pinned_local_task(
             #[cfg(feature = "tui")]
             reasoning: None,
             auto_workspace_build: false,
+            frontend_full_access_confirmed: false,
             workspace_build_prompt: None,
             pinned_session: Some(session),
             pinned_setup_source: None,
@@ -226,6 +230,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     frontend_usage: bool,
     reasoning: Option<bool>,
     auto_workspace_build: bool,
+    frontend_full_access_confirmed: bool,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
@@ -236,7 +241,8 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
         OLLAMA_ADDRESS,
         TaskHost {
             use_config: true,
-            workspace_reads_only: true,
+            workspace_reads_only: !frontend_full_access_confirmed,
+            frontend_full_access_confirmed,
             reasoning,
             auto_workspace_build,
             workspace_build_prompt,

@@ -49,6 +49,10 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
+    mode_permission: Rc<Cell<Option<&'static str>>>,
+    #[cfg(feature = "runtime-host")]
+    permission_room: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
     work_mode_label: Text,
     #[cfg(feature = "runtime-host")]
     mode_room: Rc<Cell<bool>>,
@@ -143,6 +147,10 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             work_mode: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
+            mode_permission: Rc::new(Cell::new(None)),
+            #[cfg(feature = "runtime-host")]
+            permission_room: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
             work_mode_label,
             #[cfg(feature = "runtime-host")]
             mode_room: Rc::new(Cell::new(false)),
@@ -211,15 +219,24 @@ impl Shell {
     }
 
     #[cfg(feature = "runtime-host")]
-    fn set_work_mode(&self, label: Option<&'static str>) {
+    fn set_work_mode(&self, label: Option<&'static str>, permission: Option<&'static str>) {
         self.work_mode.set(label);
+        self.mode_permission.set(permission);
         self.layout_work_mode();
     }
 
     #[cfg(feature = "runtime-host")]
     fn layout_work_mode(&self) {
         let mode = self.work_mode.get().filter(|_| self.mode_room.get());
-        let title = mode.map_or_else(String::new, |mode| format!(" {mode} "));
+        let permission = self
+            .mode_permission
+            .get()
+            .filter(|_| self.permission_room.get());
+        let title = match (mode, permission) {
+            (Some(mode), Some(permission)) => format!(" {mode} · {permission} "),
+            (Some(mode), None) => format!(" {mode} "),
+            _ => String::new(),
+        };
         if !title.is_empty() && self.work_mode_label.text() != title {
             // The label vocabulary is ASCII plus the single-cell middle dot.
             self.work_mode_label.width(title.chars().count() as u16);
@@ -257,6 +274,7 @@ impl Shell {
         #[cfg(feature = "runtime-host")]
         {
             self.mode_room.set(border && cols >= 11);
+            self.permission_room.set(border && cols >= 25);
             // Horizontal padding and the corner stay outside the label. Its
             // bottom offset tracks the fixed footer, not the draft height.
             self.work_mode_label
@@ -518,7 +536,7 @@ mod tests {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         shell.draft.set_text("Keep this draft");
-        shell.set_work_mode(Some("Build"));
+        shell.set_work_mode(Some("Build"), None);
         let frame = app.render();
         let area = shell.composer.rect();
         let row = (area.screen_y + f64::from(area.height) - 1.0) as u32;
@@ -533,10 +551,10 @@ mod tests {
         assert_eq!(edge.symbol, "─");
         assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
         assert!(!edge.attributes.contains(Attributes::BOLD));
-        shell.set_work_mode(Some("Plan"));
+        shell.set_work_mode(Some("Plan"), None);
         assert!(app.render().row(row).contains("Plan"));
         assert_eq!(shell.draft.text(), "Keep this draft");
-        shell.set_work_mode(None);
+        shell.set_work_mode(None, None);
         assert!(!app.render().row(row).contains("Plan"));
     }
 
