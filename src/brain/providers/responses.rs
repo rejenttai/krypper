@@ -36,6 +36,22 @@ pub struct ResponsesDecisionSource {
 }
 
 impl ResponsesDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Responses, &self.core.model, prompt)?;
+        let response = post_hosted(
+            &self.core.agent,
+            self.provider.model_provider(),
+            &self.core.endpoint,
+            &self.core.api_key,
+            None,
+            &body,
+        )?;
+        parse(Protocol::Responses, &response)
+    }
+
     pub(super) fn supports_builtin_final_usage(&self) -> bool {
         self.provider == ResponsesProvider::OpenAi
             && self.core.endpoint == ResponsesProvider::OpenAi.endpoint()

@@ -19,6 +19,8 @@ mod providers;
 pub(crate) use providers::streaming as provider_streaming;
 mod reflection;
 mod request;
+#[cfg(feature = "tui")]
+mod thread_title;
 mod tool_set;
 mod tools_schema;
 

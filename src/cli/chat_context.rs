@@ -29,8 +29,8 @@ pub(super) fn prepare(
     route: &SessionModelRoute,
     goal: &str,
 ) -> io::Result<ChatContext> {
-    let model = crate::catalog_data::lookup(&route.provider, &route.model)
-        .map_err(io::Error::other)?;
+    let model =
+        crate::catalog_data::lookup(&route.provider, &route.model).map_err(io::Error::other)?;
     let context_window = model.as_ref().and_then(|spec| spec.context_window);
     let max_output_tokens = model.as_ref().and_then(|spec| spec.max_output_tokens);
     // Reserve most of the available input for tool schemas, project guidance,

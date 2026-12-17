@@ -294,6 +294,8 @@ pub struct TuiChatMessageTurn {
     pub turn: TuiMessageTurn,
     pub save_error: Option<io::Error>,
     pub context: super::ChatContextReport,
+    pub title_job: Option<super::ThreadTitleJob>,
+    pub title_error: Option<io::Error>,
 }
 
 /// Execute a submission through the existing task host while borrowing the
@@ -321,6 +323,7 @@ pub fn run_chat_session_message_events(
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     validate_model_goal(goal)?;
+    let first_submission = !chat.has_first_submission();
     let context = super::chat_context::prepare(chat.session(), route, goal)?;
     let args = session_turn_arguments(route, goal);
     let mut sink = FrontendFrameSink::new(deliver);
@@ -337,10 +340,25 @@ pub fn run_chat_session_message_events(
     );
     let turn = complete_frontend_result(execution, answer.into_inner())?;
     let save_error = chat.save().err();
+    let (title_job, title_error) = if first_submission
+        && chat.has_first_submission()
+        && save_error.is_none()
+        && turn.exit_code == 0
+        && !cancellation.requested()
+    {
+        match super::ThreadTitleJob::start(chat, route) {
+            Ok(job) => (Some(job), None),
+            Err(error) => (None, Some(error)),
+        }
+    } else {
+        (None, None)
+    };
     Ok(TuiChatMessageTurn {
         turn,
         save_error,
         context: context.report,
+        title_job,
+        title_error,
     })
 }
 

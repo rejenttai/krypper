@@ -629,6 +629,38 @@ pub struct OpenAiCompatibleDecisionSource {
 }
 
 impl OpenAiCompatibleDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Chat, &self.core.model, prompt)?;
+        let response = match self.provider {
+            Some(provider) => {
+                let headers = self
+                    .extra_headers
+                    .iter()
+                    .map(|(name, value)| (name.as_str(), value.as_str()))
+                    .collect::<Vec<_>>();
+                post_hosted_with_headers(
+                    &self.core.agent,
+                    ModelProvider::OpenAiCompatible(provider),
+                    &self.core.endpoint,
+                    &self.core.api_key,
+                    None,
+                    &headers,
+                    &body,
+                )?
+            }
+            None => post_profile_with_bearer(
+                &self.core.agent,
+                &self.core.endpoint,
+                &self.core.api_key,
+                &body,
+            )?,
+        };
+        parse(Protocol::Chat, &response)
+    }
+
     pub(crate) fn new(
         model: impl Into<String>,
         credentials: OpenAiCompatibleCredentials,

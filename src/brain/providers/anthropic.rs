@@ -50,6 +50,23 @@ fn map_anthropic_assembly_error(error: super::streaming::AnthropicAssemblyError)
 }
 
 impl AnthropicDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Anthropic, &self.core.model, prompt)?;
+        let response = post_hosted_with_headers(
+            &self.core.agent,
+            ModelProvider::Anthropic,
+            &self.core.endpoint,
+            &self.core.api_key,
+            Some(ANTHROPIC_API_VERSION),
+            &self.workspace_headers(),
+            &body,
+        )?;
+        parse(Protocol::Anthropic, &response)
+    }
+
     pub(crate) fn new(model: impl Into<String>, api_key: String, action_budget: usize) -> Self {
         let endpoint = match provider_descriptor(ModelProvider::Anthropic).endpoint {
             ProviderEndpoint::Fixed(url) => url,

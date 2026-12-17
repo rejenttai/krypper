@@ -97,6 +97,18 @@ pub struct OllamaDecisionSource {
 }
 
 impl OllamaDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        use super::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Ollama, &self.model, prompt)?;
+        let response = match self.profile_endpoint.as_deref() {
+            Some(endpoint) => post_chat_at_endpoint(&self.agent, endpoint, &body)?,
+            None => post_chat(&self.agent, self.address, &body)?,
+        };
+        parse(Protocol::Ollama, &response)
+    }
+
     /// Creates an opt-in decision source for a locally served Ollama model.
     ///
     /// Model names are validated before requests are sent, and each returned tool call and its

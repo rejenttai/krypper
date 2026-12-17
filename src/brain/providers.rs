@@ -196,6 +196,11 @@ impl ProviderProfileSource {
 
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, _prompt: &str) -> Result<String, ModelError> {
+        Err(ModelError::InvalidToolCall("title generation unavailable"))
+    }
+
     fn supports_text_deltas(&self) -> bool {
         false
     }
@@ -241,6 +246,11 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
 }
 
 impl ProviderDecisionSource for OllamaDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.request_thread_title(prompt)
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.has_builtin_endpoint()
     }
@@ -254,8 +264,18 @@ impl ProviderDecisionSource for OllamaDecisionSource {
     }
 }
 
-impl ProviderDecisionSource for GeminiDecisionSource {}
+impl ProviderDecisionSource for GeminiDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.request_thread_title(prompt)
+    }
+}
 impl ProviderDecisionSource for ResponsesDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.request_thread_title(prompt)
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.supports_builtin_final_usage()
     }
@@ -288,6 +308,11 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.request_thread_title(prompt)
+    }
+
     fn supports_text_deltas(&self) -> bool {
         self.supports_cli_text_deltas()
     }
@@ -312,6 +337,11 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 }
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
+    #[cfg(feature = "tui")]
+    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.request_thread_title(prompt)
+    }
+
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
         OpenAiCompatibleDecisionSource::set_repository_context(self, context);
         Ok(())
@@ -499,6 +529,11 @@ pub(crate) struct ModelDecisionSource {
 }
 
 impl ModelDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(crate) fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+        self.source.generate_thread_title(prompt)
+    }
+
     pub(crate) fn nvidia_setup_probe(
         model: &str,
         api_key: &str,

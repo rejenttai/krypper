@@ -88,3 +88,23 @@ reports skipped snapshots. The resume path still acquires its own exclusive
 writer lock. The native Switch Session UI must consume this listing instead
 of inventing another store. UI wiring and live-provider evidence remain
 pending.
+
+## Model-generated thread titles
+
+The existing built-in provider adapters support a separate bounded, tool-free
+metadata request through the Brain thread-title module. The first successful,
+saved submission starts one worker using its selected provider/model. The
+worker returns only an identity-correlated title suggestion; the owning host
+polls it and persists the result in a private title sidecar for the same
+Thread ID. Session listing and resume read that title, with the existing
+first-message fallback if it is absent. Invalid, failed or late results
+cannot replace an already generated title. No agent task or turn is created,
+no tools are advertised, and the main stream does not wait for title output.
+
+This is an opt-in host integration; the native menu still must retain and
+poll the job and apply the result to the originating chat. Title generation
+currently starts after a successful saved first turn rather than at admission.
+Connection bindings from the catalog branch, manual rename fencing, cancellation
+of pending metadata jobs, provider-specific structured-output support, live
+provider tests, and exact-head verification remain outstanding. There is no
+extra runtime dependency or hard-coded provider/model preference.

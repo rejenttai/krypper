@@ -61,10 +61,39 @@ impl ChatSession {
         self.session.id()
     }
 
-    /// Deterministic, bounded first-message title (no extra model request).
-    /// A future model-generated topic title can replace this fallback.
+    /// A saved model-generated title, or the first-message fallback.
     pub fn title(&self) -> String {
-        session_title(&self.session)
+        saved_title(&self.path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session_title(&self.session))
+    }
+
+    /// Apply only a result belonging to this exact thread and first task.
+    /// A completed title is never overwritten by a late duplicate.
+    #[cfg(feature = "tui")]
+    pub fn apply_generated_title(
+        &self,
+        result: super::GeneratedThreadTitle,
+    ) -> io::Result<bool> {
+        if result.thread_id != self.thread_id()
+            || self.session.list_tasks()[0].id() != result.first_task_id
+            || saved_title(&self.path)?.is_some()
+        {
+            return Ok(false);
+        }
+        persist_private_file(
+            &self.path.with_extension("title"),
+            result.title.as_bytes(),
+            "thread title",
+        )
+        .map_err(io::Error::other)?;
+        Ok(true)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(super) fn has_first_submission(&self) -> bool {
+        self.session.list_tasks()[0].state() != TaskState::Pending
     }
 
     pub fn session(&self) -> &TaskSession {
@@ -191,7 +220,10 @@ impl ChatSession {
             match read_saved_session(&path, id, workspace) {
                 Ok((session, updated_at)) => result.sessions.push(ChatSessionSummary {
                     thread_id: id,
-                    title: session_title(&session),
+                    title: saved_title(&path)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| session_title(&session)),
                     updated_at,
                 }),
                 Err(_) => result.skipped += 1,
@@ -234,6 +266,33 @@ fn read_saved_session(
         ));
     }
     Ok((session, metadata.modified().ok()))
+}
+
+fn saved_title(path: &Path) -> io::Result<Option<String>> {
+    let path = path.with_extension("title");
+    let file = match open_private_file(&path) {
+        Ok(file) => file,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(cause),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("invalid thread title file"));
+    }
+    ensure_private_permissions_with_source(&path, &metadata, "thread title")
+        .map_err(io::Error::other)?;
+    let mut title = String::new();
+    file.take(1025).read_to_string(&mut title)?;
+    if title.is_empty()
+        || title.chars().count() > 36
+        || title.chars().any(|ch| {
+            ch.is_control()
+                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(io::Error::other("invalid stored thread title"));
+    }
+    Ok(Some(title))
 }
 
 fn session_title(session: &TaskSession) -> String {
@@ -342,9 +401,10 @@ mod tests {
         let listed = ChatSession::list_at(workspace.path(), &directory).unwrap();
         assert_eq!(listed.sessions.len(), 2);
         assert_eq!(listed.skipped, 0);
-        assert!(listed.sessions.iter().any(|entry| {
-            entry.thread_id == id && entry.title == "Fix parser"
-        }));
+        assert!(listed
+            .sessions
+            .iter()
+            .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
     }
 
     #[test]

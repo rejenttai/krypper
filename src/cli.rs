@@ -34,6 +34,10 @@ mod task;
 mod task_args;
 mod task_history;
 #[cfg(feature = "tui")]
+mod thread_title;
+#[cfg(feature = "tui")]
+pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
+#[cfg(feature = "tui")]
 mod tui_local_read;
 #[cfg(feature = "tui")]
 pub use self::tui_local_read::{
