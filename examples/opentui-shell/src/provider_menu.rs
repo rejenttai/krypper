@@ -1261,7 +1261,6 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
         .flat_map(|group| {
             group.models.iter().filter_map(move |model| {
                 if model.id.is_empty()
-                    || model.status.as_deref() == Some("deprecated")
                     || model.id.chars().any(|ch| {
                         ch.is_control()
                             || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')

@@ -371,6 +371,14 @@ fn run_session_message_turn(
     })?;
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if !crate::frontend::configured_models::builtin_session_model_allowed(provider, &route.model)
+        .map_err(io::Error::other)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "catalog model does not support a text-and-tool session",
+        ));
+    }
     validate_model_goal(goal)?;
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
@@ -574,6 +582,25 @@ mod tests {
         assert!(final_message(session, task, turn, "\u{202e}")
             .text
             .is_empty());
+    }
+
+    #[test]
+    fn native_session_rejects_known_audio_only_model_before_worker_binding() {
+        let root = crate::test_support::TempDir::with_prefix("rejentt-tui-audio-only-");
+        let workspace = LocalReadWorkspace::capture(root.path()).unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "gemini".to_owned(),
+            model: "gemini-3.1-flash-tts-preview".to_owned(),
+        };
+        let control = LocalReadCancellation::default();
+        let mut output = Vec::new();
+        let error = run_tui_session_turn(&workspace, &route, "Fixture goal", &mut output, &control)
+            .err()
+            .expect("audio-only model cannot start a text-and-tool session");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert!(error.to_string().contains("text-and-tool session"));
+        assert!(output.is_empty());
+        assert!(control.0.lock().unwrap().task_flag.is_none());
     }
 
     #[test]

@@ -23,6 +23,21 @@ pub struct ModelSpec {
     pub modalities: Option<Value>,
 }
 
+/// An explicit catalog mismatch cannot satisfy the host's text and function-tool
+/// contract. Missing descriptions remain advisory, not proof of support.
+pub(crate) fn session_model_supported(model: &ModelSpec) -> bool {
+    model.status.as_deref() != Some("deprecated")
+        && model.tool_calling != Some(false)
+        && ["input", "output"].iter().all(|kind| {
+            model
+                .modalities
+                .as_ref()
+                .and_then(|m| m.get(*kind))
+                .and_then(Value::as_array)
+                .is_none_or(|values| values.iter().any(|value| value == "text"))
+        })
+}
+
 /// Borrowed lookups over one immutable, sorted model snapshot.
 pub struct ModelCatalogIndex {
     rows: Vec<ModelSpec>,

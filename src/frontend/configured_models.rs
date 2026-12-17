@@ -1,7 +1,9 @@
 //! Offline catalog candidates for an explicit model picker, not automatic routing.
 
 use crate::brain::provider_descriptors;
-use crate::catalog_data::{embedded_model_index, ModelCatalogIndex, ModelSpec};
+use crate::catalog_data::{
+    embedded_model_index, session_model_supported, ModelCatalogIndex, ModelSpec,
+};
 use crate::routing::ProviderReadiness;
 use std::collections::BTreeMap;
 
@@ -54,6 +56,7 @@ fn project<'a>(
                 models.entry(model.id.as_str()).or_insert(model);
             }
         }
+        models.retain(|_, model| session_model_supported(model));
         if !models.is_empty() {
             groups.push(ConfiguredModelGroup {
                 provider_id: descriptor.selector,
@@ -64,6 +67,27 @@ fn project<'a>(
     }
     groups.sort_unstable_by_key(|group| group.provider_id);
     groups
+}
+
+/// Use the same first matching built-in catalog and eligibility as the picker.
+/// Exact IDs not described in the snapshot still follow ordinary host routing.
+#[cfg(feature = "tui")]
+pub(crate) fn builtin_session_model_allowed(
+    provider: crate::brain::ModelProvider,
+    model: &str,
+) -> Result<bool, serde_json::Error> {
+    let Some(descriptor) = provider_descriptors()
+        .iter()
+        .find(|entry| entry.provider == provider)
+    else {
+        return Ok(true);
+    };
+    let index = embedded_model_index()?;
+    Ok(descriptor
+        .catalog_provider_ids
+        .iter()
+        .find_map(|catalog| index.get(catalog, model))
+        .is_none_or(session_model_supported))
 }
 
 #[cfg(test)]
@@ -78,6 +102,32 @@ mod tests {
             configured: true,
             verification: CapabilityVerification::Unknown,
         }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn native_picker_and_host_agree_on_known_gemini_audio_model() {
+        let groups = browse(&BTreeMap::from([("gemini", configured())])).unwrap();
+        let models = &groups
+            .iter()
+            .find(|g| g.provider_id == "gemini")
+            .unwrap()
+            .models;
+        let audio = "gemini-3.1-flash-tts-preview";
+        assert!(embedded_model_index()
+            .unwrap()
+            .get("google", audio)
+            .is_some());
+        assert!(!models.iter().any(|row| row.id == audio));
+        assert!(
+            !builtin_session_model_allowed(crate::brain::ModelProvider::Gemini, audio).unwrap()
+        );
+        assert!(builtin_session_model_allowed(
+            crate::brain::ModelProvider::Gemini,
+            "uncatalogued-model-for-fixture"
+        )
+        .unwrap());
+        assert!(models.iter().any(|row| row.id == "gemini-2.5-flash"));
     }
 
     #[test]
