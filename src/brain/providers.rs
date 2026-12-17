@@ -573,9 +573,13 @@ pub(crate) struct ModelDecisionSource {
     source: Box<dyn ProviderDecisionSource>,
     observation_context_budget_bytes: Option<usize>,
     last_observation_compaction: Option<ObservationCompactionReport>,
-    active_context: Option<crate::runtime::context_management::ActiveContext>,
+    active_context: Option<Box<SemanticContextState>>,
     semantic_compacted: bool,
-    context_usage: Option<ModelTokenUsage>,
+}
+
+struct SemanticContextState {
+    context: crate::harness::context::semantic::ActiveContext,
+    usage: Option<ModelTokenUsage>,
 }
 
 impl ModelDecisionSource {
@@ -630,7 +634,6 @@ impl ModelDecisionSource {
             last_observation_compaction: None,
             active_context: None,
             semantic_compacted: false,
-            context_usage: None,
         }
     }
 
@@ -692,8 +695,10 @@ impl ModelDecisionSource {
         };
         if let Some(context) = self.active_context.as_mut() {
             let usage = self.source.take_token_usage();
-            context.record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
-            self.context_usage = usage;
+            context
+                .context
+                .record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
+            context.usage = usage;
         }
         let selection = selection.unwrap_or_else(|error| DecisionSelection {
             action: action_from_error(error),
@@ -735,12 +740,13 @@ impl ModelDecisionSource {
 
     pub(crate) fn enable_semantic_context(
         &mut self,
-        budget: crate::runtime::context_management::ContextBudget,
+        budget: crate::contracts::model_context::semantic::ContextBudget,
         pre_turn_compacted: bool,
     ) {
-        self.active_context = Some(crate::runtime::context_management::ActiveContext::new(
-            budget,
-        ));
+        self.active_context = Some(Box::new(SemanticContextState {
+            context: crate::harness::context::semantic::ActiveContext::new(budget),
+            usage: None,
+        }));
         self.semantic_compacted = pre_turn_compacted;
         // Context accounting belongs to the runtime even with no usage subscriber.
         if self.source.supports_final_token_usage() {
@@ -764,6 +770,7 @@ impl ModelDecisionSource {
         let source = &self.source;
         let mut generated = false;
         let result = context
+            .context
             .prepare(goal, observations, |prompt, max_bytes| {
                 if task_cancellation_requested(cancellation) {
                     return Err(std::io::ErrorKind::Interrupted.into());
@@ -773,9 +780,9 @@ impl ModelDecisionSource {
                         prompt,
                         super::thread_title::MetadataKind::Compaction { max_bytes },
                     )
-                    .map_err(|_| crate::runtime::context_management::compaction_failed())?;
+                    .map_err(|_| crate::contracts::model_context::semantic::compaction_failed())?;
                 let summary = request()
-                    .map_err(|_| crate::runtime::context_management::compaction_failed())?;
+                    .map_err(|_| crate::contracts::model_context::semantic::compaction_failed())?;
                 if task_cancellation_requested(cancellation) {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
@@ -804,7 +811,9 @@ impl ModelDecisionSource {
 
     fn clear_attempt_diagnostics(&mut self) {
         self.last_observation_compaction = None;
-        self.context_usage = None;
+        if let Some(context) = self.active_context.as_mut() {
+            context.usage = None;
+        }
         // Unread token observations describe the previous provider call,
         // even if the new attempt stops before it can call the provider.
         let _ = self.source.take_token_usage();
@@ -842,8 +851,9 @@ impl ModelDecisionSource {
     }
 
     pub(crate) fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
-        self.context_usage
-            .take()
+        self.active_context
+            .as_mut()
+            .and_then(|context| context.usage.take())
             .or_else(|| self.source.take_token_usage())
     }
 

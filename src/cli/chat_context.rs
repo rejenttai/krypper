@@ -3,11 +3,11 @@
 //! Checkpoint history stays authoritative. This module only prepares the
 //! model input and a derived semantic summary, never tool authority.
 
-use crate::frontend::session_model::SessionModelRoute;
-use crate::runtime::context_management::{
+use crate::contracts::model_context::semantic::{
     compaction_failed, context_too_large, prefix_at_boundary, semantic_projection, ContextBudget,
     SummaryCheckpoint,
 };
+use crate::frontend::session_model::SessionModelRoute;
 use crate::task_lifecycle::{TaskSession, TaskState, TurnOutcome};
 use serde_json::json;
 use std::io::{self, Read};

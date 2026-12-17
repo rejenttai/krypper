@@ -174,18 +174,17 @@ are processed in UTF-8-safe fragments rather than silently truncated. The
 private summary sidecar records the covered count and SHA-256 digest of the
 exact prefix; stale or malformed caches are regenerated. The canonical Core
 history remains unchanged and resume can reuse a matching summary. Failed or
-cancelled compaction refuses admission without deleting history or executing
-work. The per-attempt request cap is 64; exceeding it is an explicit failure.
+cancelled compaction stops the admitted turn without deleting history or executing
+workspace actions. The per-attempt request cap is 64; exceeding it is an explicit failure.
 
 This is pre-turn local orchestration, not provider-native context compaction.
-The trigger uses conservative estimated input budgets, not measured total
-request tokens. In-flight tool context, exact token accounting, remote native
-compaction, UI status, profile/stream integration and live model qualification
-remain outstanding. No new provider or dependency is introduced.
+The pre-turn trigger uses conservative estimated input budgets, not measured total
+request tokens. Exact token accounting, remote native compaction, UI status,
+profile/stream integration and live model qualification remain outstanding. No new provider or dependency is introduced.
 
 ## Shared context management and active turns
 
-The Brain context-management module now owns the provider-neutral model budget,
+The existing model-context contract owns the provider-neutral model budget,
 semantic prefix projection and rolling-summary validation. The retained host
 uses that same policy for completed conversation exchanges and enables it on
 the existing ModelDecisionSource for active workspace observations. Before a
@@ -205,15 +204,15 @@ counting, provider-native remote compaction, durable active-turn checkpointing,
 renderer-specific progress handling and live provider qualification remain
 separate acceptance gaps. No additional runtime, dependency or tool authority.
 
-## Runtime ownership and headless hosts
+## Existing Harness ownership and headless hosts
 
-The context policy and semantic projection live in `src/runtime/context_management.rs`,
-compiled without the TUI feature. The existing task runner owns retained-chat
-context planning, validates the pinned connection, and performs compaction only
-after admission. The renderer-independent session host provides a submission
-API through `rejentt::runtime`; TUI-named functions/types remain compatibility
-exports. A future app server can call the same host API and deliver its events
-without linking a terminal renderer. The runtime samples reported usage itself,
-regardless of whether a frontend subscribed to usage events. No TUI owns the
-budget, summary, checkpoint, or compaction trigger. Original evidence stays in
-Harness. No change to provider permissions, fallback authority or dependencies.
+The shared budget and semantic projection extend `src/contracts/model_context/semantic.rs`;
+turn-local compaction state extends `src/harness/context/semantic.rs`. The
+existing Brain adapter transports tool-free summary requests. The existing
+session host and task runner validate the pinned connection and perform
+pre-turn compaction only after admission. The headless submission API remains
+`rejentt::cli::run_chat_session_message_events`; legacy TUI type names remain
+compatibility exports. No separate runtime module, engine or dependency is
+introduced. Token sampling does not depend on UI event subscription. Original
+history and verified evidence stay in Core and Harness respectively. Existing
+permissions and fallback authority are unchanged.
