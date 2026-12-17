@@ -3,9 +3,9 @@
 
 use crate::Shell;
 use opentui::prelude::*;
-use rejentt::cli::{configured_model_groups_for_current_user, PendingCatalogProfile};
+use rejentt::cli::{configured_session_model_groups_for_current_user, PendingCatalogProfile};
 use rejentt::frontend::{
-    configured_models::ConfiguredModelGroup,
+    configured_models::SessionModelGroup,
     provider_directory::{
         browse,
         connection_presets::{catalog_endpoint, cloud_endpoint_hint, unavailable_reason},
@@ -154,7 +154,8 @@ impl Browser {
 // Case-insensitive subsequence matching with exact substring matches included.
 // The selection identity is the actual row, never its visible label.
 fn matches_query(text: &str, needle: &str) -> bool {
-    let mut chars = text.to_ascii_lowercase().chars().collect::<Vec<_>>().into_iter();
+    let folded = text.to_ascii_lowercase();
+    let mut chars = folded.chars();
     needle.chars().all(|wanted| chars.any(|ch| ch == wanted))
 }
 
@@ -183,8 +184,7 @@ fn provider_category(id: &str) -> &'static str {
 enum Page {
     Closed,
     Browse,
-    ProfileId(String),
-    Endpoint(String, String),
+    Endpoint(String),
     Review(PendingCatalogProfile),
     Info,
 }
@@ -346,7 +346,7 @@ impl ProviderMenu {
             self.info(app, "Provider catalog unavailable.");
             return;
         };
-        let configured = configured_model_groups_for_current_user().ok();
+        let configured = configured_session_model_groups_for_current_user().ok();
         let mut rows: Vec<_> = directory
             .iter()
             .map(|entry| provider_row(entry, configured.as_deref()))
@@ -368,7 +368,7 @@ impl ProviderMenu {
     }
 
     pub(crate) fn open_models(&mut self, app: &App, provider: Option<&str>) {
-        let Ok(groups) = configured_model_groups_for_current_user() else {
+        let Ok(groups) = configured_session_model_groups_for_current_user() else {
             self.info(
                 app,
                 "Could not read model settings. Check rejentt setup --status.",
@@ -415,7 +415,7 @@ impl ProviderMenu {
                     Some(Target::Provider(id)) => self.select_provider(app, &id),
                     Some(Target::Model(route)) => {
                         // Recheck the exact configured route, not just its label.
-                        let groups = configured_model_groups_for_current_user().unwrap_or_default();
+                        let groups = configured_session_model_groups_for_current_user().unwrap_or_default();
                         if groups.iter().any(|group| {
                             group.provider_id == route.provider
                                 && group.models.iter().any(|model| model.id == route.model)
@@ -431,26 +431,10 @@ impl ProviderMenu {
                 }
                 MenuAction::Stay
             }
-            Page::ProfileId(catalog) => {
+            Page::Endpoint(catalog) => {
                 let catalog = catalog.clone();
-                let profile = self.input.value();
-                if let Some(hint) = cloud_endpoint_hint(&catalog) {
-                    self.show_form(
-                        app,
-                        Page::Endpoint(catalog, profile),
-                        "Connection endpoint",
-                        hint,
-                        "Trusted HTTPS URL (no secrets)",
-                    );
-                } else {
-                    self.prepare_profile(app, &catalog, &profile, None);
-                }
-                MenuAction::Stay
-            }
-            Page::Endpoint(catalog, profile) => {
-                let (catalog, profile) = (catalog.clone(), profile.clone());
                 let endpoint = self.input.value();
-                self.prepare_profile(app, &catalog, &profile, Some(&endpoint));
+                self.prepare_profile(app, &catalog, Some(&endpoint));
                 MenuAction::Stay
             }
             Page::Review(pending) => {
@@ -468,10 +452,8 @@ impl ProviderMenu {
                 match pending.confirm() {
                     Ok(true) => {
                         let info = format!(
-                            "Profile {} saved. Access not verified. Set {} in your shell, then use rejentt task --provider {} --model MODEL. Profile chat selection is not available in this pilot yet.",
-                            pending.profile_id(),
+                            "Connection saved. Access not verified. Set {} in your shell, restart Rejentt and choose a model with /models.",
                             pending.credential_name(),
-                            pending.profile_id(),
                         );
                         self.info(app, &info);
                     }
@@ -486,19 +468,21 @@ impl ProviderMenu {
     }
 
     fn select_provider(&mut self, app: &App, id: &str) {
-        let configured = configured_model_groups_for_current_user().unwrap_or_default();
-        if configured.iter().any(|group| group.provider_id == id) {
+        let configured = configured_session_model_groups_for_current_user().unwrap_or_default();
+        if configured.iter().any(|group| group_matches_provider(group, id)) {
             self.open_models(app, Some(id));
         } else if let Some(reason) = unavailable_reason(id) {
             self.info(app, reason);
-        } else if catalog_endpoint(id).is_some() || cloud_endpoint_hint(id).is_some() {
+        } else if let Some(hint) = cloud_endpoint_hint(id) {
             self.show_form(
                 app,
-                Page::ProfileId(id.to_owned()),
-                "Create connection profile",
-                "Choose a fresh profile ID. Credentials are configured separately; no provider request is made.",
-                "Profile ID",
+                Page::Endpoint(id.to_owned()),
+                "Connection endpoint",
+                hint,
+                "Trusted HTTPS URL (no secrets)",
             );
+        } else if catalog_endpoint(id).is_some() {
+            self.prepare_profile(app, id, None);
         } else if let Some(descriptor) = rejentt::brain::provider_descriptor_by_selector(id) {
             self.info(
                 app,
@@ -515,8 +499,8 @@ impl ProviderMenu {
         }
     }
 
-    fn prepare_profile(&mut self, app: &App, catalog: &str, profile: &str, endpoint: Option<&str>) {
-        match PendingCatalogProfile::prepare(catalog, profile, endpoint) {
+    fn prepare_profile(&mut self, app: &App, catalog: &str, endpoint: Option<&str>) {
+        match PendingCatalogProfile::prepare_standard(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
                 Page::Review(pending),
@@ -529,9 +513,10 @@ impl ProviderMenu {
     }
 }
 
-fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[ConfiguredModelGroup<'_>]>) -> Row {
-    let configured =
-        groups.is_some_and(|groups| groups.iter().any(|group| group.provider_id == entry.id));
+fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[SessionModelGroup<'_>]>) -> Row {
+    let configured = groups.is_some_and(|groups| {
+        groups.iter().any(|group| group_matches_provider(group, &entry.id))
+    });
     let method = if configured {
         "Configured · access unverified".to_owned()
     } else if let Some(reason) = unavailable_reason(&entry.id) {
@@ -557,10 +542,14 @@ fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[ConfiguredModel
     }
 }
 
-fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
+fn group_matches_provider(group: &SessionModelGroup<'_>, provider: &str) -> bool {
+    group.provider_id == provider || group.catalog_provider_id.as_deref() == Some(provider)
+}
+
+fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
     groups
         .iter()
-        .filter(|group| provider.is_none_or(|provider| group.provider_id == provider))
+        .filter(|group| provider.is_none_or(|provider| group_matches_provider(group, provider)))
         .flat_map(|group| {
             group.models.iter().filter_map(move |model| {
                 if model.id.is_empty()
@@ -575,9 +564,17 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
                 Some(Row {
                     label: model.id.clone(),
                     description: "access unverified".into(),
-                    category: group.label.into(),
+                    category: if let Some(catalog) = &group.catalog_provider_id {
+                        if catalog == &group.provider_id {
+                            catalog.clone()
+                        } else {
+                            format!("{catalog} ({})", group.provider_id)
+                        }
+                    } else {
+                        group.label.clone()
+                    },
                     target: Target::Model(SessionModelRoute {
-                        provider: group.provider_id.into(),
+                        provider: group.provider_id.clone(),
                         model: model.id.clone(),
                     }),
                 })
@@ -660,6 +657,25 @@ mod tests {
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn model_picker_preserves_profile_route_instead_of_catalog_id() {
+        let index = rejentt::catalog_data::embedded_model_index().unwrap();
+        let models = index.for_catalog_provider("cerebras").iter().collect();
+        let groups = [SessionModelGroup {
+            provider_id: "my-cerebras".into(),
+            label: "Cerebras".into(),
+            catalog_provider_id: Some("cerebras".into()),
+            models,
+        }];
+        let rows = model_rows(&groups, Some("cerebras"));
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| matches!(&row.target,
+            Target::Model(route) if route.provider == "my-cerebras"
+                && index.get("cerebras", &route.model).is_some()
+        )));
+        assert!(model_rows(&groups, Some("openai")).is_empty());
     }
 
     #[test]

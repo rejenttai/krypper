@@ -18,7 +18,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_PROVIDER_PROFILE_BYTES: u64 = 64 * 1024;
-const MAX_PROVIDER_PROFILES: usize = 16;
+const MAX_PROVIDER_PROFILES: usize = 32;
 const MAX_PROFILE_ID_BYTES: usize = 32;
 const MAX_PROFILE_LABEL_CHARS: usize = 64;
 const MAX_PROFILE_ENDPOINT_BYTES: usize = 2048;
@@ -88,6 +88,9 @@ pub(super) struct ProviderProfile {
     pub(super) enabled: bool,
     pub(super) protocol: ProfileProtocol,
     pub(super) endpoint: String,
+    // Advisory identity only. A missing value preserves existing manual profiles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) catalog_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credential_ref: Option<String>,
 }
@@ -406,6 +409,15 @@ fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str
     {
         return Err("invalid provider profile endpoint");
     }
+    if profile.catalog_provider_id.as_ref().is_some_and(|catalog_id| {
+        catalog_id.is_empty()
+            || catalog_id.len() > 128
+            || !catalog_id
+                .bytes()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+    }) {
+        return Err("invalid catalog provider ID");
+    }
     let expected_reference = format!("profile:{id}:api-key");
     match (
         profile.protocol.has_api_key(),
@@ -461,8 +473,46 @@ mod tests {
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: endpoint.to_owned(),
+            catalog_provider_id: None,
             credential_ref: Some(format!("profile:{id}:api-key")),
         }
+    }
+
+    #[test]
+    fn catalog_identity_round_trips_without_changing_route_authority() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        let mut profile = compatible_profile("fixture-cerebras", "https://example.invalid/v1");
+        profile.catalog_provider_id = Some("cerebras".into());
+        add_profile(&path, profile.clone()).unwrap();
+        let loaded = load_provider_profiles(&path).unwrap();
+        assert_eq!(loaded, [profile.clone()]);
+        let selected = selected_profile(&loaded, "fixture-cerebras", "fixture-model").unwrap();
+        assert_eq!(selected.into_target().1, profile.endpoint);
+        profile.catalog_provider_id = Some("invalid/provider".into());
+        assert!(validate_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn expanded_profile_directory_round_trips_and_rejects_overflow() {
+        let directory = TempDir::new();
+        let path = directory.path().join("provider-profiles.json");
+        for index in 0..MAX_PROVIDER_PROFILES {
+            let id = format!("fixture-{index}");
+            add_profile(
+                &path,
+                compatible_profile(&id, "https://example.invalid/v1/chat/completions"),
+            )
+            .unwrap();
+        }
+        let profiles = load_provider_profiles(&path).unwrap();
+        assert_eq!(profiles.len(), 32);
+        let overflow = compatible_profile(
+            "overflow",
+            "https://example.invalid/v1/chat/completions",
+        );
+        assert!(add_profile(&path, overflow).is_err());
+        assert_eq!(load_provider_profiles(&path).unwrap(), profiles);
     }
 
     #[test]

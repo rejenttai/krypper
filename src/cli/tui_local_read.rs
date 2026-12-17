@@ -363,14 +363,25 @@ fn run_session_message_turn(
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
-    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a built-in session provider",
-        )
-    })?;
-    crate::brain::validate_model_name_for_provider(&route.model, provider)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if let Some(provider) = ModelProvider::parse(&route.provider) {
+        crate::brain::validate_model_name_for_provider(&route.model, provider)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    } else {
+        // Only the exact configured profile/model pair can enter this pilot.
+        // The normal task host still loads and validates the trusted profile
+        // and its own credential before performing any request.
+        let groups = super::configured_session_model_groups_for_current_user()?;
+        if !groups.iter().any(|group| {
+            group.catalog_provider_id.is_some()
+                && group.provider_id == route.provider
+                && group.models.iter().any(|model| model.id == route.model)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a configured catalog profile and model",
+            ));
+        }
+    }
     validate_model_goal(goal)?;
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));

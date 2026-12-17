@@ -16,6 +16,27 @@ pub struct ConfiguredModelGroup<'a> {
     pub models: Vec<&'a ModelSpec>,
 }
 
+/// A session-picker group with an owned connection ID. Both built-in and
+/// catalog-linked user profiles borrow models from the same embedded index.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionModelGroup<'a> {
+    pub provider_id: String,
+    pub label: String,
+    pub catalog_provider_id: Option<String>,
+    pub models: Vec<&'a ModelSpec>,
+}
+
+impl<'a> From<ConfiguredModelGroup<'a>> for SessionModelGroup<'a> {
+    fn from(group: ConfiguredModelGroup<'a>) -> Self {
+        Self {
+            provider_id: group.provider_id.into(),
+            label: group.label.into(),
+            catalog_provider_id: None,
+            models: group.models,
+        }
+    }
+}
+
 /// Build the picker from a host-supplied readiness snapshot keyed by canonical
 /// built-in provider ID. No settings, credentials, refreshed cache, or provider
 /// network are accessed. Configuration does not prove entitlement or live

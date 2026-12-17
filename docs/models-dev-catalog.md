@@ -102,14 +102,22 @@ Additional route references: [OpenCode external agents](https://opencode.ai/docs
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
 
+Catalog-selected profiles retain an optional `catalog_provider_id` in their
+private profile record. Older manual profiles without this field remain
+readable. The native session picker can project configured linked profiles
+from the same embedded model index. The link is advisory and never overrides
+the saved endpoint, protocol, or credential reference. Live access is not
+established by catalog presence or saved configuration.
+
 ### Native terminal connection browser (experimental OpenTUI host)
 
 In the opt-in runtime-chat pilot, `/connect` opens a searchable offline
-provider directory; `/models` (or `/model`) opens configured built-in
-model choices. Enter selects the exact provider/model pair for the current
-session; Esc closes the browser and restores the composer. The provider
-menu can create reviewed compatible/explicit cloud profiles without editing
-JSON. Endpoint review is required before saving; no provider probe, secret
-entry, or model-default write occurs. Profile credentials are configured
-outside the pilot and profiles remain CLI-selectable until a pinned profile
-route is qualified for the chat host. Configured does not mean live verified.
+provider directory; `/models` (or `/model`) opens configured built-in and
+catalog-linked profile model choices. The exact profile ID and model ID are
+preserved through selection into the normal task host. Standard preset and
+cloud onboarding derives the profile ID internally; a cloud destination and
+explicit endpoint confirmation are still required where applicable. Existing
+profiles or credentials are not overwritten. Credentials are configured
+outside the pilot; the menu does not collect secrets. Configuration is not
+live verification. Legacy manually created profiles without a catalog link
+remain CLI-selectable and are not inferred into the picker.
