@@ -1331,6 +1331,25 @@ fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usag
     }
 }
 
+struct FrontendTranscript {
+    bytes: Vec<u8>,
+    observed: Option<SyncSender<()>>,
+}
+impl Write for FrontendTranscript {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.observed.is_some() && String::from_utf8_lossy(&self.bytes).contains("สวัสดี")
+        {
+            self.observed.take().unwrap().send(()).unwrap();
+        }
+        Ok(())
+    }
+}
+
+
 #[test]
 fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() {
     // Exercise the actual native opt-in without mutating parallel tests' environment.
@@ -1348,24 +1367,6 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
             String::from_utf8_lossy(&output.stderr)
         );
         return;
-    }
-
-    struct Transcript {
-        bytes: Vec<u8>,
-        observed: Option<SyncSender<()>>,
-    }
-    impl Write for Transcript {
-        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-            self.bytes.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> io::Result<()> {
-            if self.observed.is_some() && String::from_utf8_lossy(&self.bytes).contains("สวัสดี")
-            {
-                self.observed.take().unwrap().send(()).unwrap();
-            }
-            Ok(())
-        }
     }
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -1414,7 +1415,7 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
         endpoint,
     );
     let source = ModelDecisionSource::from_source_for_test(AdapterId::ANTHROPIC, model);
-    let mut output = Transcript {
+    let mut output = FrontendTranscript {
         bytes: vec![],
         observed: Some(observed),
     };
@@ -1437,6 +1438,13 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
     server.join().unwrap();
     let run = run.unwrap();
     let turn = run.turn_results.last().unwrap();
+    assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+    assert!(
+        matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result=="สวัสดี\nworld")
+    );
+}
+
+fn assert_frontend_completion(output: &FrontendTranscript, task_id: &str, expected_turn: &str) {
     let mut reader = JsonlEventReader::new(
         output.bytes.as_slice(),
         NonZeroUsize::new(FRAME_LIMIT).unwrap(),
@@ -1455,8 +1463,8 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
                 decision,
                 text,
             } => {
-                assert_eq!(id, task_id.to_string());
-                assert_eq!(turn_id, turn.turn_id().to_string());
+                assert_eq!(id, task_id);
+                assert_eq!(turn_id, expected_turn);
                 assert_eq!(decision, 1);
                 deltas.push(text);
             }
@@ -1470,15 +1478,92 @@ fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() 
     }
     assert!(terminal);
     assert_eq!(deltas, ["สวัสดี", "\nworld"]);
-    assert!(
-        matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result==&deltas.concat())
-    );
     for hidden in [
         "private-preamble",
         "toolu_fixture",
+        "call_fixture",
+        "fixture-private-reasoning",
         "synthetic-key",
         "partial_json",
     ] {
         assert!(!String::from_utf8_lossy(&output.bytes).contains(hidden));
+    }
+}
+
+#[test]
+fn frontend_compatible_answer_precedes_terminal_event_without_reasoning_leakage() {
+    for (provider, model) in [
+        (OpenAiCompatibleProvider::Groq, "openai/gpt-oss-120b"),
+        (OpenAiCompatibleProvider::DeepSeek, "deepseek-flash"),
+        (
+            OpenAiCompatibleProvider::NvidiaNim,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (observed, seen) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["model"], model);
+            let chunk = |delta: Value| {
+                let value = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                format!("data: {value}\n\n")
+            };
+            let before = chunk(json!({"reasoning_content":"fixture-private-reasoning"}))
+                + &chunk(json!({"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"complete_task","arguments":r#"{"result":"สวัสดี"#}}]}));
+            let mut terminal = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            if provider == OpenAiCompatibleProvider::DeepSeek {
+                terminal["usage"] =
+                    json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10});
+            }
+            let after = chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":r#"\nworld"}"#}}]}))
+                + &format!("data: {terminal}\n\ndata: [DONE]\n\n");
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len() + after.len()).unwrap();
+            seen.recv_timeout(WAIT)
+                .expect("first answer fragment delivered before terminal marker");
+            stream.write_all(after.as_bytes()).unwrap();
+        });
+        let source = OpenAiCompatibleDecisionSource::with_streaming_endpoint_for_test(
+            model,
+            provider,
+            "synthetic-key",
+            1,
+            endpoint,
+        );
+        let source = ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, source);
+        let mut output = FrontendTranscript {
+            bytes: Vec::new(),
+            observed: Some(observed),
+        };
+        let (run, _, task_id, _) = drive_text_source_to_outputs(
+            source,
+            false,
+            None,
+            false,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut output,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        server.join().unwrap();
+        let run = run.unwrap();
+        let turn = run.turn_results.last().unwrap();
+        assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+        assert!(
+            matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result=="สวัสดี\nworld")
+        );
     }
 }

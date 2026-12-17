@@ -54,7 +54,8 @@ struct Running {
     rx: Receiver<Update>,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
-    activity: Text,
+    activity: Option<Text>,
+    pending_finish: Option<io::Result<TuiMessageTurn>>,
     submitted: Option<String>,
     projection: Projection,
     assistant: Option<AssistantMessage>,
@@ -313,13 +314,6 @@ impl Chat {
             .shrink(0.0);
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
-        let activity = Text::new(app, "")
-            .fg(app.theme().muted)
-            .height(1)
-            .truncate(true)
-            .shrink(0.0)
-            .visible(false);
-        chat.shell.transcript.add(&activity);
         chat.shell.draft.set_text("");
         chat.shell.footer.set_text("Starting task…");
         chat.shell.status.start_loading(app);
@@ -328,7 +322,8 @@ impl Chat {
             rx,
             cancellation,
             worker,
-            activity,
+            activity: None,
+            pending_finish: None,
             submitted: Some(goal),
             projection: Projection::default(),
             assistant: None,
@@ -344,6 +339,9 @@ impl Chat {
 
     fn cancel(&mut self, app: &App) {
         if let Some(running) = &self.running {
+            if running.projection.terminal.is_some() || running.pending_finish.is_some() {
+                return;
+            }
             running.cancellation.request();
             self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
@@ -358,6 +356,9 @@ impl Chat {
             let Some(running) = &mut self.running else {
                 return;
             };
+            if running.pending_finish.is_some() {
+                break;
+            }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope)) => {
                     if !running.projection.accept(&envelope.event) {
@@ -368,6 +369,7 @@ impl Chat {
                             if let Some(mut prior) = running.assistant.take() {
                                 let _ = prior.interrupt();
                             }
+                            running.activity = None;
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
@@ -380,8 +382,27 @@ impl Chat {
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
-                        StreamEvent::TaskPhaseChanged { phase, .. } => {
-                            if !running.cancellation.requested() && !running.assistant_visible {
+                        StreamEvent::TaskPhaseChanged { phase, decision, .. } => {
+                            if running.cancellation.requested() {
+                                continue;
+                            }
+                            // A subsequent decision is not a continuation of an
+                            // earlier completion preview. Preserve its prefix as
+                            // interrupted history, not as the canonical reply.
+                            if matches!(&phase, TaskPhase::SelectingAction)
+                                && running.assistant_decision.is_some_and(|prior| prior < decision)
+                            {
+                                if let Some(mut prior) = running.assistant.take() {
+                                    let _ = prior.interrupt();
+                                }
+                                running.activity = None;
+                                running.assistant_decision = None;
+                                running.assistant_visible = false;
+                                running.assistant_blocked = false;
+                                self.shell.status.start(app);
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                            if !running.assistant_visible {
                                 self.shell.status.update(app, phase_label(&phase), true);
                             }
                         }
@@ -401,6 +422,11 @@ impl Chat {
                                 continue;
                             }
                             running.assistant_decision = Some(decision);
+                            if running.assistant.is_none() {
+                                // Freeze the preceding activity group before
+                                // mounting the next chronological answer.
+                                running.activity = None;
+                            }
                             let message = running.assistant.get_or_insert_with(|| {
                                 AssistantMessage::mount(
                                     app,
@@ -413,14 +439,19 @@ impl Chat {
                             running.assistant_blocked = message.append(&text).is_err();
                         }
                         StreamEvent::TaskActivityRecorded { .. } => {
-                            running
-                                .activity
-                                .set_text(format!(
-                                    "• {} activities · {}",
-                                    running.projection.activity_count,
-                                    running.projection.last_activity
-                                ))
-                                .visible(true);
+                            let activity = running.activity.get_or_insert_with(|| {
+                                let row = Text::new(app, "")
+                                    .fg(app.theme().muted)
+                                    .wrap(WrapMode::Word)
+                                    .shrink(0.0);
+                                self.shell.transcript.add(&row);
+                                row
+                            });
+                            activity.set_text(format!(
+                                "• {} activities · {}",
+                                running.projection.activity_count,
+                                running.projection.last_activity
+                            ));
                         }
                         StreamEvent::TaskOutcome { .. } => {
                             self.shell.status.stop(app);
@@ -440,8 +471,11 @@ impl Chat {
                     }
                 }
                 Ok(Update::Finished(result)) => {
-                    self.finish(app, Some(result));
-                    return;
+                    // Keep an already accepted burst on the same native
+                    // pacing path instead of jumping immediately to the final
+                    // response when the transport finishes in one UI tick.
+                    running.pending_finish = Some(result);
+                    break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -464,6 +498,21 @@ impl Chat {
                     }
                 }
             }
+        }
+        let finished = self.running.as_mut().and_then(|running| {
+            if running.assistant_blocked
+                || running
+                    .assistant
+                    .as_ref()
+                    .is_none_or(|message| !message.has_pending())
+            {
+                running.pending_finish.take()
+            } else {
+                None
+            }
+        });
+        if let Some(result) = finished {
+            self.finish(app, Some(result));
         }
     }
 

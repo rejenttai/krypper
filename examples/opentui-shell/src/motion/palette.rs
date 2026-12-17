@@ -12,4 +12,3 @@ pub(super) fn blend(foreground: Color, background: Color, weight: f64) -> Color 
         channel(foreground.b, background.b),
     )
 }
-
