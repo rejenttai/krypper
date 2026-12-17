@@ -284,7 +284,12 @@ impl Chat {
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.back_or_close_menu(cx.app());
+                    if chat.running.is_some() {
+                        chat.close_menu(cx.app());
+                        chat.cancel(cx.app());
+                    } else {
+                        chat.back_or_close_menu(cx.app());
+                    }
                 } else if key.matches("tab") || key.matches("shift+tab") || key.matches("backtab") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -390,6 +395,7 @@ impl Chat {
                 if self.running.is_none() {
                     self.host.route = Some(route);
                     self.close_menu(app);
+                    self.idle_footer();
                 }
             }
             MenuAction::SetFollowUp(behavior) => {
@@ -406,10 +412,8 @@ impl Chat {
     }
 
     fn close_menu(&mut self, app: &App) {
+        // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
-        if self.running.is_none() {
-            self.idle_footer();
-        }
     }
 
     fn idle_footer(&self) {
@@ -450,6 +454,9 @@ impl Chat {
             chat.open_command(app, command);
             return;
         }
+        // A literal or unmatched slash token is ordinary input. Do not leave
+        // the completion overlay visible after committing the draft.
+        chat.slash.close(app);
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
