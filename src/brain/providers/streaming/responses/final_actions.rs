@@ -1,6 +1,6 @@
+use super::super::result::ResultText;
 use super::arguments::ArgumentsError;
 use super::batch::ResponsesCallBatch;
-use super::super::result::ResultText;
 use crate::contracts::sse::SseFrame;
 
 /// Stateful, fail-closed assembler for one OpenAI Responses function-call stream.
