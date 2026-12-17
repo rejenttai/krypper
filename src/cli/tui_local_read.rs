@@ -284,12 +284,27 @@ pub fn run_tui_session_message_turn(
     )
 }
 
-/// Typed frontend delivery. Unlike the metadata-only JSONL API, this stream
-/// can contain transient assistant answer text; do not persist or log it.
+/// Typed delivery of the same bounded metadata envelopes as the JSONL host.
 /// The callback executes synchronously on the task worker. Consumers should
 /// use bounded backpressure and return an error when disconnected.
-/// Final assistant content is still returned separately, not fabricated deltas.
+/// Final assistant content is returned separately.
 pub fn run_tui_session_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+/// Explicitly opt into transient assistant text in addition to bounded metadata.
+/// Do not persist or log transient text: it can differ from the final reply.
+/// The callback executes synchronously on the task worker. Consumers should
+/// use bounded backpressure and return an error when disconnected.
+/// Final assistant content is still returned separately.
+pub fn run_tui_session_streaming_message_events(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,

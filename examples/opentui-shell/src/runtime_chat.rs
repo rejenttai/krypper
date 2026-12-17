@@ -7,7 +7,7 @@ use crate::queued_input::QueuedInput;
 use crate::{streaming_presentation::AssistantMessage, Shell};
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_session_message_events, session_model_default, LocalReadCancellation,
+    run_tui_session_streaming_message_events, session_model_default, LocalReadCancellation,
     LocalReadWorkspace, TuiMessageTurn,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
@@ -422,7 +422,7 @@ impl Chat {
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let result = run_tui_session_message_events(
+                let result = run_tui_session_streaming_message_events(
                     &workspace,
                     &route,
                     &worker_goal,
