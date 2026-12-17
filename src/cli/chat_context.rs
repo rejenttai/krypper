@@ -178,18 +178,38 @@ fn excerpt_projection(
 }
 
 fn bounded_excerpt(exchange: &str, budget: usize) -> Option<String> {
-    let mut bytes = budget.min(exchange.len());
-    while bytes > 0 {
-        while !exchange.is_char_boundary(bytes) {
-            bytes -= 1;
+    let parsed: serde_json::Value = serde_json::from_str(exchange).ok()?;
+    let user = parsed.get("user").and_then(serde_json::Value::as_str);
+    let assistant = parsed.get("assistant").and_then(serde_json::Value::as_str);
+    let mut limit = budget;
+    while limit > 0 {
+        let record = if let Some(user) = user {
+            let user_prefix = prefix_at_boundary(user, limit / 2);
+            let reply_budget = limit.saturating_sub(user_prefix.len());
+            json!({
+                "truncated": true,
+                "user_excerpt": user_prefix,
+                "assistant_excerpt": assistant.map(|reply| prefix_at_boundary(reply, reply_budget)),
+                "outcome": parsed.get("outcome"),
+            })
+        } else {
+            json!({"truncated": true, "excerpt": prefix_at_boundary(exchange, limit)})
         }
-        let record = json!({"truncated": true, "excerpt": &exchange[..bytes]}).to_string();
-        if record.len() <= budget && bytes > 0 {
+        .to_string();
+        if record.len() <= budget {
             return Some(record);
         }
-        bytes /= 2;
+        limit /= 2;
     }
     None
+}
+
+fn prefix_at_boundary(text: &str, limit: usize) -> &str {
+    let mut end = limit.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 fn context_too_large() -> io::Error {

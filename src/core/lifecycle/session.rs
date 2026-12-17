@@ -1085,7 +1085,7 @@ impl TaskSession {
             task.history.clear();
             task.turns.clear();
         } else {
-            self.tasks.pop();
+            let _ = self.tasks.pop();
         }
         Ok(())
     }
