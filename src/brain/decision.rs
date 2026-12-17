@@ -109,13 +109,14 @@ impl OllamaDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    pub(super) fn prepare_title_request(
+    pub(super) fn prepare_metadata_request(
         &self,
         prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
         use super::thread_title::{parse, request, Protocol};
 
-        let body = request(Protocol::Ollama, &self.model, prompt)?;
+        let body = request(Protocol::Ollama, &self.model, prompt, kind)?;
         let agent = self.agent.clone();
         let address = self.address;
         let endpoint = self.profile_endpoint.clone();
@@ -124,7 +125,7 @@ impl OllamaDecisionSource {
                 Some(endpoint) => post_chat_at_endpoint(&agent, endpoint, &body)?,
                 None => post_chat(&agent, address, &body)?,
             };
-            parse(Protocol::Ollama, &response)
+            parse(Protocol::Ollama, &response, kind)
         }))
     }
 

@@ -650,13 +650,14 @@ impl OpenAiCompatibleDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    pub(super) fn prepare_title_request(
+    pub(super) fn prepare_metadata_request(
         &self,
         prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
     ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
         use crate::brain::thread_title::{parse, request, Protocol};
 
-        let mut body = request(Protocol::Chat, &self.core.model, prompt)?;
+        let mut body = request(Protocol::Chat, &self.core.model, prompt, kind)?;
         if self.provider == Some(OpenAiCompatibleProvider::OpenRouter) {
             let mut request: Value =
                 serde_json::from_slice(&body).map_err(|_| ModelError::InvalidJson)?;
@@ -687,7 +688,7 @@ impl OpenAiCompatibleDecisionSource {
                 }
                 None => post_profile_with_bearer(&agent, &endpoint, &api_key, &body)?,
             };
-            parse(Protocol::Chat, &response)
+            parse(Protocol::Chat, &response, kind)
         }))
     }
 

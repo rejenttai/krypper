@@ -137,10 +137,12 @@ impl std::error::Error for FrontendDeliveryFailure {
 }
 
 type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + 'a;
+type PrepareChatContext<'a> =
+    dyn Fn(&super::ChatSession, &ModelDecisionSource) -> io::Result<String> + 'a;
 
 struct RetainedChat<'a> {
     chat: &'a mut super::ChatSession,
-    context: &'a str,
+    context: &'a PrepareChatContext<'a>,
     on_admission: &'a OnChatAdmission<'a>,
 }
 
@@ -245,7 +247,7 @@ pub(super) fn run_pinned_frontend_task_in_chat(
     arguments: &[OsString],
     output: &mut dyn Write,
     chat: &mut super::ChatSession,
-    conversation_goal: &str,
+    conversation_goal: &PrepareChatContext<'_>,
     on_admission: &OnChatAdmission<'_>,
     bind_cancellation: &BindCancellation<'_>,
     on_answer: &DeliverAnswer<'_>,

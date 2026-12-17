@@ -304,7 +304,8 @@ pub struct TuiChatMessageTurn {
 ///
 /// Previous completed user messages and canonical final replies are projected
 /// into the model goal under a conservative catalog-derived history budget.
-/// This is not full provider-native conversation replay or semantic compaction.
+/// When the estimated budget is exceeded, a tool-free semantic summary is
+/// prepared using the authorized connection. This is not provider-native replay.
 pub fn run_chat_session_message_events(
     chat: &mut super::ChatSession,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -325,7 +326,11 @@ pub fn run_chat_session_message_events(
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
-    let context = super::chat_context::prepare(chat.session(), route, goal)?;
+    let context = std::cell::RefCell::new(super::chat_context::prepare(
+        chat.session(),
+        route,
+        goal,
+    )?);
     let args = session_turn_arguments(route, goal);
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
@@ -357,7 +362,11 @@ pub fn run_chat_session_message_events(
         &args,
         &mut sink,
         chat,
-        &context.goal,
+        &|chat, source| {
+            context
+                .borrow_mut()
+                .compact(chat, goal, source, || cancellation.requested())
+        },
         &|admitted, source| {
             if first_submission && !cancellation.requested() {
                 *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
@@ -406,7 +415,7 @@ pub fn run_chat_session_message_events(
     Ok(TuiChatMessageTurn {
         turn,
         save_error,
-        context: context.report,
+        context: context.into_inner().report,
         title_job,
         title_error,
     })

@@ -40,7 +40,12 @@ pub(super) fn write_private_file_with_outcome(
     description: &str,
     sync_directory: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), PrivateFileWriteError> {
-    write_private_file_from(path, description, |file| file.write_all(bytes), sync_directory)
+    write_private_file_from(
+        path,
+        description,
+        |file| file.write_all(bytes),
+        sync_directory,
+    )
 }
 
 fn write_private_file_from(

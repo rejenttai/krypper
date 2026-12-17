@@ -161,3 +161,24 @@ restored. Truncated and trailing records are rejected. This still rewrites
 the snapshot at quiescent boundaries and restores the session into memory;
 append-only history, crash recovery during active work and semantic compaction
 remain separate integration work.
+
+## Semantic pre-turn compaction
+
+When the retained host's conservative model-specific context projection would
+omit or excerpt history, the already verified connection performs bounded,
+tool-free summary requests using its existing protocol adapter. Historical
+messages and previous summaries are data, never authority. A rolling summary
+covers an exact prefix of completed exchanges; the recent contiguous suffix
+and current user message remain intact when they fit. Oversized exchanges
+are processed in UTF-8-safe fragments rather than silently truncated. The
+private summary sidecar records the covered count and SHA-256 digest of the
+exact prefix; stale or malformed caches are regenerated. The canonical Core
+history remains unchanged and resume can reuse a matching summary. Failed or
+cancelled compaction refuses admission without deleting history or executing
+work. The per-attempt request cap is 64; exceeding it is an explicit failure.
+
+This is pre-turn local orchestration, not provider-native context compaction.
+The trigger uses conservative estimated input budgets, not measured total
+request tokens. In-flight tool context, exact token accounting, remote native
+compaction, UI status, profile/stream integration and live model qualification
+remain outstanding. No new provider or dependency is introduced.

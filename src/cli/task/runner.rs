@@ -280,11 +280,12 @@ where
         let Some(goal) = goal else {
             return usage_error(error, Some("task"), "chat needs a goal");
         };
+        let source = model_source
+            .as_ref()
+            .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
         #[cfg(feature = "tui")]
-        if let Some(source) = model_source.as_ref() {
-            chat.verify_connection(source)?;
-        }
-        conversation_goal = Some(context);
+        chat.verify_connection(source)?;
+        conversation_goal = Some(context(chat, source)?);
         let (task_id, turn_id) = chat.begin_submission(&goal)?;
         if let Some(source) = model_source.as_ref() {
             on_admission(chat, source);
@@ -509,7 +510,7 @@ where
         TaskTurnOptions {
             task_id,
             goal: &goal,
-            conversation_goal,
+            conversation_goal: conversation_goal.as_deref(),
             max_actions,
             verified,
             verify_files: &verify_files,

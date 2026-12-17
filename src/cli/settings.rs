@@ -32,8 +32,7 @@ pub(super) use private_files::write_private_file;
 pub(super) use private_files::{
     create_private_directory, ensure_private_permissions_with_source, open_private_file,
     persist_private_file, persist_private_file_with, remove_file_if_present,
-    set_private_directory_permissions,
-    SettingsFileRemovalError,
+    set_private_directory_permissions, SettingsFileRemovalError,
 };
 use private_files::{sync_parent_directory, write_private_file_with_outcome};
 

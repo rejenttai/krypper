@@ -202,11 +202,12 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         _prompt: &str,
+        _kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        Err(ModelError::InvalidToolCall("title generation unavailable"))
+        Err(ModelError::InvalidToolCall("metadata generation unavailable"))
     }
 
     fn supports_text_deltas(&self) -> bool {
@@ -260,11 +261,12 @@ impl ProviderDecisionSource for OllamaDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         prompt: &str,
+        kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.prepare_title_request(prompt)
+        self.prepare_metadata_request(prompt, kind)
     }
 
     fn supports_final_token_usage(&self) -> bool {
@@ -287,11 +289,12 @@ impl ProviderDecisionSource for GeminiDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         prompt: &str,
+        kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.prepare_title_request(prompt)
+        self.prepare_metadata_request(prompt, kind)
     }
 }
 impl ProviderDecisionSource for ResponsesDecisionSource {
@@ -301,11 +304,12 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         prompt: &str,
+        kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.prepare_title_request(prompt)
+        self.prepare_metadata_request(prompt, kind)
     }
 
     fn supports_final_token_usage(&self) -> bool {
@@ -349,11 +353,12 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         prompt: &str,
+        kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.prepare_title_request(prompt)
+        self.prepare_metadata_request(prompt, kind)
     }
 
     fn supports_text_deltas(&self) -> bool {
@@ -386,11 +391,12 @@ impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
     }
 
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(
+    fn prepare_metadata(
         &self,
         prompt: &str,
+        kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.prepare_title_request(prompt)
+        self.prepare_metadata_request(prompt, kind)
     }
 
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
@@ -590,7 +596,21 @@ impl ModelDecisionSource {
         &self,
         prompt: &str,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
-        self.source.prepare_thread_title(prompt)
+        self.source
+            .prepare_metadata(prompt, super::thread_title::MetadataKind::Title)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn summarize_chat(
+        &self,
+        prompt: &str,
+        max_bytes: usize,
+    ) -> Result<String, ModelError> {
+        let request = self.source.prepare_metadata(
+            prompt,
+            super::thread_title::MetadataKind::Compaction { max_bytes },
+        )?;
+        request()
     }
 
     pub(crate) fn nvidia_setup_probe(

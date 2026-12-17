@@ -536,12 +536,7 @@ impl io::Write for CheckpointOutput {
         }
         let needed = self.bytes.len() + chunk.len();
         if needed > self.bytes.capacity() {
-            let next_capacity = needed.max(
-                self.bytes
-                    .capacity()
-                    .saturating_mul(2)
-                    .min(self.limit),
-            );
+            let next_capacity = needed.max(self.bytes.capacity().saturating_mul(2).min(self.limit));
             self.bytes.reserve_exact(next_capacity - self.bytes.len());
         }
         self.bytes.extend_from_slice(chunk);
@@ -818,7 +813,10 @@ fn write_chat_record(writer: &mut impl io::Write, value: &impl Serialize) -> io:
     let mut output = CheckpointOutput::new(MAX_CHAT_RECORD_BYTES);
     serde_json::to_writer(&mut output, value).map_err(|_| {
         if output.exceeded_limit {
-            io::Error::new(io::ErrorKind::InvalidData, "private chat record exceeds 16 MiB")
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private chat record exceeds 16 MiB",
+            )
         } else {
             invalid_chat_record()
         }

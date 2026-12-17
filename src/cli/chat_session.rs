@@ -99,6 +99,11 @@ impl ChatSession {
     }
 
     #[cfg(feature = "tui")]
+    pub(super) fn compaction_path(&self) -> PathBuf {
+        self.path.with_extension("summary")
+    }
+
+    #[cfg(feature = "tui")]
     pub(super) fn has_first_submission(&self) -> bool {
         self.session.list_tasks()[0].state() != TaskState::Pending
     }
@@ -453,9 +458,9 @@ fn title_from_first_message(message: &str) -> String {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    use crate::task_lifecycle::TurnOutcome;
     #[cfg(feature = "tui")]
     use crate::task_lifecycle::MAX_TASK_SESSION_CHECKPOINT_BYTES;
-    use crate::task_lifecycle::TurnOutcome;
     use crate::test_support::TempDir;
 
     fn finish(chat: &mut ChatSession, task_id: Uuid, turn_id: Uuid) {
@@ -672,7 +677,9 @@ mod tests {
         assert!(chat.session().export_checkpoint().is_err());
         chat.save().unwrap();
         let thread_id = chat.thread_id();
-        assert!(std::fs::metadata(&chat.path).unwrap().len() > MAX_TASK_SESSION_CHECKPOINT_BYTES as u64);
+        assert!(
+            std::fs::metadata(&chat.path).unwrap().len() > MAX_TASK_SESSION_CHECKPOINT_BYTES as u64
+        );
         drop(chat);
         let mut chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
         let epoch = chat.session().history_epoch();
