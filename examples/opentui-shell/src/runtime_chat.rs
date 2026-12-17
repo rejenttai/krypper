@@ -165,16 +165,33 @@ impl Projection {
     }
 }
 
+// Compact decimal presentation only; never combine or reclassify counts.
+fn compact_token_count(count: u64) -> String {
+    let (unit, suffix, decimals) = match count {
+        0..=999 => return count.to_string(),
+        1_000..=9_999 => (1_000, 'k', 2),
+        10_000..=99_999 => (1_000, 'k', 1),
+        100_000..=999_999 => return format!("{}k", count / 1_000),
+        1_000_000..=9_999_999 => (1_000_000, 'm', 2),
+        _ => (1_000_000, 'm', 1),
+    };
+    format!("{:.decimals$}{suffix}", count as f64 / f64::from(unit))
+}
+
 fn provider_token_label(
     total: Option<u64>,
     input: Option<u64>,
     output: Option<u64>,
 ) -> Option<String> {
     let count = match (total, input, output) {
-        (Some(total), _, _) => format!("{total} tokens"),
-        (None, Some(input), Some(output)) => format!("{input} in · {output} out"),
-        (None, Some(input), None) => format!("{input} input tokens"),
-        (None, None, Some(output)) => format!("{output} output tokens"),
+        (Some(total), _, _) => format!("{} tokens", compact_token_count(total)),
+        (None, Some(input), Some(output)) => format!(
+            "{} in · {} out",
+            compact_token_count(input),
+            compact_token_count(output)
+        ),
+        (None, Some(input), None) => format!("{} input tokens", compact_token_count(input)),
+        (None, None, Some(output)) => format!("{} output tokens", compact_token_count(output)),
         (None, None, None) => return None,
     };
     Some(format!("{count} · last decision"))
@@ -1167,6 +1184,29 @@ mod tests {
         assert_eq!(row(&final_frame, "     Response body"), y);
         assert_eq!(row(&final_frame, "     Worked for 0.6s"), y + 2);
         assert_eq!(final_frame.matches("Worked for").count(), 1);
+    }
+
+    #[test]
+    fn compact_counts_follow_reference_ranges_without_changing_scope() {
+        for (count, expected) in [
+            (999, "999"),
+            (1_000, "1.00k"),
+            (1_234, "1.23k"),
+            (12_345, "12.3k"),
+            (128_900, "128k"),
+            (1_234_567, "1.23m"),
+            (12_345_678, "12.3m"),
+        ] {
+            assert_eq!(compact_token_count(count), expected);
+        }
+        assert_eq!(
+            provider_token_label(None, Some(12_345), Some(999)).as_deref(),
+            Some("12.3k in · 999 out · last decision")
+        );
+        assert_eq!(
+            provider_token_label(Some(128_900), Some(12_345), None).as_deref(),
+            Some("128k tokens · last decision")
+        );
     }
 
     #[test]
