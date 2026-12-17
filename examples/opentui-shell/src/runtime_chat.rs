@@ -3,7 +3,7 @@
 //! This is not multi-turn model memory, raw provider preview or a second loop.
 
 use crate::{
-    provider_menu::{MenuAction, ProviderMenu},
+    provider_menu::{FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu},
     streaming_presentation::AssistantMessage,
     Shell,
 };
@@ -187,6 +187,7 @@ pub(crate) struct Chat {
     shell: Shell,
     host: Host,
     menu: ProviderMenu,
+    follow_up: FollowUpBehavior,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -199,6 +200,7 @@ impl Chat {
             shell,
             host,
             menu,
+            follow_up: FollowUpBehavior::default(),
             running: None,
             timer: None,
             invocations: 0,
@@ -228,6 +230,10 @@ impl Chat {
                         MenuAction::Close => chat.close_menu(cx.app()),
                         MenuAction::Select(route) => {
                             chat.host.route = Some(route);
+                            chat.close_menu(cx.app());
+                        }
+                        MenuAction::SetFollowUp(behavior) => {
+                            chat.follow_up = behavior;
                             chat.close_menu(cx.app());
                         }
                     }
@@ -267,10 +273,10 @@ impl Chat {
 
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · /connect · /models".to_owned(),
+            || "Manual model required · /connect · /models · /settings".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · /models",
+                    "{} · {} · Ask / read-only · /models · /settings",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )
@@ -296,6 +302,17 @@ impl Chat {
             "/connect" => {
                 chat.shell.draft.set_text("");
                 chat.menu.open_providers(app);
+                return;
+            }
+            "/settings" => {
+                chat.shell.draft.set_text("");
+                let behavior = chat.follow_up;
+                // Enable each option only when the merged host implements it.
+                chat.menu.open_settings(
+                    app,
+                    behavior,
+                    FollowUpCapabilities::default(),
+                );
                 return;
             }
             "/model" | "/models" => {

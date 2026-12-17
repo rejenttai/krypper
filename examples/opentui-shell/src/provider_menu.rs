@@ -19,11 +19,45 @@ const DIALOG_WIDTH: u16 = 60;
 const DIALOG_INSET: u16 = 3;
 use std::rc::Rc;
 
+/// How Enter handles a follow-up while an invocation is active.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FollowUpBehavior {
+    Steering,
+    #[default]
+    Queue,
+}
+
+impl FollowUpBehavior {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Steering => "Steering",
+            Self::Queue => "Queue",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FollowUpCapabilities {
+    pub(crate) steering: bool,
+    pub(crate) queue: bool,
+}
+
+impl FollowUpCapabilities {
+    fn supports(self, behavior: FollowUpBehavior) -> bool {
+        match behavior {
+            FollowUpBehavior::Steering => self.steering,
+            FollowUpBehavior::Queue => self.queue,
+        }
+    }
+}
+
 #[derive(Clone)]
 enum Target {
     Provider(String),
     Model(SessionModelRoute),
     Connect,
+    FollowUpSettings,
+    FollowUp(FollowUpBehavior),
 }
 
 #[derive(Clone)]
@@ -191,6 +225,7 @@ pub(crate) enum MenuAction {
     Stay,
     Close,
     Select(SessionModelRoute),
+    SetFollowUp(FollowUpBehavior),
 }
 
 pub(crate) struct ProviderMenu {
@@ -203,6 +238,8 @@ pub(crate) struct ProviderMenu {
     details: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
+    follow_up: FollowUpBehavior,
+    follow_up_capabilities: FollowUpCapabilities,
 }
 
 impl ProviderMenu {
@@ -257,6 +294,8 @@ impl ProviderMenu {
             details,
             browser,
             page: Page::Closed,
+            follow_up: FollowUpBehavior::default(),
+            follow_up_capabilities: FollowUpCapabilities::default(),
         }
     }
 
@@ -339,6 +378,60 @@ impl ProviderMenu {
         );
     }
 
+    pub(crate) fn open_settings(
+        &mut self,
+        app: &App,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+    ) {
+        self.follow_up = behavior;
+        self.follow_up_capabilities = capabilities;
+        let description = if capabilities.supports(behavior) {
+            format!("Current: {}", behavior.label())
+        } else {
+            "Pending runtime integration".to_owned()
+        };
+        self.show_rows(
+            app,
+            "Settings · Enter to choose · Esc close",
+            vec![Row {
+                label: "Follow-up behavior".into(),
+                description,
+                category: "Interaction".into(),
+                target: Target::FollowUpSettings,
+            }],
+        );
+    }
+
+    fn open_follow_up(&mut self, app: &App) {
+        let rows = [FollowUpBehavior::Steering, FollowUpBehavior::Queue]
+            .into_iter()
+            .map(|behavior| {
+                let available = self.follow_up_capabilities.supports(behavior);
+                let selected = available && self.follow_up == behavior;
+                let description = if !available {
+                    "Unavailable in this runtime"
+                } else {
+                    match behavior {
+                        FollowUpBehavior::Steering => "Redirect the current turn",
+                        FollowUpBehavior::Queue => "Send after the current turn",
+                    }
+                };
+                Row {
+                    label: if selected {
+                        format!("{} ✓", behavior.label())
+                    } else {
+                        behavior.label().to_owned()
+                    },
+                    description: description.into(),
+                    category: "Follow-up behavior".into(),
+                    target: Target::FollowUp(behavior),
+                }
+            })
+            .collect();
+        self.show_rows(app, "Follow-up behavior · Enter to choose · Esc close", rows);
+    }
+
     pub(crate) fn open_providers(&mut self, app: &App) {
         let Ok(directory) = browse() else {
             self.info(app, "Provider catalog unavailable.");
@@ -410,6 +503,13 @@ impl ProviderMenu {
                 };
                 match target {
                     Some(Target::Connect) => self.open_providers(app),
+                    Some(Target::FollowUpSettings) => self.open_follow_up(app),
+                    Some(Target::FollowUp(behavior)) => {
+                        if self.follow_up_capabilities.supports(behavior) {
+                            return MenuAction::SetFollowUp(behavior);
+                        }
+                        self.heading.set_text("Unavailable in this runtime · Esc close");
+                    }
                     Some(Target::Provider(id)) => self.select_provider(app, &id),
                     Some(Target::Model(route)) => {
                         // Recheck the exact configured route, not just its label.
@@ -655,6 +755,32 @@ mod tests {
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
         assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn follow_up_settings_reuse_dialog_and_require_runtime_support() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("retained draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_settings(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities {
+                steering: false,
+                queue: true,
+            },
+        );
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        menu.move_selection(&app, true);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetFollowUp(FollowUpBehavior::Queue)
+        ));
+        menu.close(&app);
+        assert_eq!(shell.draft.text(), "retained draft");
+        assert!(shell.draft.is_focused());
     }
 
     #[test]
