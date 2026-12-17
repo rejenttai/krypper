@@ -197,7 +197,7 @@ impl ProviderProfileSource {
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, _prompt: &str) -> Result<String, ModelError> {
+    fn prepare_thread_title(&self, _prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
         Err(ModelError::InvalidToolCall("title generation unavailable"))
     }
 
@@ -247,8 +247,8 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
 
 impl ProviderDecisionSource for OllamaDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.request_thread_title(prompt)
+    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_title_request(prompt)
     }
 
     fn supports_final_token_usage(&self) -> bool {
@@ -266,14 +266,14 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 
 impl ProviderDecisionSource for GeminiDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.request_thread_title(prompt)
+    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_title_request(prompt)
     }
 }
 impl ProviderDecisionSource for ResponsesDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.request_thread_title(prompt)
+    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_title_request(prompt)
     }
 
     fn supports_final_token_usage(&self) -> bool {
@@ -309,8 +309,8 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.request_thread_title(prompt)
+    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_title_request(prompt)
     }
 
     fn supports_text_deltas(&self) -> bool {
@@ -338,8 +338,8 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
     #[cfg(feature = "tui")]
-    fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.request_thread_title(prompt)
+    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_title_request(prompt)
     }
 
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
@@ -530,8 +530,11 @@ pub(crate) struct ModelDecisionSource {
 
 impl ModelDecisionSource {
     #[cfg(feature = "tui")]
-    pub(crate) fn generate_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
-        self.source.generate_thread_title(prompt)
+    pub(crate) fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.source.prepare_thread_title(prompt)
     }
 
     pub(crate) fn nvidia_setup_probe(

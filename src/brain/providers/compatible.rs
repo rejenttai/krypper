@@ -630,35 +630,39 @@ pub struct OpenAiCompatibleDecisionSource {
 
 impl OpenAiCompatibleDecisionSource {
     #[cfg(feature = "tui")]
-    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+    pub(super) fn prepare_title_request(
+        &self,
+        prompt: &str,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
         use crate::brain::thread_title::{parse, request, Protocol};
 
         let body = request(Protocol::Chat, &self.core.model, prompt)?;
-        let response = match self.provider {
-            Some(provider) => {
-                let headers = self
-                    .extra_headers
-                    .iter()
-                    .map(|(name, value)| (name.as_str(), value.as_str()))
-                    .collect::<Vec<_>>();
-                post_hosted_with_headers(
-                    &self.core.agent,
-                    ModelProvider::OpenAiCompatible(provider),
-                    &self.core.endpoint,
-                    &self.core.api_key,
-                    None,
-                    &headers,
-                    &body,
-                )?
-            }
-            None => post_profile_with_bearer(
-                &self.core.agent,
-                &self.core.endpoint,
-                &self.core.api_key,
-                &body,
-            )?,
-        };
-        parse(Protocol::Chat, &response)
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let provider = self.provider;
+        let headers = self.extra_headers.clone();
+        Ok(Box::new(move || {
+            let response = match provider {
+                Some(provider) => {
+                    let headers = headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect::<Vec<_>>();
+                    post_hosted_with_headers(
+                        &agent,
+                        ModelProvider::OpenAiCompatible(provider),
+                        &endpoint,
+                        &api_key,
+                        None,
+                        &headers,
+                        &body,
+                    )?
+                }
+                None => post_profile_with_bearer(&agent, &endpoint, &api_key, &body)?,
+            };
+            parse(Protocol::Chat, &response)
+        }))
     }
 
     pub(crate) fn new(

@@ -51,20 +51,37 @@ fn map_anthropic_assembly_error(error: super::streaming::AnthropicAssemblyError)
 
 impl AnthropicDecisionSource {
     #[cfg(feature = "tui")]
-    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+    pub(super) fn prepare_title_request(
+        &self,
+        prompt: &str,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
         use crate::brain::thread_title::{parse, request, Protocol};
 
         let body = request(Protocol::Anthropic, &self.core.model, prompt)?;
-        let response = post_hosted_with_headers(
-            &self.core.agent,
-            ModelProvider::Anthropic,
-            &self.core.endpoint,
-            &self.core.api_key,
-            Some(ANTHROPIC_API_VERSION),
-            &self.workspace_headers(),
-            &body,
-        )?;
-        parse(Protocol::Anthropic, &response)
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let headers = self
+            .workspace_headers()
+            .into_iter()
+            .map(|(name, value)| (name, value.to_owned()))
+            .collect::<Vec<_>>();
+        Ok(Box::new(move || {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect::<Vec<_>>();
+            let response = post_hosted_with_headers(
+                &agent,
+                ModelProvider::Anthropic,
+                &endpoint,
+                &api_key,
+                Some(ANTHROPIC_API_VERSION),
+                &headers,
+                &body,
+            )?;
+            parse(Protocol::Anthropic, &response)
+        }))
     }
 
     pub(crate) fn new(model: impl Into<String>, api_key: String, action_budget: usize) -> Self {

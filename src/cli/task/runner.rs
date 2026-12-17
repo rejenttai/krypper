@@ -264,7 +264,12 @@ where
     let mut owned_session;
     let mut conversation_goal = None;
     let retained = host.retained_chat;
-    let (session, task_id, turn_id, goal, history_start) = if let Some((chat, context)) = retained {
+    let (session, task_id, turn_id, goal, history_start) = if let Some(retained) = retained {
+        let super::RetainedChat {
+            chat,
+            context,
+            on_admission,
+        } = retained;
         if early_task_session.is_some()
             || host.pinned_session.is_some()
             || workspace.is_some()
@@ -277,6 +282,9 @@ where
         };
         conversation_goal = Some(context);
         let (task_id, turn_id) = chat.begin_submission(&goal)?;
+        if let Some(source) = model_source.as_ref() {
+            on_admission(chat, source);
+        }
         (chat.session_mut(), task_id, turn_id, goal, None)
     } else {
         let prepared = match (early_task_session, host.pinned_session) {

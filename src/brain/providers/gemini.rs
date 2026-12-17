@@ -34,19 +34,21 @@ pub struct GeminiDecisionSource {
 
 impl GeminiDecisionSource {
     #[cfg(feature = "tui")]
-    pub(super) fn request_thread_title(&self, prompt: &str) -> Result<String, ModelError> {
+    pub(super) fn prepare_title_request(
+        &self,
+        prompt: &str,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
         use crate::brain::thread_title::{parse, request, Protocol};
 
         let body = request(Protocol::Gemini, &self.core.model, prompt)?;
-        let response = post_hosted(
-            &self.core.agent,
-            ModelProvider::Gemini,
-            &self.core.endpoint,
-            &self.core.api_key,
-            None,
-            &body,
-        )?;
-        parse(Protocol::Gemini, &response)
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let provider = ModelProvider::Gemini;
+        Ok(Box::new(move || {
+            let response = post_hosted(&agent, provider, &endpoint, &api_key, None, &body)?;
+            parse(Protocol::Gemini, &response)
+        }))
     }
 
     pub(crate) fn new(

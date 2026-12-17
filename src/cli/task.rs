@@ -136,11 +136,19 @@ impl std::error::Error for FrontendDeliveryFailure {
     }
 }
 
+type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + 'a;
+
+struct RetainedChat<'a> {
+    chat: &'a mut super::ChatSession,
+    context: &'a str,
+    on_admission: &'a OnChatAdmission<'a>,
+}
+
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     pinned_session: Option<TaskSession>,
-    retained_chat: Option<(&'a mut super::ChatSession, &'a str)>,
+    retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
     on_answer: Option<&'a DeliverAnswer<'a>>,
@@ -238,6 +246,7 @@ pub(super) fn run_pinned_frontend_task_in_chat(
     output: &mut dyn Write,
     chat: &mut super::ChatSession,
     conversation_goal: &str,
+    on_admission: &OnChatAdmission<'_>,
     bind_cancellation: &BindCancellation<'_>,
     on_answer: &DeliverAnswer<'_>,
 ) -> io::Result<i32> {
@@ -251,7 +260,11 @@ pub(super) fn run_pinned_frontend_task_in_chat(
             use_config: true,
             workspace_reads_only: true,
             pinned_session: None,
-            retained_chat: Some((chat, conversation_goal)),
+            retained_chat: Some(RetainedChat {
+                chat,
+                context: conversation_goal,
+                on_admission,
+            }),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),

@@ -329,11 +329,17 @@ pub fn run_chat_session_message_events(
     let args = session_turn_arguments(route, goal);
     let mut sink = FrontendFrameSink::new(deliver);
     let answer = std::cell::RefCell::new(None);
+    let title = std::cell::RefCell::new(None);
     let execution = super::task::run_pinned_frontend_task_in_chat(
         &args,
         &mut sink,
         chat,
         &context.goal,
+        &|admitted, source| {
+            if first_submission && !cancellation.requested() {
+                *title.borrow_mut() = Some(super::ThreadTitleJob::start(admitted, source));
+            }
+        },
         &|flag| cancellation.bind(flag),
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
@@ -342,7 +348,8 @@ pub fn run_chat_session_message_events(
     let turn = match complete_frontend_result(execution, answer.into_inner()) {
         Ok(turn) => turn,
         Err(cause) => {
-            if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission) {
+            if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission)
+            {
                 return Err(io::Error::new(
                     cause.kind(),
                     format!("{cause}; chat recovery failed: {}", recovery.kind()),
@@ -357,15 +364,11 @@ pub fn run_chat_session_message_events(
     } else {
         chat.save().err()
     };
-    let (title_job, title_error) = if first_submission
-        && chat.has_first_submission()
-        && save_error.is_none()
-        && turn.exit_code == 0
-        && !cancellation.requested()
-    {
-        match super::ThreadTitleJob::start(chat, route) {
-            Ok(job) => (Some(job), None),
-            Err(error) => (None, Some(error)),
+    let (title_job, title_error) = if save_error.is_none() && !cancellation.requested() {
+        match title.into_inner() {
+            Some(Ok(job)) => (Some(job), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
         }
     } else {
         (None, None)

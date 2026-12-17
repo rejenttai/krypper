@@ -69,22 +69,29 @@ impl ChatSession {
             .unwrap_or_else(|| session_title(&self.session))
     }
 
+    /// Save a manual title. A pending generated result cannot overwrite it.
+    pub fn rename(&mut self, title: &str) -> io::Result<()> {
+        let title = title.trim();
+        validate_title(title)?;
+        persist_private_file(
+            &self.path.with_extension("title"),
+            title.as_bytes(),
+            "thread title",
+        )
+        .map_err(io::Error::other)
+    }
+
     /// Apply only a result belonging to this exact thread and first task.
     /// A completed title is never overwritten by a late duplicate.
     #[cfg(feature = "tui")]
-    pub fn apply_generated_title(&self, result: super::GeneratedThreadTitle) -> io::Result<bool> {
+    pub fn apply_generated_title(&mut self, result: super::GeneratedThreadTitle) -> io::Result<bool> {
         if result.thread_id != self.thread_id()
             || self.session.list_tasks()[0].id() != result.first_task_id
             || saved_title(&self.path)?.is_some()
         {
             return Ok(false);
         }
-        persist_private_file(
-            &self.path.with_extension("title"),
-            result.title.as_bytes(),
-            "thread title",
-        )
-        .map_err(io::Error::other)?;
+        self.rename(&result.title)?;
         Ok(true)
     }
 
@@ -205,7 +212,8 @@ impl ChatSession {
                         .map_err(io::Error::other)?;
                 }
             }
-            task.transition(TaskState::Failed).map_err(io::Error::other)?;
+            task.transition(TaskState::Failed)
+                .map_err(io::Error::other)?;
         }
         self.save()
     }
@@ -334,15 +342,20 @@ fn saved_title(path: &Path) -> io::Result<Option<String>> {
         .map_err(io::Error::other)?;
     let mut title = String::new();
     file.take(1025).read_to_string(&mut title)?;
-    if title.is_empty()
+    validate_title(&title)?;
+    Ok(Some(title))
+}
+
+fn validate_title(title: &str) -> io::Result<()> {
+    if title.trim().is_empty()
         || title.chars().count() > 36
         || title.chars().any(|ch| {
             ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
     {
-        return Err(io::Error::other("invalid stored thread title"));
+        return Err(io::Error::other("invalid thread title"));
     }
-    Ok(Some(title))
+    Ok(())
 }
 
 fn session_title(session: &TaskSession) -> String {
@@ -480,6 +493,31 @@ mod tests {
         let (next, _) = chat.begin_submission("Try another read").unwrap();
         assert_ne!(next, task);
         assert_eq!(chat.thread_id(), id);
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn manual_title_fences_generated_results_and_survives_resume() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("Original topic").unwrap();
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        chat.rename("My chosen title").unwrap();
+        assert!(!chat
+            .apply_generated_title(crate::cli::GeneratedThreadTitle {
+                thread_id: id,
+                first_task_id: task,
+                title: "Late automatic title".into(),
+            })
+            .unwrap());
+        assert!(chat.rename("bad\nname").is_err());
+        drop(chat);
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.title(), "My chosen title");
     }
 
     #[test]

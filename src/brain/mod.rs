@@ -21,6 +21,8 @@ mod reflection;
 mod request;
 #[cfg(feature = "tui")]
 mod thread_title;
+#[cfg(feature = "tui")]
+pub(crate) use thread_title::PreparedTitleRequest;
 mod tool_set;
 mod tools_schema;
 

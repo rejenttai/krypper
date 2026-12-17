@@ -124,3 +124,15 @@ saved history remains intact and the host reports that a larger-context
 model is needed. This is a conservative recovery path, not semantic
 compaction. Focused tests cover rejection, larger-budget recovery and
 resuming after a failed admission.
+
+## Admission-bound title requests
+
+The first admitted message starts the optional title worker with a prepared
+request from the actual resolved provider adapter. The worker does not reload
+credentials or profiles, does not consume a task decision, and never writes
+session files. Its result remains tied to the originating thread and first
+task. A manual title stored by the owning host takes precedence over a late
+automatic title. Dropping a title job fences its output; it does not guarantee
+interruption of an already blocking HTTP request. The host retains the
+first-message fallback if the request fails. Native UI polling and rename
+commands still require integration.
