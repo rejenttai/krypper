@@ -5,12 +5,12 @@
 #[allow(dead_code)]
 mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
-#[allow(dead_code)]
-mod working_status;
 #[cfg(feature = "runtime-host")]
 mod provider_menu;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
+#[allow(dead_code)]
+mod working_status;
 
 use opentui::prelude::*;
 #[cfg(feature = "runtime-host")]
@@ -110,23 +110,27 @@ impl Shell {
     #[cfg(feature = "runtime-host")]
     fn set_slash_rows(&self, app: &App, rows: u16) {
         self.slash_rows.set(rows);
-        self.layout_slash();
+        self.layout_slash(app.size().1);
         if rows > 0 {
             let shell = self.clone();
-            app.defer(move |_cx| shell.layout_slash());
+            app.defer(move |cx| shell.layout_slash(cx.app().size().1));
         }
     }
 
     #[cfg(feature = "runtime-host")]
-    fn layout_slash(&self) {
+    fn layout_slash(&self, terminal_rows: u16) {
         let anchor = self.composer.rect();
         let parent = self.root.rect();
         let left = (anchor.screen_x - parent.screen_x).max(0.0) as u16;
         let bottom = (anchor.screen_y - parent.screen_y).max(0.0) as u16;
         let width = anchor.width.max(0.0) as u16;
         let height = self.slash_rows.get().min(10).min(bottom);
-        let geometry = (height > 0 && width > 0)
-            .then_some((left, bottom.saturating_sub(height), width, height));
+        let geometry = (height > 0 && width > 0 && bottom < terminal_rows).then_some((
+            left,
+            bottom.saturating_sub(height),
+            width,
+            height,
+        ));
         if self.slash_geometry.replace(geometry) == geometry {
             return;
         }
@@ -146,8 +150,8 @@ impl Shell {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
         // terminals; normal and compact screens use their standard insets.
-        let horizontal = (if compact { 1 } else { OUTER_HORIZONTAL })
-            .min(cols.saturating_sub(5) / 2);
+        let horizontal =
+            (if compact { 1 } else { OUTER_HORIZONTAL }).min(cols.saturating_sub(5) / 2);
         let vertical = if compact { 0 } else { OUTER_VERTICAL };
         self.root.padding_x(horizontal).padding_y(vertical);
         let cols = cols.saturating_sub(horizontal * 2);
@@ -176,8 +180,11 @@ impl Shell {
         let available = rows.saturating_sub(reserved);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
-        self.draft
-            .max_height(available.saturating_sub(history_rows).clamp(1, MAX_DRAFT_ROWS));
+        self.draft.max_height(
+            available
+                .saturating_sub(history_rows)
+                .clamp(1, MAX_DRAFT_ROWS),
+        );
         self.transcript.visible(history_rows != 0);
     }
 }
@@ -223,9 +230,7 @@ fn workspace_label(path: &Path, home: Option<&Path>) -> String {
     display_workspace_path(path, home)
         .chars()
         .map(|ch| {
-            if ch.is_control()
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            {
+            if ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
                 '�'
             } else {
                 ch
@@ -306,7 +311,9 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let workspace = std::env::current_dir()?;
-    let runtime_requested = std::env::args_os().skip(1).any(|arg| arg == "--runtime-chat");
+    let runtime_requested = std::env::args_os()
+        .skip(1)
+        .any(|arg| arg == "--runtime-chat");
     #[cfg(not(feature = "runtime-host"))]
     if runtime_requested {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "build with runtime-host").into());
@@ -465,8 +472,14 @@ mod tests {
         assert_eq!(composer.width, header.width);
         assert!(history.height > 0.0);
         assert_eq!(history.screen_y, header.screen_y + 2.0);
-        assert_eq!(history.screen_y + f64::from(history.height), composer.screen_y);
-        assert_eq!(composer.screen_y + f64::from(composer.height) + 1.0, footer.screen_y);
+        assert_eq!(
+            history.screen_y + f64::from(history.height),
+            composer.screen_y
+        );
+        assert_eq!(
+            composer.screen_y + f64::from(composer.height) + 1.0,
+            footer.screen_y
+        );
         assert_eq!(footer.screen_y, 22.0);
 
         app.resize(36, 12);
@@ -504,7 +517,9 @@ mod tests {
         // Fixture data exists only in this test. The production shell has
         // no conversation until a real runtime is connected.
         for index in 0..80 {
-            shell.transcript.add(&Text::new(&app, format!("test row {index}")).height(1));
+            shell
+                .transcript
+                .add(&Text::new(&app, format!("test row {index}")).height(1));
         }
         app.render();
         let bottom = shell.transcript.scroll_position().1;
@@ -513,7 +528,9 @@ mod tests {
         shell.transcript.scroll_to(0.0, 0.0);
         app.render();
         assert_eq!(shell.transcript.scroll_position().1, 0.0);
-        shell.transcript.add(&Text::new(&app, "test appended row").height(1));
+        shell
+            .transcript
+            .add(&Text::new(&app, "test appended row").height(1));
         app.render();
         assert_eq!(shell.transcript.scroll_position().1, 0.0);
         assert_eq!(shell.composer.rect().screen_y, composer_y);
@@ -536,7 +553,10 @@ mod tests {
         assert!(shell.transcript.rect().height >= 1.0);
         assert_eq!(shell.draft.text(), text);
         assert_eq!(shell.prompt.rect().screen_y, shell.draft.rect().screen_y);
-        assert_eq!(shell.draft.rect().screen_x, shell.prompt.rect().screen_x + 2.0);
+        assert_eq!(
+            shell.draft.rect().screen_x,
+            shell.prompt.rect().screen_x + 2.0
+        );
         shell.draft.perform(EditorAction::SelectAll);
         shell.draft.perform(EditorAction::Backspace);
         app.render();
@@ -623,7 +643,10 @@ mod tests {
             workspace_label(Path::new("/work/team\\notes/repo"), None),
             "/w/team\\notes/repo"
         );
-        assert_eq!(workspace_label(Path::new("/opt/rejentt"), None), "/opt/rejentt");
+        assert_eq!(
+            workspace_label(Path::new("/opt/rejentt"), None),
+            "/opt/rejentt"
+        );
     }
 
     #[cfg(windows)]

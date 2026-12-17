@@ -4,8 +4,7 @@
 
 use crate::{
     provider_menu::{
-        slash_query, Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu,
-        SlashMenu,
+        Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu, SlashMenu,
     },
     streaming_presentation::AssistantMessage,
     Shell,
@@ -123,9 +122,11 @@ impl Projection {
                 self.last_activity = activity_label(kind.clone());
                 true
             }
-            StreamEvent::TaskOutcome { task_id, turn_id, outcome }
-                if self.task.as_ref() == Some(task_id) =>
-            {
+            StreamEvent::TaskOutcome {
+                task_id,
+                turn_id,
+                outcome,
+            } if self.task.as_ref() == Some(task_id) => {
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
@@ -137,7 +138,9 @@ impl Projection {
                 if self.task.as_deref() != Some(usage.task_id)
                     || self.turn.as_deref() != Some(usage.turn_id)
                     || usage.attempt != 1
-                    || self.last_decision.is_some_and(|last| usage.decision <= last)
+                    || self
+                        .last_decision
+                        .is_some_and(|last| usage.decision <= last)
                 {
                     return false;
                 }
@@ -232,10 +235,16 @@ impl Chat {
             }
         });
         let weak = Rc::downgrade(&state);
+        state.borrow().menu.on_escape(move |app| {
+            if let Some(state) = weak.upgrade() {
+                state.borrow_mut().back_or_close_menu(app);
+            }
+        });
+        let weak = Rc::downgrade(&state);
         state.borrow().slash.on_activate(move |app| {
             if let Some(state) = weak.upgrade() {
                 let mut chat = state.borrow_mut();
-                if chat.slash.is_open() && !chat.menu.is_open() {
+                if chat.slash.is_visible(app) && !chat.menu.is_open() {
                     if let Some(command) = chat.slash.selected() {
                         chat.open_command(app, command);
                     }
@@ -243,10 +252,12 @@ impl Chat {
             }
         });
         let weak = Rc::downgrade(&state);
-        app.on_layout_changed(move |_cx, _width, _height| {
+        app.on_layout_changed(move |cx, _width, _height| {
             if let Some(state) = weak.upgrade() {
                 if let Ok(chat) = state.try_borrow() {
-                    chat.shell.layout_slash();
+                    chat.shell.layout_slash(cx.app().size().1);
+                    chat.menu.keep_selection_visible();
+                    chat.slash.keep_selection_visible(cx.app());
                 }
             }
         });
@@ -268,13 +279,15 @@ impl Chat {
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
+                    chat.cancel(cx.app());
                     cx.app().quit();
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    if !chat.menu.back(cx.app()) {
-                        chat.close_menu(cx.app());
-                    }
+                    chat.back_or_close_menu(cx.app());
+                } else if key.matches("tab") || key.matches("shift+tab") || key.matches("backtab") {
+                    cx.prevent_default();
+                    cx.stop_propagation();
                 } else if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -298,37 +311,49 @@ impl Chat {
                 chat.slash.close(cx.app());
                 let behavior = chat.follow_up;
                 let busy = chat.running.is_some();
-                chat.menu.open_commands(
-                    cx.app(),
-                    behavior,
-                    FollowUpCapabilities::default(),
-                    busy,
-                );
+                chat.menu
+                    .open_commands(cx.app(), behavior, FollowUpCapabilities::default(), busy);
                 return;
             }
-            if keys.borrow().slash.is_open() && keys.borrow().shell.draft.is_focused() {
+            if keys.borrow().slash.is_visible(cx.app()) && keys.borrow().shell.draft.is_focused() {
                 if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    keys.borrow().slash.move_selection(cx.app(), key.matches("down"));
+                    keys.borrow()
+                        .slash
+                        .move_selection(cx.app(), key.matches("down"));
                     return;
                 }
                 if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    keys.borrow_mut().slash.close(cx.app());
+                    let mut chat = keys.borrow_mut();
+                    chat.slash.close(cx.app());
+                    chat.cancel(cx.app());
                     return;
                 }
-                if key.matches("enter") || key.matches("tab") {
+                if key.matches("tab") {
                     cx.prevent_default();
                     cx.stop_propagation();
                     let mut chat = keys.borrow_mut();
                     if let Some(command) = chat.slash.selected() {
-                        chat.open_command(cx.app(), command);
-                    } else {
-                        chat.shell.footer.set_text("No matching command");
+                        let completed = command.slash();
+                        chat.shell.draft.set_text(completed);
+                        let busy = chat.running.is_some();
+                        chat.slash.refresh(cx.app(), completed, busy);
                     }
                     return;
+                }
+                if key.matches("enter") {
+                    let mut chat = keys.borrow_mut();
+                    if let Some(command) =
+                        Command::parse(&chat.shell.draft.text()).or_else(|| chat.slash.selected())
+                    {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.open_command(cx.app(), command);
+                        return;
+                    }
                 }
             }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
@@ -374,6 +399,12 @@ impl Chat {
         }
     }
 
+    fn back_or_close_menu(&mut self, app: &App) {
+        if self.menu.is_open() && !self.menu.back(app) {
+            self.close_menu(app);
+        }
+    }
+
     fn close_menu(&mut self, app: &App) {
         self.menu.close(app);
         if self.running.is_none() {
@@ -406,7 +437,9 @@ impl Chat {
             self.slash.close(app);
             self.shell.draft.set_text("");
         } else {
-            self.shell.footer.set_text("Command unavailable while working");
+            self.shell
+                .footer
+                .set_text("Command unavailable while working");
         }
     }
 
@@ -417,18 +450,18 @@ impl Chat {
             chat.open_command(app, command);
             return;
         }
-        if slash_query(&goal).is_some() {
-            chat.shell.footer.set_text("No matching command");
-            return;
-        }
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
-            chat.shell.footer.set_text("Task active · draft retained · Esc to interrupt");
+            chat.shell
+                .footer
+                .set_text("Task active · draft retained · Esc to interrupt");
             return;
         }
         if chat.invocations >= MAX_INVOCATIONS {
-            chat.shell.footer.set_text("Pilot history limit · restart to continue");
+            chat.shell
+                .footer
+                .set_text("Pilot history limit · restart to continue");
             return;
         }
         let Some(route) = chat.host.route.clone() else {
@@ -436,7 +469,9 @@ impl Chat {
             return;
         };
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
-            chat.shell.footer.set_text("Enter a nonempty, bounded message");
+            chat.shell
+                .footer
+                .set_text("Enter a nonempty, bounded message");
             return;
         }
         let workspace = chat.host.workspace.clone();
@@ -444,19 +479,21 @@ impl Chat {
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
         let worker_goal = goal.clone();
-        let worker = thread::Builder::new().name("opentui-host".into()).spawn(move || {
-            let result = run_tui_session_message_events(
-                &workspace,
-                &route,
-                &worker_goal,
-                &worker_control,
-                &mut |event| {
-                    tx.send(Update::Event(event))
-                        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                },
-            );
-            let _ = tx.send(Update::Finished(result));
-        });
+        let worker = thread::Builder::new()
+            .name("opentui-host".into())
+            .spawn(move || {
+                let result = run_tui_session_message_events(
+                    &workspace,
+                    &route,
+                    &worker_goal,
+                    &worker_control,
+                    &mut |event| {
+                        tx.send(Update::Event(event))
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                    },
+                );
+                let _ = tx.send(Update::Finished(result));
+            });
         let Ok(worker) = worker else {
             chat.shell.footer.set_text("Could not start task worker");
             return;
@@ -527,10 +564,14 @@ impl Chat {
                             }
                         }
                         StreamEvent::TaskActivityRecorded { .. } => {
-                            running.activity.set_text(format!(
-                                "• {} activities · {}",
-                                running.projection.activity_count, running.projection.last_activity
-                            )).visible(true);
+                            running
+                                .activity
+                                .set_text(format!(
+                                    "• {} activities · {}",
+                                    running.projection.activity_count,
+                                    running.projection.last_activity
+                                ))
+                                .visible(true);
                         }
                         StreamEvent::TaskOutcome { .. } => {
                             self.shell.status.stop(app);
@@ -539,7 +580,11 @@ impl Chat {
                         _ => {
                             if !running.cancellation.requested() {
                                 self.shell.footer.set_text(
-                                    running.projection.usage.as_deref().unwrap_or("Usage unavailable")
+                                    running
+                                        .projection
+                                        .usage
+                                        .as_deref()
+                                        .unwrap_or("Usage unavailable"),
                                 );
                             }
                         }
@@ -567,6 +612,10 @@ impl Chat {
         }
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
+        self.menu.refresh_commands(app, false);
+        if self.slash.is_open() {
+            self.slash.refresh(app, &self.shell.draft.text(), false);
+        }
         let projection = running.projection;
         let submitted = running.submitted;
         drop(running.rx);
@@ -683,7 +732,11 @@ fn reply_matches(
 ) -> bool {
     let task = reply.task_id.to_string();
     let turn = reply.turn_id.to_string();
-    if projection.task.as_ref().is_some_and(|observed| observed != &task) {
+    if projection
+        .task
+        .as_ref()
+        .is_some_and(|observed| observed != &task)
+    {
         return false;
     }
     match &projection.terminal {
@@ -706,6 +759,141 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use opentui::testing::TestApp;
+
+    fn test_chat(rows: u16) -> (TestApp, Rc<RefCell<Chat>>) {
+        let app = TestApp::new(80, rows);
+        let workspace = std::env::current_dir().unwrap();
+        let shell = Shell::mount(&app, &workspace, None);
+        let chat = Chat::install(
+            &app,
+            shell.clone(),
+            Host {
+                workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
+                route: None,
+            },
+        );
+        let resize_chat = chat.clone();
+        app.on_resize(move |_, cols, rows| {
+            shell.resize(cols, rows);
+            resize_chat.borrow().resize_menu(cols, rows);
+        });
+        app.render();
+        (app, chat)
+    }
+
+    fn idle_worker(app: &App, chat: &mut Chat) -> LocalReadCancellation {
+        let (_, rx) = mpsc::sync_channel(1);
+        let cancellation = LocalReadCancellation::default();
+        chat.running = Some(Running {
+            rx,
+            cancellation: cancellation.clone(),
+            worker: thread::spawn(|| {}),
+            activity: Text::new(app, ""),
+            submitted: None,
+            projection: Projection::default(),
+        });
+        cancellation
+    }
+
+    #[test]
+    fn modal_traps_tab_and_backtab_and_preserves_draft_on_escape() {
+        let (app, chat) = test_chat(24);
+        app.type_text("retained");
+        app.press("ctrl+p");
+        app.press("tab");
+        app.press("shift+tab");
+        app.type_text("x");
+        assert!(chat.borrow().menu.is_open());
+        assert_eq!(chat.borrow().shell.draft.text(), "retained");
+        assert!(!chat.borrow().shell.draft.is_focused());
+        app.press("esc");
+        assert!(chat.borrow().shell.draft.is_focused());
+    }
+
+    #[test]
+    fn modal_ctrl_c_and_first_busy_slash_escape_signal_cancellation() {
+        let (app, chat) = test_chat(24);
+        let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("/");
+        app.render();
+        assert!(chat.borrow().slash.is_visible(&app));
+        app.press("esc");
+        assert!(cancellation.requested());
+        assert!(!chat.borrow().slash.is_open());
+        chat.borrow_mut().finish(&app, None);
+        let cancel_on_quit = idle_worker(&app, &mut chat.borrow_mut());
+        app.press("ctrl+p");
+        app.press("ctrl+c");
+        assert!(cancel_on_quit.requested());
+    }
+
+    #[test]
+    fn unmatched_slash_submits_tab_only_completes_and_hidden_popup_does_not_navigate() {
+        let (app, chat) = test_chat(24);
+        app.type_text("/README");
+        app.render();
+        assert!(chat.borrow().slash.is_visible(&app));
+        app.press("enter");
+        assert!(chat
+            .borrow()
+            .shell
+            .footer
+            .text()
+            .contains("Manual model required"));
+        assert_eq!(chat.borrow().shell.draft.text(), "/README");
+        chat.borrow().shell.draft.set_text("");
+        app.type_text("/set");
+        app.render();
+        app.press("tab");
+        assert_eq!(chat.borrow().shell.draft.text(), "/settings");
+        assert!(!chat.borrow().menu.is_open());
+        for _ in 0..5 {
+            app.press("backspace");
+        }
+        assert_eq!(chat.borrow().shell.draft.text(), "/set");
+        app.resize(80, 1);
+        app.render();
+        assert!(chat.borrow().slash.is_open());
+        assert!(!chat.borrow().slash.is_visible(&app));
+        app.press("tab");
+        assert!(!chat.borrow().menu.is_open());
+        assert_eq!(chat.borrow().shell.draft.text(), "/set");
+    }
+
+    #[test]
+    fn resize_keeps_active_command_row_in_view() {
+        let (app, chat) = test_chat(24);
+        app.press("ctrl+p");
+        app.render();
+        app.press("down");
+        app.press("down");
+        app.resize(80, 6);
+        app.render();
+        assert!(app.text().contains("Open settings"), "{}", app.text());
+        app.press("enter");
+        assert!(chat.borrow().menu.is_open());
+        assert!(app.text().contains("Follow-up behavior"));
+    }
+
+    #[test]
+    fn active_command_lists_refresh_without_losing_the_query() {
+        let (app, chat) = test_chat(24);
+        idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("/model");
+        app.render();
+        assert_eq!(chat.borrow().slash.selected(), None);
+        chat.borrow_mut().finish(&app, None);
+        assert_eq!(chat.borrow().slash.selected(), Some(Command::Models));
+
+        idle_worker(&app, &mut chat.borrow_mut());
+        app.press("ctrl+p");
+        app.type_text("switch");
+        assert!(!app.text().contains("Switch model"));
+        chat.borrow_mut().finish(&app, None);
+        assert!(app.text().contains("Switch model"));
+    }
 
     #[test]
     fn projection_rejects_preview_foreign_and_stale_usage_and_stops_on_outcome() {
