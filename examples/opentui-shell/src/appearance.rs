@@ -6,13 +6,13 @@ pub(super) struct RejenttDark;
 
 impl RejenttDark {
     #[cfg(feature = "runtime-host")]
-    pub(super) const USER_MESSAGE: Color = Color::hex(0x292929);
+    pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
     #[cfg(feature = "runtime-host")]
     pub(super) const MENU_OVERLAY: Color = Color::rgba(0, 0, 0, 115);
 
     pub(super) const fn theme() -> Theme {
         Theme {
-            background: Color::hex(0x181818),
+            background: Color::hex(0x141414),
             surface: Color::hex(0x232323),
             foreground: Color::hex(0xe6e6e6),
             muted: Color::hex(0xa6a6a6),
