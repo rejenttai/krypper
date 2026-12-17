@@ -242,8 +242,7 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model decision progress".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged
-                            {
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),
@@ -417,8 +416,7 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model action".to_owned(),
                                 });
                             }
-                            if frontend_progress && usage_turn_announced && !usage_stream_damaged
-                            {
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
                                 let event = StreamEvent::TaskPhaseChanged {
                                     task_id: task_id.to_string(),
                                     turn_id: turn_id.to_string(),

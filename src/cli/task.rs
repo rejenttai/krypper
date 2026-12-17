@@ -121,7 +121,11 @@ pub(super) struct FrontendDeliveryFailure {
 
 impl std::fmt::Display for FrontendDeliveryFailure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "frontend event delivery failed: {}", self.cause)
+        write!(
+            f,
+            "frontend event delivery failed after task exit {}: {}",
+            self.exit_code, self.cause
+        )
     }
 }
 
