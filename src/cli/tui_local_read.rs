@@ -376,6 +376,29 @@ pub fn run_tui_work_mode_message_events(
     approval: Option<&mut TuiBuildApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
+    run_tui_work_mode_message_events_with_reasoning(
+        workspace,
+        route,
+        goal,
+        mode,
+        super::TuiReasoningTurn::default(),
+        cancellation,
+        approval,
+        deliver,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_work_mode_message_events_with_reasoning(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    mode: TuiWorkMode,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
     let approval = match (mode, approval) {
@@ -396,6 +419,7 @@ pub fn run_tui_work_mode_message_events(
         cancellation,
         true,
         Some(mode),
+        reasoning.value_for(route)?,
         approval,
     )
 }
@@ -495,6 +519,7 @@ fn run_session_message_turn(
         report_usage,
         None,
         None,
+        None,
     )
 }
 
@@ -507,6 +532,7 @@ fn run_session_message_turn_with_mode(
     cancellation: &LocalReadCancellation,
     report_usage: bool,
     mode: Option<TuiWorkMode>,
+    reasoning: Option<bool>,
     approval: Option<&mut TuiBuildApproval<'_>>,
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
@@ -553,6 +579,7 @@ fn run_session_message_turn_with_mode(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         report_usage,
+        reasoning,
         has_approval.then_some(&mut relay),
     );
     complete_frontend_result(execution, answer.into_inner())

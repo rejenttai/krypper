@@ -11,15 +11,16 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_work_mode_message_events, session_model_default, LocalReadCancellation,
-    LocalReadWorkspace, TuiMessageTurn, TuiWorkModeState,
+    run_tui_work_mode_message_events_with_reasoning, session_model_default, tui_reasoning_options,
+    LocalReadCancellation, LocalReadWorkspace, TuiMessageTurn, TuiReasoning, TuiReasoningState,
+    TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -259,6 +260,17 @@ fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> 
     Some(visible)
 }
 
+enum ReasoningReply {
+    Options(io::Result<Vec<TuiReasoning>>),
+    Selected(io::Result<(TuiReasoningState, TuiReasoning)>),
+}
+
+struct ReasoningPending {
+    route: SessionModelRoute,
+    rx: Receiver<ReasoningReply>,
+    timer: TimerId,
+}
+
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
@@ -266,6 +278,9 @@ pub(crate) struct Chat {
     slash: SlashMenu,
     follow_up: FollowUpBehavior,
     mode: TuiWorkModeState,
+    reasoning: TuiReasoningState,
+    reasoning_pending: Option<ReasoningPending>,
+    weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
     running: Option<Running>,
     timer: Option<TimerId>,
@@ -285,6 +300,9 @@ impl Chat {
             slash,
             follow_up: FollowUpBehavior::default(),
             mode: TuiWorkModeState::new(),
+            reasoning: TuiReasoningState::default(),
+            reasoning_pending: None,
+            weak_self: Weak::new(),
             approval: None,
             running: None,
             timer: None,
@@ -293,6 +311,7 @@ impl Chat {
         }));
         {
             let mut chat = state.borrow_mut();
+            chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
             chat.shell.set_work_mode(Some(mode.label()));
@@ -470,6 +489,10 @@ impl Chat {
             MenuAction::Close => self.close_menu(app),
             MenuAction::Select(route) => {
                 if self.running.is_none() {
+                    if self.host.route.as_ref() != Some(&route) {
+                        self.reasoning.clear();
+                        self.shell.set_reasoning(None);
+                    }
                     self.host.route = Some(route);
                     self.shell.set_tokens(None);
                     self.notice(app, "");
@@ -486,6 +509,12 @@ impl Chat {
                         self.idle_footer();
                     }
                 }
+            }
+            MenuAction::OpenReasoning => {
+                self.request_reasoning(app, None);
+            }
+            MenuAction::SetReasoning(choice) => {
+                self.request_reasoning(app, Some(choice));
             }
             MenuAction::ApproveBuild(allowed) => {
                 if let Some((deadline, response)) = self.approval.take() {
@@ -549,7 +578,105 @@ impl Chat {
         self.shell.resize(app.size().0, app.size().1);
     }
 
+    fn request_reasoning(&mut self, app: &App, choice: Option<TuiReasoning>) -> bool {
+        if self.running.is_some() || self.reasoning_pending.is_some() {
+            self.notice(app, "Reasoning is busy");
+            return false;
+        }
+        let Some(route) = self.host.route.clone() else {
+            self.menu
+                .reasoning_information(app, "Select a model first.");
+            return true;
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker_route = route.clone();
+        let mut reasoning = self.reasoning.clone();
+        if thread::Builder::new()
+            .name("opentui-reasoning".into())
+            .spawn(move || {
+                let reply = match choice {
+                    None => ReasoningReply::Options(tui_reasoning_options(&worker_route)),
+                    Some(choice) => {
+                        let selected = reasoning
+                            .select(&worker_route, choice)
+                            .map(|confirmed| (reasoning, confirmed));
+                        ReasoningReply::Selected(selected)
+                    }
+                };
+                let _ = tx.try_send(reply);
+            })
+            .is_err()
+        {
+            self.menu
+                .reasoning_information(app, "Could not check reasoning options.");
+            return true;
+        }
+
+        self.menu
+            .open_reasoning_wait(app, "Checking model options…");
+        let weak = self.weak_self.clone();
+        let timer = app.set_interval(TICK, move |cx| {
+            if let Some(chat) = weak.upgrade() {
+                chat.borrow_mut().drain_reasoning(cx.app());
+            }
+        });
+        self.reasoning_pending = Some(ReasoningPending { route, rx, timer });
+        true
+    }
+
+    fn drain_reasoning(&mut self, app: &App) {
+        let Some(pending) = &self.reasoning_pending else {
+            return;
+        };
+        let reply = match pending.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.reasoning_pending.take() else {
+            return;
+        };
+        app.cancel_timer(pending.timer);
+        if !self.menu.waiting_for_reasoning()
+            || self.running.is_some()
+            || self.host.route.as_ref() != Some(&pending.route)
+        {
+            return;
+        }
+        match reply {
+            Some(ReasoningReply::Options(Ok(options))) => {
+                let selected = self.reasoning.selected(&pending.route);
+                if !options.contains(&selected)
+                    || !options
+                        .iter()
+                        .any(|choice| *choice != TuiReasoning::Default)
+                {
+                    self.reasoning.clear();
+                    self.shell.set_reasoning(None);
+                }
+                self.menu
+                    .show_reasoning(app, options, self.reasoning.selected(&pending.route));
+            }
+            Some(ReasoningReply::Selected(Ok((reasoning, confirmed)))) => {
+                self.reasoning = reasoning;
+                self.shell.set_reasoning(Some(confirmed.label()));
+                self.close_menu(app);
+            }
+            _ => self
+                .menu
+                .reasoning_information(app, "Could not verify reasoning for this model."),
+        }
+    }
+
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::Reasoning {
+            if self.request_reasoning(app, None) {
+                self.slash.close(app);
+                self.shell.draft.set_text("");
+            }
+            return;
+        }
         if self.menu.open_command(
             app,
             command,
@@ -594,6 +721,7 @@ impl Chat {
         }
         let workspace = chat.host.workspace.clone();
         let mode = chat.mode.selected();
+        let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
@@ -634,11 +762,12 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_work_mode_message_events(
+                let result = run_tui_work_mode_message_events_with_reasoning(
                     &workspace,
                     &route,
                     &worker_goal,
                     mode,
+                    reasoning,
                     &worker_control,
                     Some(approve),
                     &mut |event| {
@@ -903,6 +1032,7 @@ impl Chat {
     // never access the closed native scene after terminal restoration.
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
+        self.reasoning_pending.take();
         if let Some(running) = self.running.take() {
             running.cancellation.request();
             // This executable owns a read-only host worker, not an external

@@ -129,6 +129,19 @@ where
             Err(cause) => return report_task_option_error(cause, error),
         },
     };
+    #[cfg(feature = "tui")]
+    if let Some(think) = host.reasoning {
+        let source = model_source
+            .as_mut()
+            .and_then(ModelDecisionSource::ollama_source_mut);
+        let source = source.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reasoning requires the built-in local Ollama route",
+            )
+        })?;
+        source.select_thinking(think)?;
+    }
     let bounded_fallback_enabled = !verified
         && model_source.is_some()
         && resolved.automatic_resolution.is_some()

@@ -98,6 +98,8 @@ where
         TaskHost {
             use_config,
             workspace_reads_only: false,
+            #[cfg(feature = "tui")]
+            reasoning: None,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: None,
@@ -139,6 +141,8 @@ impl std::error::Error for FrontendDeliveryFailure {
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
+    #[cfg(feature = "tui")]
+    reasoning: Option<bool>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
     pinned_session: Option<TaskSession>,
     pinned_setup_source: Option<ModelDecisionSource>,
@@ -163,6 +167,8 @@ pub(super) fn run_pinned_setup_probe(
         TaskHost {
             use_config: false,
             workspace_reads_only: true,
+            #[cfg(feature = "tui")]
+            reasoning: None,
             workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: Some(source),
@@ -192,6 +198,8 @@ pub(super) fn run_pinned_local_task(
         TaskHost {
             use_config: false,
             workspace_reads_only,
+            #[cfg(feature = "tui")]
+            reasoning: None,
             workspace_build_prompt: None,
             pinned_session: Some(session),
             pinned_setup_source: None,
@@ -211,6 +219,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     bind_cancellation: &'a BindCancellation<'a>,
     on_answer: &'a DeliverAnswer<'a>,
     frontend_usage: bool,
+    reasoning: Option<bool>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
@@ -222,6 +231,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
         TaskHost {
             use_config: true,
             workspace_reads_only: true,
+            reasoning,
             workspace_build_prompt,
             pinned_session: Some(session),
             pinned_setup_source: None,

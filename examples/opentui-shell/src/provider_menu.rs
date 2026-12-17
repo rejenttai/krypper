@@ -3,7 +3,7 @@
 
 use crate::Shell;
 use opentui::prelude::*;
-use rejentt::cli::{configured_model_groups_for_current_user, TuiWorkMode};
+use rejentt::cli::{configured_model_groups_for_current_user, TuiReasoning, TuiWorkMode};
 use rejentt::frontend::{
     configured_models::ConfiguredModelGroup,
     provider_directory::{browse, ProviderDirectoryEntry},
@@ -136,16 +136,24 @@ pub(crate) enum Command {
     Models,
     Settings,
     Mode,
+    Reasoning,
 }
 
 impl Command {
-    const ALL: [Self; 4] = [Self::Connect, Self::Models, Self::Settings, Self::Mode];
+    const ALL: [Self; 5] = [
+        Self::Connect,
+        Self::Models,
+        Self::Settings,
+        Self::Mode,
+        Self::Reasoning,
+    ];
 
     pub(crate) fn slash(self) -> &'static str {
         match self {
             Self::Connect => "/connect",
             Self::Models => "/models",
             Self::Mode => "/mode",
+            Self::Reasoning => "/reasoning",
             Self::Settings => "/settings",
         }
     }
@@ -155,6 +163,7 @@ impl Command {
             Self::Connect => "Connect provider",
             Self::Models => "Switch model",
             Self::Mode => "Mode",
+            Self::Reasoning => "Reasoning",
             Self::Settings => "Open settings",
         }
     }
@@ -183,6 +192,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Connect,
             Command::Settings,
             Command::Mode,
+            Command::Reasoning,
         ]
     };
     order
@@ -225,6 +235,7 @@ enum Target {
     FollowUpSettings,
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
+    Reasoning(TuiReasoning),
 }
 
 #[derive(Clone)]
@@ -664,6 +675,7 @@ enum Page {
     Browse,
     Info,
     BuildApproval,
+    ReasoningWait,
 }
 
 pub(crate) enum MenuAction {
@@ -673,6 +685,8 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
     SetMode(TuiWorkMode),
     ApproveBuild(bool),
+    OpenReasoning,
+    SetReasoning(TuiReasoning),
 }
 
 struct BrowseSnapshot {
@@ -997,6 +1011,7 @@ impl ProviderMenu {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
+            Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
         true
@@ -1028,6 +1043,62 @@ impl ProviderMenu {
             0
         };
         browser.select(app, &self.list, chosen);
+    }
+
+    pub(crate) fn open_reasoning_wait(&mut self, app: &App, message: &str) {
+        // An async result may replace only this form, not another menu.
+        self.history.clear();
+        self.show_form(app, Page::ReasoningWait, "Reasoning", message, "");
+    }
+
+    pub(crate) fn reasoning_information(&mut self, app: &App, message: &str) {
+        self.history.clear();
+        self.show_form(
+            app,
+            Page::Info,
+            "Reasoning",
+            message,
+            "Enter / Esc to close",
+        );
+    }
+
+    pub(crate) fn waiting_for_reasoning(&self) -> bool {
+        matches!(self.page, Page::ReasoningWait)
+    }
+
+    pub(crate) fn show_reasoning(
+        &mut self,
+        app: &App,
+        choices: Vec<TuiReasoning>,
+        selected: TuiReasoning,
+    ) {
+        if !choices
+            .iter()
+            .any(|choice| *choice != TuiReasoning::Default)
+        {
+            self.show_form(
+                app,
+                Page::Info,
+                "Reasoning",
+                "No adjustable reasoning for this model.",
+                "Enter / Esc to close",
+            );
+            return;
+        }
+        let index = choices.iter().position(|choice| *choice == selected);
+        let rows = choices
+            .into_iter()
+            .map(|choice| Row {
+                label: choice.label().into(),
+                description: String::new(),
+                category: String::new(),
+                target: Target::Reasoning(choice),
+            })
+            .collect();
+        self.show_rows(app, "Reasoning", rows);
+        if let Some(index) = index {
+            self.browser.borrow_mut().select(app, &self.list, index);
+        }
     }
 
     pub(crate) fn open_build_approval(&mut self, app: &App, preview: &str) -> bool {
@@ -1243,6 +1314,7 @@ impl ProviderMenu {
         match &self.page {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
+            Page::ReasoningWait => MenuAction::Stay,
             Page::BuildApproval => {
                 let (cols, rows) = app.size();
                 MenuAction::ApproveBuild(
@@ -1265,6 +1337,9 @@ impl ProviderMenu {
                         }
                     }
                     Some(Target::Command(command)) => {
+                        if command == Command::Reasoning && !self.busy {
+                            return MenuAction::OpenReasoning;
+                        }
                         if command.allowed(self.busy) {
                             self.remember_browse();
                             self.open_command(
@@ -1274,6 +1349,11 @@ impl ProviderMenu {
                                 self.follow_up_capabilities,
                                 self.busy,
                             );
+                        }
+                    }
+                    Some(Target::Reasoning(choice)) => {
+                        if !self.busy {
+                            return MenuAction::SetReasoning(choice);
                         }
                     }
                     Some(Target::WorkMode(mode)) => {
@@ -1556,7 +1636,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 4);
+        assert_eq!(menu.browser.borrow().rows.len(), 5);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -1566,7 +1646,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 4);
+        assert_eq!(menu.browser.borrow().rows.len(), 5);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -1599,6 +1679,32 @@ mod tests {
         assert_eq!(Command::parse("/mode"), Some(Command::Mode));
         assert_eq!(Command::parse("draft /mode"), None);
         assert!(slash_query("draft /mode").is_none());
+    }
+
+    #[test]
+    fn reasoning_picker_shows_only_verified_choices_and_preserves_the_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("keep me");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.show_reasoning(&app, vec![TuiReasoning::Default], TuiReasoning::Default);
+        assert!(matches!(menu.activate(&app), MenuAction::Close));
+        menu.show_reasoning(
+            &app,
+            vec![TuiReasoning::Default, TuiReasoning::Thinking],
+            TuiReasoning::Thinking,
+        );
+        app.render();
+        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetReasoning(TuiReasoning::Thinking)
+        ));
+        menu.close(&app);
+        assert_eq!(shell.draft.text(), "keep me");
+        assert_eq!(Command::parse("/reasoning"), Some(Command::Reasoning));
+        assert!(slash_query("draft /reasoning").is_none());
+        assert!(!Command::Reasoning.allowed(true));
     }
 
     #[test]
