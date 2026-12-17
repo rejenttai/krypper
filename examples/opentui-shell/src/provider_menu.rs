@@ -87,9 +87,12 @@ fn layout_browse(
         .position(Edge::Left, geometry.left)
         .position(Edge::Top, geometry.top)
         .width(geometry.width)
-        .height(geometry.height)
-        .padding_y(u16::from(!geometry.tight))
-        .padding_x(DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2));
+        .height(geometry.height);
+    crate::RejenttDark::menu_insets(
+        panel,
+        DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+        u16::from(!geometry.tight),
+    );
     list.height(geometry.list_rows)
         .margin_edge(Edge::Top, u16::from(!geometry.tight))
         .grow(0.0);
@@ -705,15 +708,15 @@ impl ProviderMenu {
             .position(Edge::Top, 0)
             .position(Edge::Left, 0)
             .z_index(2999)
-            .bg(Color::rgba(0, 0, 0, 150))
+            .bg(crate::RejenttDark::MENU_OVERLAY)
             .visible(false);
         let panel = View::new(app)
             .column()
             .absolute()
             .z_index(3000)
             .bg(theme.surface)
-            .padding_x(DIALOG_INSET)
-            .padding_y(1)
+            .border(BorderStyle::Rounded)
+            .border_color(theme.border)
             .min_height(0)
             .child(&heading)
             .child(&search)
@@ -816,9 +819,12 @@ impl ProviderMenu {
             .position(Edge::Left, cols.saturating_sub(width) / 2)
             .position(Edge::Top, top)
             .width(width)
-            .height(height)
-            .padding_y(1)
-            .padding_x(DIALOG_INSET.min(width.saturating_sub(1) / 2));
+            .height(height);
+        crate::RejenttDark::menu_insets(
+            &self.panel,
+            DIALOG_INSET.min(width.saturating_sub(1) / 2),
+            u16::from(height >= 3),
+        );
     }
 
     fn show(&mut self, app: &App) {

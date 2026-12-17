@@ -61,7 +61,7 @@ struct Running {
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
     activity: Text,
-    prompt: Text,
+    prompt: View,
     submitted: Option<String>,
     projection: Projection,
 }
@@ -199,7 +199,7 @@ pub(crate) struct Chat {
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
-    last_unstarted_prompt: Option<Text>,
+    last_unstarted_prompt: Option<View>,
 }
 
 impl Chat {
@@ -504,9 +504,7 @@ impl Chat {
             return;
         };
         chat.invocations += 1;
-        let prompt = Text::new(app, format!("❯ {goal}"))
-            .wrap(WrapMode::Word)
-            .shrink(0.0);
+        let prompt = crate::RejenttDark::submitted_prompt(app, &goal);
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         let activity = Text::new(app, "")
@@ -812,7 +810,7 @@ mod tests {
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
             activity: Text::new(app, ""),
-            prompt: Text::new(app, ""),
+            prompt: crate::RejenttDark::submitted_prompt(app, ""),
             submitted: None,
             projection: Projection::default(),
         });

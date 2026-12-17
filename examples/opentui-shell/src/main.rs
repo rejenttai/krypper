@@ -12,6 +12,9 @@ mod runtime_chat;
 #[allow(dead_code)]
 mod working_status;
 
+mod appearance;
+
+use appearance::RejenttDark;
 use opentui::prelude::*;
 #[cfg(feature = "runtime-host")]
 use std::cell::Cell;
@@ -328,7 +331,8 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let app = App::new(AppOptions {
         palette_size: 1,
         ..AppOptions::default()
-    })?;
+    }
+    .with_theme(RejenttDark::theme()))?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
