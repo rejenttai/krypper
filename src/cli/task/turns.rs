@@ -17,7 +17,7 @@ use crate::harness::recovery::prepare_checkpoint_for_pause;
 use crate::harness::verification::reconcile_task_state;
 use crate::streaming::{
     prepare_live_task_history_page, project_task_outcome, EmitError, StreamEvent,
-    TaskHistoryCursor, MAX_HISTORY_PAGE_PER_LOG,
+    TaskHistoryCursor, TaskPhase, MAX_HISTORY_PAGE_PER_LOG,
 };
 use crate::task_lifecycle::{TaskSession, TurnState};
 use std::io::{self, BufRead, BufReader, Read};
@@ -48,6 +48,7 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) history_start: Option<TaskHistoryCursor>,
     pub(super) model_usage_jsonl: bool,
     pub(super) usage_route: Option<(&'static str, &'a str)>,
+    pub(super) frontend_progress: bool,
 }
 
 pub(super) struct TaskTurnSources<'a> {
@@ -91,6 +92,7 @@ pub(super) fn run_task_turns(
         history_start,
         model_usage_jsonl,
         usage_route,
+        frontend_progress,
     } = options;
     let TaskTurnSources {
         mut turn_id,
@@ -105,7 +107,7 @@ pub(super) fn run_task_turns(
     let mut output_error = None;
     let mut usage_delivery_error = None;
     let mut usage_stream_damaged = false;
-    let mut usage_turn_announced = true;
+    let mut usage_turn_announced = !frontend_progress;
     let mut actions_taken = 0;
     let mut turn_results = Vec::new();
     let mut verified_report = None;
@@ -125,14 +127,14 @@ pub(super) fn run_task_turns(
         if task.state() == crate::task_lifecycle::TaskState::Running
             && turn.state() == crate::task_lifecycle::TurnState::Running
         {
-            write_stream_event(
-                writers,
-                &mut stream_event_sequence,
-                StreamEvent::TurnStarted {
-                    task_id: task_id.to_string(),
-                    turn_id: turn_id.to_string(),
-                },
-            )?;
+            let start = StreamEvent::TurnStarted {
+                task_id: task_id.to_string(),
+                turn_id: turn_id.to_string(),
+            };
+            // Require the initial boundary before any model decision. Once
+            // execution starts, presentation failures must preserve its outcome.
+            write_stream_event(writers, &mut stream_event_sequence, start)?;
+            usage_turn_announced = true;
         }
     }
     loop {
@@ -234,6 +236,21 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model decision progress".to_owned(),
                                 });
                             }
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::SelectingAction,
+                                };
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
+                                    // Presentation failure is not an execution decision.
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
+                                }
+                            }
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
@@ -307,9 +324,9 @@ pub(super) fn run_task_turns(
                                     &mut stream_event_sequence,
                                     event,
                                 ) {
-                                    // A wholly unsent advisory event must not prevent normal
-                                    // events or the next turn. A started frame may be partial.
-                                    usage_stream_damaged |= started;
+                                    // Legacy CLI can continue after a wholly unsent report.
+                                    // Opt-in frontends detach on any delivery failure.
+                                    usage_stream_damaged |= started || frontend_progress;
                                     if usage_delivery_error.is_none() {
                                         usage_delivery_error = Some(cause);
                                     }
@@ -320,6 +337,26 @@ pub(super) fn run_task_turns(
                             }
                             let action = selection.action.clone();
                             if let Some(report) = decision_source.take_observation_compaction() {
+                                if frontend_progress
+                                    && usage_turn_announced
+                                    && !usage_stream_damaged
+                                {
+                                    let event = StreamEvent::TaskPhaseChanged {
+                                        task_id: task_id.to_string(),
+                                        turn_id: turn_id.to_string(),
+                                        decision: decisions as u64,
+                                        phase: TaskPhase::ContextCompacted,
+                                    };
+                                    if let Err(cause) = write_stream_event(
+                                        writers,
+                                        &mut stream_event_sequence,
+                                        event,
+                                    ) {
+                                        // Presentation failure is not an execution decision.
+                                        usage_stream_damaged = true;
+                                        usage_delivery_error.get_or_insert(cause);
+                                    }
+                                }
                                 let event = serde_json::json!({
                                     "type": "observation_context_compacted",
                                     "decision": decisions,
@@ -374,6 +411,23 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Unsupported {
                                     action: "unable to display model action".to_owned(),
                                 });
+                            }
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::ActionSelected {
+                                        operation: workspace_action_name(&action).to_owned(),
+                                    },
+                                };
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
+                                    // Presentation failure is not an execution decision.
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
+                                }
                             }
                             return selection;
                         }
@@ -500,7 +554,12 @@ pub(super) fn run_task_turns(
                     activity_position: position.activity_position,
                 };
                 if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, event) {
-                    record_output_error(&mut output_error, cause);
+                    if frontend_progress {
+                        usage_stream_damaged = true;
+                        usage_delivery_error.get_or_insert(cause);
+                    } else {
+                        record_output_error(&mut output_error, cause);
+                    }
                     break;
                 }
             }
@@ -515,7 +574,12 @@ pub(super) fn run_task_turns(
                 writers,
                 &mut stream_event_sequence,
             ) {
-                record_output_error(&mut output_error, cause);
+                if frontend_progress {
+                    usage_stream_damaged = true;
+                    usage_delivery_error.get_or_insert(cause);
+                } else {
+                    record_output_error(&mut output_error, cause);
+                }
             }
         }
 
@@ -552,7 +616,10 @@ pub(super) fn run_task_turns(
                 turn_id = next_turn_id;
                 // Only the combined opt-in needs each continued turn's
                 // start. Preserve the original startup-only event otherwise.
-                if task_start_event && usage_route.is_some() && !usage_stream_damaged {
+                if task_start_event
+                    && (usage_route.is_some() || frontend_progress)
+                    && !usage_stream_damaged
+                {
                     let start = StreamEvent::TurnStarted {
                         task_id: task_id.to_string(),
                         turn_id: turn_id.to_string(),
@@ -564,7 +631,7 @@ pub(super) fn run_task_turns(
                         // A missing boundary cannot advertise usage for the
                         // new turn. Neither failure changes execution.
                         usage_turn_announced = false;
-                        usage_stream_damaged |= started;
+                        usage_stream_damaged |= started || frontend_progress;
                         usage_delivery_error.get_or_insert(cause);
                     }
                 }
@@ -581,7 +648,12 @@ pub(super) fn run_task_turns(
         if let Some(event) =
             project_task_outcome(session, task_id, turn_id, paused_checkpoint.is_some())?
         {
-            write_stream_event(writers, &mut stream_event_sequence, event)?;
+            if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, event) {
+                if !frontend_progress {
+                    return Err(cause);
+                }
+                usage_delivery_error.get_or_insert(cause);
+            }
         }
     }
     Ok(TaskTurnRun {
@@ -1039,6 +1111,7 @@ mod text_stream_tests {
         model_usage_jsonl: bool,
         task_start_event: bool,
         cancellation: Option<&'a AtomicBool>,
+        frontend_progress: bool,
     }
 
     fn drive_text_source(
@@ -1061,6 +1134,7 @@ mod text_stream_tests {
             continue_after_text,
             task_outcome_events,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout,
                 stderr: &mut Vec::new(),
                 usage_route: None,
@@ -1157,6 +1231,7 @@ mod text_stream_tests {
                     task_outcome_events,
                     model_usage_jsonl: outputs.model_usage_jsonl,
                     usage_route: outputs.usage_route,
+                    frontend_progress: outputs.frontend_progress,
                 },
                 TaskTurnSources {
                     turn_id,
@@ -1249,6 +1324,212 @@ mod text_stream_tests {
     }
 
     #[test]
+    fn frontend_progress_has_correlated_boundaries_even_without_usage() {
+        let mut stdout = Vec::new();
+        let (run, _, task_id, _) = drive_text_source_to_outputs(
+            continuing_usage_probe(),
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut stdout,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        let run = run.unwrap();
+        let mut reader = crate::streaming::JsonlEventReader::new(
+            stdout.as_slice(),
+            std::num::NonZeroUsize::new(4096).unwrap(),
+        );
+        let mut active = None;
+        let mut phases = Vec::new();
+        let mut sequence = 0;
+        while let Some(frame) = reader.next_event().unwrap() {
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            match frame.event {
+                StreamEvent::TurnStarted {
+                    task_id: task,
+                    turn_id,
+                } => {
+                    assert_eq!(task, task_id.to_string());
+                    active = Some(turn_id);
+                }
+                StreamEvent::TaskPhaseChanged {
+                    task_id: task,
+                    turn_id,
+                    decision,
+                    phase,
+                } => {
+                    assert_eq!(task, task_id.to_string());
+                    assert_eq!(active.as_ref(), Some(&turn_id));
+                    phases.push((decision, phase));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(active, Some(run.turn_id.to_string()));
+        assert_eq!(
+            phases,
+            vec![
+                (1, TaskPhase::SelectingAction),
+                (
+                    1,
+                    TaskPhase::ActionSelected {
+                        operation: "continue".into(),
+                    },
+                ),
+                (2, TaskPhase::SelectingAction),
+                (
+                    2,
+                    TaskPhase::ActionSelected {
+                        operation: "complete_task".into(),
+                    },
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn frontend_delivery_failure_respects_execution_boundary() {
+        struct RejectFrame {
+            target: usize,
+            writes: usize,
+            partial: bool,
+            reject_flush: bool,
+            bytes: Vec<u8>,
+        }
+        impl Write for RejectFrame {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == self.target && self.partial {
+                    return self.bytes.write(&bytes[..bytes.len().min(7)]);
+                }
+                if self.writes == self.target + usize::from(self.partial) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.reject_flush {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+
+        // A rejected initial boundary must not invoke the decision source,
+        // whether delivery fails before writing, mid-frame, or on flush.
+        for (partial, reject_flush) in [(false, false), (true, false), (false, true)] {
+            let mut stdout = RejectFrame {
+                target: if reject_flush { usize::MAX } else { 1 },
+                writes: 0,
+                partial,
+                reject_flush,
+                bytes: Vec::new(),
+            };
+            let calls = Rc::new(RefCell::new(TextDecisionCalls::default()));
+            let source = ModelDecisionSource::from_source_for_test(
+                AdapterId::new("frontend-start-failure"),
+                TextDecisionProbe {
+                    calls: Rc::clone(&calls),
+                    continue_after_text: false,
+                },
+            );
+            let (run, _, _, _) = drive_text_source_to_outputs(
+                source,
+                false,
+                None,
+                false,
+                true,
+                TestTaskOutput {
+                    frontend_progress: true,
+                    stdout: &mut stdout,
+                    stderr: &mut Vec::new(),
+                    usage_route: None,
+                    model_usage_jsonl: false,
+                    task_start_event: true,
+                    cancellation: None,
+                },
+            );
+            let error = run.err().expect("initial delivery must stop execution");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(calls.borrow().metadata, 0);
+            assert_eq!(calls.borrow().streaming, 0);
+            assert_eq!(stdout.writes, 1 + usize::from(partial));
+        }
+
+        // Obtain the exact normal frame count, including lifecycle/position
+        // events between continued turns. Reject each post-start frame in turn.
+        let mut baseline = Vec::new();
+        let (run, _, _, _) = drive_text_source_to_outputs(
+            continuing_usage_probe(),
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut baseline,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        assert!(run.unwrap().usage_delivery_error.is_none());
+        let frames = baseline.iter().filter(|byte| **byte == b'\n').count();
+        assert!(frames >= 7);
+        for target in 2..=frames {
+            for partial in [false, true] {
+                let mut stdout = RejectFrame {
+                    target,
+                    writes: 0,
+                    partial,
+                    reject_flush: false,
+                    bytes: Vec::new(),
+                };
+                let (run, session, task_id, _) = drive_text_source_to_outputs(
+                    continuing_usage_probe(),
+                    false,
+                    None,
+                    true,
+                    true,
+                    TestTaskOutput {
+                        frontend_progress: true,
+                        stdout: &mut stdout,
+                        stderr: &mut Vec::new(),
+                        usage_route: None,
+                        model_usage_jsonl: false,
+                        task_start_event: true,
+                        cancellation: None,
+                    },
+                );
+                let run = run.expect("delivery cannot cancel or veto execution");
+                assert!(run.usage_delivery_error.is_some(), "frame {target}");
+                assert_eq!(
+                    session.get_task(task_id).unwrap().state(),
+                    TaskState::Succeeded
+                );
+                assert_eq!(run.turn_results.len(), 2);
+                assert!(matches!(
+                    run.turn_results.last().unwrap().outcome(),
+                    Some(crate::task_lifecycle::TurnOutcome::Success { result })
+                        if result == "task done"
+                ));
+                assert_eq!(stdout.writes, target + usize::from(partial));
+            }
+        }
+    }
+
+    #[test]
     fn continued_usage_turn_emits_a_start_before_its_own_final_report() {
         for (start, usage) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut stdout = Vec::new();
@@ -1259,6 +1540,7 @@ mod text_stream_tests {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut Vec::new(),
                     usage_route: usage.then_some(("groq", "model")),
@@ -1375,6 +1657,7 @@ mod text_stream_tests {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut Vec::new(),
                     usage_route: Some(("groq", "model")),
@@ -1459,6 +1742,7 @@ mod text_stream_tests {
                 false,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: route,
@@ -1614,6 +1898,7 @@ mod text_stream_tests {
             false,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some(("groq", "model")),
@@ -1695,6 +1980,7 @@ mod text_stream_tests {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1783,6 +2069,7 @@ mod text_stream_tests {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1856,6 +2143,7 @@ mod text_stream_tests {
             true,
             false,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut UsageTransientWriter::default(),
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1916,6 +2204,7 @@ mod text_stream_tests {
                 accepted_pause,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: Some(("groq", "model")),

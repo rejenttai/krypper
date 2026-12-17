@@ -179,6 +179,21 @@ where
     let usage_route = resolved
         .arguments
         .final_usage_route()
+        .or_else(|| {
+            // Frontend usage is advisory, unlike an explicit CLI requirement.
+            // Never enable it for an unsupported adapter or fallback route.
+            if host.frontend_usage
+                && !bounded_fallback_enabled
+                && !verified
+                && model_source
+                    .as_ref()
+                    .is_some_and(ModelDecisionSource::supports_final_token_usage)
+            {
+                resolved.arguments.eligible_final_usage_route()
+            } else {
+                None
+            }
+        })
         .map(|(provider, model)| (provider, model.to_owned()));
     if usage_route.is_some()
         && model_source
@@ -470,6 +485,7 @@ where
             task_history_events,
             history_start,
             model_usage_jsonl,
+            frontend_progress: host.frontend_usage,
             usage_route: usage_route
                 .as_ref()
                 .map(|(provider, model)| (*provider, model.as_str())),
@@ -504,7 +520,7 @@ where
             host.on_answer,
             turn_results.last().and_then(|turn| turn.outcome()),
         ) {
-            deliver(result);
+            deliver(session.id(), task_id, turn_id, result);
         }
     }
     let cancelled = task_state == TaskState::Cancelled;
@@ -515,17 +531,23 @@ where
         }
     }
 
-    if let Some(cause) = usage_delivery_error {
-        // Report the actual task state or saved pause before surfacing the
-        // optional usage stream's delivery error.
-        return Err(cause);
-    }
-
-    Ok(if succeeded || paused_checkpoint.is_some() {
+    let exit_code = if succeeded || paused_checkpoint.is_some() {
         0
     } else if cancelled {
         130
     } else {
         1
-    })
+    };
+    if let Some(cause) = usage_delivery_error {
+        // The task has already finished or saved its pause. Preserve its
+        // outcome for the opt-in frontend; do not hide legacy CLI I/O errors.
+        if host.frontend_usage {
+            return Err(io::Error::new(
+                cause.kind(),
+                super::FrontendDeliveryFailure { exit_code, cause },
+            ));
+        }
+        return Err(cause);
+    }
+    Ok(exit_code)
 }

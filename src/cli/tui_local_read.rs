@@ -217,6 +217,28 @@ pub struct TuiSessionTurn {
     pub final_answer: Option<String>,
 }
 
+/// The single final assistant reply of this host invocation, correlated to
+/// the actual TaskSession and turn. This is not a provider decision preview.
+/// The tuple (session_id, task_id, turn_id) identifies this final reply only;
+/// multiple assistant items within a turn require a separate item identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TuiFinalMessage {
+    pub session_id: uuid::Uuid,
+    pub task_id: uuid::Uuid,
+    pub turn_id: uuid::Uuid,
+    pub text: String,
+    /// True when the cleaned reply exceeded the legacy 4096-character limit.
+    pub truncated: bool,
+}
+
+pub struct TuiMessageTurn {
+    pub exit_code: i32,
+    pub final_message: Option<TuiFinalMessage>,
+    /// An incomplete presentation stream does not invalidate this host result.
+    /// Never replay task effects to recover an undelivered notification.
+    pub event_delivery_error: Option<io::Error>,
+}
+
 /// Run one normal composer submission with an explicit session route and
 /// the existing task host. The caller must have explicitly submitted `goal`.
 /// Existing user authentication is available only to the task host; this API
@@ -228,6 +250,117 @@ pub fn run_tui_session_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiSessionTurn> {
+    let turn = run_session_message_turn(workspace, route, goal, events, cancellation, false)?;
+    Ok(TuiSessionTurn {
+        exit_code: turn.exit_code,
+        final_answer: turn.final_message.map(|message| message.text),
+    })
+}
+
+/// Same authorized host path as the legacy session turn, but preserves the
+/// final answer identity for a renderer to reconcile with the actual turn.
+/// The JSONL sink stays metadata-only, with final usage when supported.
+/// No raw provider deltas are forwarded. Unsupported usage remains unknown.
+/// This explicitly opted-in stream includes phase events: consumers must use
+/// the matching frontend contract, not forward it to older version-1 readers.
+/// The legacy session API retains its original event vocabulary.
+pub fn run_tui_session_message_turn(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+) -> io::Result<TuiMessageTurn> {
+    run_session_message_turn(workspace, route, goal, events, cancellation, true)
+}
+
+/// Typed delivery of the same bounded metadata envelopes as the JSONL host.
+/// The callback executes synchronously on the task worker. Consumers should
+/// use bounded backpressure and return an error when disconnected.
+/// Final assistant content is still returned separately, not fabricated deltas.
+pub fn run_tui_session_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+// JsonlSink writes one encoded envelope and flushes it. Adapt that existing
+// transport here, not in each renderer. No unbounded capture or second bus.
+const FRONTEND_FRAME_LIMIT: usize = 16 * 1024;
+
+struct FrontendFrameSink<'a> {
+    deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    pending: Vec<u8>,
+    next_sequence: u64,
+    failed: bool,
+}
+
+impl<'a> FrontendFrameSink<'a> {
+    fn new(deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>) -> Self {
+        Self {
+            deliver,
+            pending: Vec::new(),
+            next_sequence: 1,
+            failed: false,
+        }
+    }
+}
+
+impl Write for FrontendFrameSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.failed || bytes.len() > FRONTEND_FRAME_LIMIT.saturating_sub(self.pending.len()) {
+            self.failed = true;
+            return Err(io::Error::other("frontend event transport unavailable"));
+        }
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("frontend event transport unavailable"));
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let result = (|| {
+            if self.pending.last() != Some(&b'\n') {
+                return Err(io::Error::other("incomplete frontend event"));
+            }
+            let event: crate::streaming::StreamEnvelope = serde_json::from_slice(&self.pending)
+                .map_err(|_| io::Error::other("invalid frontend event"))?;
+            if event.version != crate::streaming::STREAM_ENVELOPE_VERSION
+                || event.sequence != self.next_sequence
+            {
+                return Err(io::Error::other("unexpected frontend event sequence"));
+            }
+            let next = self
+                .next_sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("frontend event sequence exhausted"))?;
+            (self.deliver)(event)?;
+            self.next_sequence = next;
+            Ok(())
+        })();
+        self.failed = result.is_err();
+        self.pending.clear();
+        result
+    }
+}
+
+fn run_session_message_turn(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+    report_usage: bool,
+) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
     let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
@@ -242,16 +375,39 @@ pub fn run_tui_session_turn(
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
-    let exit_code = super::task::run_pinned_frontend_task(
+    let execution = super::task::run_pinned_frontend_task(
         &args,
         events,
         session,
         &|flag| cancellation.bind(flag),
-        &|result| *answer.borrow_mut() = Some(clean_chat_answer(result)),
-    )?;
-    Ok(TuiSessionTurn {
+        &|session_id, task_id, turn_id, result| {
+            *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
+        },
+        report_usage,
+    );
+    complete_frontend_result(execution, answer.into_inner())
+}
+
+fn complete_frontend_result(
+    execution: io::Result<i32>,
+    final_message: Option<TuiFinalMessage>,
+) -> io::Result<TuiMessageTurn> {
+    let (exit_code, event_delivery_error) = match execution {
+        Ok(code) => (code, None),
+        Err(cause) => {
+            let Some(failure) = cause
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<super::task::FrontendDeliveryFailure>())
+            else {
+                return Err(cause);
+            };
+            (failure.exit_code, Some(cause))
+        }
+    };
+    Ok(TuiMessageTurn {
         exit_code,
-        final_answer: answer.into_inner(),
+        final_message,
+        event_delivery_error,
     })
 }
 
@@ -280,15 +436,24 @@ fn session_turn_arguments(
     .map(std::ffi::OsString::from)
 }
 
-fn clean_chat_answer(result: &str) -> String {
-    result
-        .chars()
-        .filter(|ch| {
-            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                || *ch == '\n'
-        })
-        .take(4096)
-        .collect()
+fn final_message(
+    session_id: uuid::Uuid,
+    task_id: uuid::Uuid,
+    turn_id: uuid::Uuid,
+    result: &str,
+) -> TuiFinalMessage {
+    let mut clean = result.chars().filter(|ch| {
+        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || *ch == '\n'
+    });
+    let text = clean.by_ref().take(4096).collect();
+    TuiFinalMessage {
+        session_id,
+        task_id,
+        turn_id,
+        text,
+        truncated: clean.next().is_some(),
+    }
 }
 
 fn validate_model_goal(goal: &str) -> io::Result<()> {
@@ -332,6 +497,84 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_sink_delivers_original_envelopes_and_stops_on_disconnect() {
+        use crate::streaming::{EventSink, JsonlSink, StreamEnvelope, StreamEvent};
+        let mut received = Vec::new();
+        let mut deliver = |event: StreamEnvelope| {
+            if event.sequence == 2 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            received.push(event);
+            Ok(())
+        };
+        let mut sink = JsonlSink::new(FrontendFrameSink::new(&mut deliver));
+        let envelope = |sequence| StreamEnvelope {
+            version: crate::streaming::STREAM_ENVELOPE_VERSION,
+            sequence,
+            event: StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        };
+        sink.send(&envelope(1)).unwrap();
+        assert!(sink.send(&envelope(2)).is_err());
+        assert!(sink.send(&envelope(3)).is_err());
+        drop(sink);
+        assert_eq!(received, vec![envelope(1)]);
+    }
+
+    #[test]
+    fn completed_frontend_reply_survives_delivery_error_but_not_execution_error() {
+        let reply = final_message(
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            uuid::Uuid::new_v4(),
+            "canonical answer",
+        );
+        let result = complete_frontend_result(
+            Err(io::Error::other(
+                super::super::task::FrontendDeliveryFailure {
+                    exit_code: 0,
+                    cause: io::ErrorKind::BrokenPipe.into(),
+                },
+            )),
+            Some(reply.clone()),
+        )
+        .unwrap();
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(result.final_message, Some(reply.clone()));
+        assert!(result.event_delivery_error.is_some());
+        assert!(
+            complete_frontend_result(Err(io::Error::other("execution failed")), Some(reply),)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn final_message_preserves_authoritative_identity_and_legacy_text_boundary() {
+        let session = uuid::Uuid::new_v4();
+        let task = uuid::Uuid::new_v4();
+        let turn = uuid::Uuid::new_v4();
+        let result = "ภาษาไทย\nanswer\x1b[31m";
+        let reply = final_message(session, task, turn, result);
+        assert_eq!(
+            (reply.session_id, reply.task_id, reply.turn_id),
+            (session, task, turn)
+        );
+        assert_eq!(reply.text, "ภาษาไทย\nanswer[31m");
+        assert!(!reply.truncated);
+        let large = "x".repeat(4097);
+        let limited = final_message(session, task, turn, &large);
+        assert_eq!(limited.text.len(), 4096);
+        assert!(limited.truncated);
+        let exact = format!("{}\u{202e}", "ก".repeat(4096));
+        assert!(!final_message(session, task, turn, &exact).truncated);
+        assert!(final_message(session, task, turn, "\u{202e}")
+            .text
+            .is_empty());
+    }
 
     #[test]
     fn session_turns_use_metadata_events_even_for_stream_capable_routes() {
