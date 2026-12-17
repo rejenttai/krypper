@@ -1202,6 +1202,47 @@ mod tests {
     }
 
     #[test]
+    fn status_and_token_rail_align_with_responsive_composer_inner_edges() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        chat.shell.status.tokens(Some("95 tokens · last decision"));
+        chat.notice(&app, "Reply truncated");
+        let frame = app.render().text();
+        let status = frame
+            .lines()
+            .find(|line| line.contains("Reply truncated"))
+            .unwrap();
+        let prompt = frame
+            .lines()
+            .find(|line| line.contains("Write a draft"))
+            .unwrap();
+        let border = frame.lines().find(|line| line.contains('╭')).unwrap();
+        assert_eq!(
+            status.find("Reply truncated"),
+            prompt.chars().position(|ch| ch == '❯')
+        );
+        assert_eq!(
+            status.trim_end().chars().count() + 2,
+            border.trim_end().chars().count()
+        );
+        app.resize(47, 16);
+        let compact = app.render().text();
+        let status = compact
+            .lines()
+            .find(|line| line.contains("Reply truncated"))
+            .unwrap();
+        let prompt = compact
+            .lines()
+            .find(|line| line.contains("Write a draft"))
+            .unwrap();
+        assert_eq!(
+            status.find("Reply truncated"),
+            prompt.chars().position(|ch| ch == '❯')
+        );
+        assert!(!compact.contains("95 tokens"));
+    }
+
+    #[test]
     fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();

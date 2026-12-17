@@ -185,6 +185,8 @@ impl Shell {
         self.composer
             .border_sides(if border { Sides::ALL } else { Sides::NONE })
             .padding_x(inset);
+        // The status strip shares the composer's inner edges, not its border.
+        self.status.widget().padding_x(u16::from(border) + inset);
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
         self.prompt.visible(content_cols >= 3);
 
