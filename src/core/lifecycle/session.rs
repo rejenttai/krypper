@@ -1024,7 +1024,6 @@ impl TaskSession {
     /// Roll back only a read-only chat submission whose initial event was
     /// never accepted. The synchronous host guarantees that no model or
     /// workspace action ran. Never replace historical tasks or their epoch.
-    #[cfg(feature = "tui")]
     pub(crate) fn rollback_unadmitted_chat(
         &mut self,
         previous_count: usize,

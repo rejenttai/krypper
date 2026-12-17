@@ -738,8 +738,14 @@ impl ModelDecisionSource {
         budget: crate::runtime::context_management::ContextBudget,
         pre_turn_compacted: bool,
     ) {
-        self.active_context = Some(crate::runtime::context_management::ActiveContext::new(budget));
+        self.active_context = Some(crate::runtime::context_management::ActiveContext::new(
+            budget,
+        ));
         self.semantic_compacted = pre_turn_compacted;
+        // Context accounting belongs to the runtime even with no usage subscriber.
+        if self.source.supports_final_token_usage() {
+            self.source.enable_final_token_usage();
+        }
     }
 
     pub(crate) fn take_semantic_compaction(&mut self) -> bool {
@@ -768,8 +774,8 @@ impl ModelDecisionSource {
                         super::thread_title::MetadataKind::Compaction { max_bytes },
                     )
                     .map_err(|_| crate::runtime::context_management::compaction_failed())?;
-                let summary =
-                    request().map_err(|_| crate::runtime::context_management::compaction_failed())?;
+                let summary = request()
+                    .map_err(|_| crate::runtime::context_management::compaction_failed())?;
                 if task_cancellation_requested(cancellation) {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }

@@ -37,8 +37,8 @@ mod session_host;
 pub use self::session_host::{
     run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
     run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
-    run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace, TuiChatMessageTurn,
-    TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
+    run_tui_session_turn, ChatMessageTurn, FinalMessage, LocalReadCancellation, LocalReadWorkspace,
+    MessageTurn, SessionTurn, TuiChatMessageTurn, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
 };
 mod task_routing_state;
 use self::help::{

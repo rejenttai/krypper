@@ -1,6 +1,11 @@
 //! Renderer-independent session host over the existing runtime and task runner.
 //! Legacy TUI-named entry points are compatibility shims, not UI policy.
 
+pub use ChatMessageTurn as TuiChatMessageTurn;
+pub use FinalMessage as TuiFinalMessage;
+pub use MessageTurn as TuiMessageTurn;
+pub use SessionTurn as TuiSessionTurn;
+
 use crate::task_lifecycle::TaskSession;
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use std::io::{self, Write};
@@ -213,7 +218,7 @@ pub fn run_tui_local_model_read_only(
 }
 
 /// An actual task outcome and optional final reply, separate from JSONL history.
-pub struct TuiSessionTurn {
+pub struct SessionTurn {
     pub exit_code: i32,
     pub final_answer: Option<String>,
 }
@@ -223,7 +228,7 @@ pub struct TuiSessionTurn {
 /// The tuple (session_id, task_id, turn_id) identifies this final reply only;
 /// multiple assistant items within a turn require a separate item identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TuiFinalMessage {
+pub struct FinalMessage {
     pub session_id: uuid::Uuid,
     pub task_id: uuid::Uuid,
     pub turn_id: uuid::Uuid,
@@ -232,9 +237,9 @@ pub struct TuiFinalMessage {
     pub truncated: bool,
 }
 
-pub struct TuiMessageTurn {
+pub struct MessageTurn {
     pub exit_code: i32,
-    pub final_message: Option<TuiFinalMessage>,
+    pub final_message: Option<FinalMessage>,
     /// An incomplete presentation stream does not invalidate this host result.
     /// Never replay task effects to recover an undelivered notification.
     pub event_delivery_error: Option<io::Error>,
@@ -250,9 +255,9 @@ pub fn run_tui_session_turn(
     goal: &str,
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-) -> io::Result<TuiSessionTurn> {
+) -> io::Result<SessionTurn> {
     let turn = run_session_message_turn(workspace, route, goal, events, cancellation, false)?;
-    Ok(TuiSessionTurn {
+    Ok(SessionTurn {
         exit_code: turn.exit_code,
         final_answer: turn.final_message.map(|message| message.text),
     })
@@ -271,7 +276,7 @@ pub fn run_tui_session_message_turn(
     goal: &str,
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     run_session_message_turn(workspace, route, goal, events, cancellation, true)
 }
 
@@ -285,14 +290,14 @@ pub fn run_tui_session_message_events(
     goal: &str,
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
 }
 
 /// The authoritative turn result and a separate checkpoint write outcome.
-pub struct TuiChatMessageTurn {
-    pub turn: TuiMessageTurn,
+pub struct ChatMessageTurn {
+    pub turn: MessageTurn,
     pub save_error: Option<io::Error>,
     pub context: super::ChatContextReport,
     pub title_job: Option<super::ThreadTitleJob>,
@@ -313,7 +318,7 @@ pub fn run_chat_session_message_events(
     goal: &str,
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-) -> io::Result<TuiChatMessageTurn> {
+) -> io::Result<ChatMessageTurn> {
     use crate::brain::ModelProvider;
 
     let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
@@ -409,7 +414,7 @@ pub fn run_chat_session_message_events(
     } else {
         (None, None)
     };
-    Ok(TuiChatMessageTurn {
+    Ok(ChatMessageTurn {
         turn,
         save_error,
         context: context_report
@@ -491,7 +496,7 @@ fn run_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
     report_usage: bool,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     use crate::brain::ModelProvider;
 
     let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
@@ -521,8 +526,8 @@ fn run_session_message_turn(
 
 fn complete_frontend_result(
     execution: io::Result<i32>,
-    final_message: Option<TuiFinalMessage>,
-) -> io::Result<TuiMessageTurn> {
+    final_message: Option<FinalMessage>,
+) -> io::Result<MessageTurn> {
     let (exit_code, event_delivery_error) = match execution {
         Ok(code) => (code, None),
         Err(cause) => {
@@ -535,7 +540,7 @@ fn complete_frontend_result(
             (failure.exit_code, Some(cause))
         }
     };
-    Ok(TuiMessageTurn {
+    Ok(MessageTurn {
         exit_code,
         final_message,
         event_delivery_error,
@@ -572,13 +577,13 @@ fn final_message(
     task_id: uuid::Uuid,
     turn_id: uuid::Uuid,
     result: &str,
-) -> TuiFinalMessage {
+) -> FinalMessage {
     let mut clean = result.chars().filter(|ch| {
         !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             || *ch == '\n'
     });
     let text = clean.by_ref().take(4096).collect();
-    TuiFinalMessage {
+    FinalMessage {
         session_id,
         task_id,
         turn_id,

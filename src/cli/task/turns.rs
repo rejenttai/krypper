@@ -143,9 +143,13 @@ pub(super) fn run_task_turns(
     // request is dispatched until the runtime has crossed it successfully.
     let conversation_goal = if let Some(mut pending) = pending_chat_context {
         let Some(TaskDecisionSource::Single { source, .. }) = task_decision_source.as_mut() else {
-            return Err(io::Error::other("retained chat requires its pinned model connection"));
+            return Err(io::Error::other(
+                "retained chat requires its pinned model connection",
+            ));
         };
-        let projected = pending.context.compact(&pending.path, goal, source, pending.cancelled)?;
+        let projected = pending
+            .context
+            .compact(&pending.path, goal, source, pending.cancelled)?;
         pending.report.replace(Some(pending.context.report));
         Some(projected)
     } else {
@@ -265,7 +269,8 @@ pub(super) fn run_task_turns(
                                     usage_delivery_error.get_or_insert(cause);
                                 }
                             }
-                            let decision_goal = conversation_goal.as_deref().unwrap_or(decision_goal);
+                            let decision_goal =
+                                conversation_goal.as_deref().unwrap_or(decision_goal);
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
