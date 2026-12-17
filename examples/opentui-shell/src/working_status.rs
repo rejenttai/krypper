@@ -27,8 +27,6 @@ struct Phase {
 pub(crate) struct WorkingStatus {
     row: Text,
     strip: View,
-    token_label: Text,
-    token_room: Rc<Cell<bool>>,
     phase: Rc<RefCell<Option<Phase>>>,
     room: Rc<Cell<bool>>,
     notice: Rc<RefCell<Vec<Span<'static>>>>,
@@ -49,24 +47,15 @@ impl WorkingStatus {
             .min_width(0)
             .grow(1.0)
             .truncate(true);
-        let token_label = Text::new(app, "")
-            .height(1)
-            .shrink(0.0)
-            .fg(crate::RejenttDark::SECONDARY)
-            .visible(false);
         let strip = View::new(app)
             .row()
-            .gap(2)
             .height(1)
             .shrink(0.0)
             .child(&row)
-            .child(&token_label)
             .visible(false);
         Self {
             row,
             strip,
-            token_label,
-            token_room: Rc::new(Cell::new(app.size().0 >= 64)),
             phase: Rc::new(RefCell::new(None)),
             room: Rc::new(Cell::new(true)),
             notice: Rc::new(RefCell::new(Vec::new())),
@@ -81,25 +70,10 @@ impl WorkingStatus {
         &self.strip
     }
 
-    pub(crate) fn set_token_room(&self, room: bool) {
-        self.token_room.set(room);
-        self.set_room(self.room.get());
-    }
-
-    pub(crate) fn tokens(&self, label: Option<&str>) {
-        self.token_label.set_text(label.unwrap_or(""));
-        self.set_room(self.room.get());
-    }
-
     pub(crate) fn set_room(&self, room: bool) {
         self.room.set(room);
-        let show_tokens = room && self.token_room.get() && !self.token_label.text().is_empty();
-        self.token_label.visible(show_tokens);
-        self.strip.visible(
-            room && (show_tokens
-                || self.phase.borrow().is_some()
-                || !self.notice.borrow().is_empty()),
-        );
+        self.strip
+            .visible(room && (self.phase.borrow().is_some() || !self.notice.borrow().is_empty()));
     }
 
     pub(crate) fn notice(&self, app: &App, spans: Vec<Span<'static>>) {

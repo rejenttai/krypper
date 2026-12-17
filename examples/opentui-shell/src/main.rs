@@ -19,11 +19,9 @@ mod transcript_layout;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
-#[cfg(feature = "runtime-host")]
 use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "runtime-host")]
 use std::rc::Rc;
 
 const COMPACT_MAX_ROWS: u16 = 20;
@@ -38,7 +36,9 @@ type SlashGeometry = (u16, u16, u16, u16);
 #[derive(Clone)]
 struct Shell {
     root: View,
-    workspace: Text,
+    workspace_header: View,
+    tokens: Text,
+    token_room: Rc<Cell<bool>>,
     transcript: ScrollBox,
     #[cfg(feature = "runtime-host")]
     message_clock: message_clock::MessageClock,
@@ -61,7 +61,20 @@ impl Shell {
             .fg(app.theme().muted)
             .truncate(true)
             .height(1)
-            .shrink(0.0);
+            .min_width(0)
+            .grow(1.0);
+        let tokens = Text::new(app, "")
+            .height(1)
+            .shrink(0.0)
+            .fg(RejenttDark::SECONDARY)
+            .visible(false);
+        let workspace_header = View::new(app)
+            .row()
+            .gap(2)
+            .height(1)
+            .shrink(0.0)
+            .child(&workspace)
+            .child(&tokens);
         let transcript = ScrollBox::new(app)
             .axes(false, true)
             .sticky(true)
@@ -89,7 +102,7 @@ impl Shell {
 
         let root = app.root();
         root.column()
-            .child(&workspace)
+            .child(&workspace_header)
             .child(&transcript)
             .child(status.widget());
         #[cfg(feature = "runtime-host")]
@@ -98,7 +111,9 @@ impl Shell {
 
         let shell = Self {
             root,
-            workspace,
+            workspace_header,
+            tokens,
+            token_room: Rc::new(Cell::new(false)),
             transcript,
             #[cfg(feature = "runtime-host")]
             message_clock: message_clock::MessageClock::default(),
@@ -159,6 +174,17 @@ impl Shell {
         }
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn set_tokens(&self, label: Option<&str>) {
+        self.tokens.set_text(label.unwrap_or(""));
+        self.layout_tokens();
+    }
+
+    fn layout_tokens(&self) {
+        self.tokens
+            .visible(self.token_room.get() && !self.tokens.text().is_empty());
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
@@ -174,10 +200,10 @@ impl Shell {
         let rows = rows.saturating_sub(vertical * 2);
         let chrome = rows >= 6;
         let gap = if chrome { vertical } else { 0 };
-        self.workspace.margin_edge(Edge::Bottom, gap);
+        self.workspace_header.margin_edge(Edge::Bottom, gap);
         self.footer.margin_edge(Edge::Top, gap);
         let border = cols >= 5 && rows >= 3;
-        self.workspace.visible(chrome);
+        self.workspace_header.visible(chrome);
         self.footer.visible(chrome);
         // Keep the prompt outside the editable buffer. Drop the inner
         // inset first on narrow screens, then the prompt if necessary.
@@ -190,7 +216,8 @@ impl Shell {
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
         self.prompt.visible(content_cols >= 3);
 
-        self.status.set_token_room(cols >= 60);
+        self.token_room.set(chrome && cols >= 60);
+        self.layout_tokens();
         self.status.set_room(rows >= 8 && cols >= 12);
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2
@@ -378,6 +405,30 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
 
+    #[cfg(feature = "runtime-host")]
+    #[test]
+    fn workspace_header_preserves_long_thai_path_and_token_alignment_when_resized() {
+        let app = TestApp::new(80, 24);
+        let path = format!("/ก/{}", "โครงการภาษาไทย".repeat(12));
+        let shell = Shell::mount(&app, Path::new(&path), None);
+        let label = "2.40k in · 105 out · last decision";
+        shell.set_tokens(Some(label));
+        let frame = app.render();
+        let row = frame.row(1);
+        assert!(
+            row.starts_with("  /ก/") && row.trim_end().ends_with(label),
+            "{row}"
+        );
+        assert_eq!(frame.text().matches(label).count(), 1);
+        app.resize(47, 16);
+        shell.resize(47, 16);
+        assert!(app.render().row(0).starts_with(" /ก/"));
+        assert!(!app.render().text().contains(label));
+        app.resize(80, 24);
+        shell.resize(80, 24);
+        assert!(app.render().row(1).trim_end().ends_with(label));
+    }
+
     #[test]
     fn native_editor_preserves_draft_across_resize() {
         let app = TestApp::new(80, 24);
@@ -477,7 +528,7 @@ mod tests {
         app.render();
         assert!(shell.draft.rect().height >= 1.0);
         assert_eq!(shell.draft.text(), "draft");
-        assert!(!shell.workspace.is_visible());
+        assert!(!shell.workspace_header.is_visible());
         assert!(!shell.footer.is_visible());
     }
 
@@ -486,7 +537,7 @@ mod tests {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
-        let header = shell.workspace.rect();
+        let header = shell.workspace_header.rect();
         let history = shell.transcript.rect();
         let composer = shell.composer.rect();
         let footer = shell.footer.rect();
@@ -513,8 +564,8 @@ mod tests {
         app.resize(36, 12);
         shell.resize(36, 12);
         app.render();
-        assert_eq!(shell.workspace.rect().screen_x, 1.0);
-        assert_eq!(shell.workspace.rect().screen_y, 0.0);
+        assert_eq!(shell.workspace_header.rect().screen_x, 1.0);
+        assert_eq!(shell.workspace_header.rect().screen_y, 0.0);
         assert_eq!(shell.composer.rect().width, 34.0);
         assert_eq!(shell.footer.rect().screen_y, 11.0);
     }
@@ -529,8 +580,8 @@ mod tests {
             app.resize(80, rows);
             shell.resize(80, rows);
             app.render();
-            assert_eq!(shell.workspace.rect().screen_x, inset);
-            assert_eq!(shell.workspace.rect().screen_y, top);
+            assert_eq!(shell.workspace_header.rect().screen_x, inset);
+            assert_eq!(shell.workspace_header.rect().screen_y, top);
             assert_eq!(shell.footer.rect().screen_y, footer);
             assert_eq!(shell.draft.text(), "retained draft");
         }

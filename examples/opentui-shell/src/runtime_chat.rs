@@ -416,7 +416,7 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     self.host.route = Some(route);
-                    self.shell.status.tokens(None);
+                    self.shell.set_tokens(None);
                     self.notice(app, "");
                     self.close_menu(app);
                     self.idle_footer();
@@ -540,7 +540,7 @@ impl Chat {
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         chat.shell.draft.set_text("");
-        chat.shell.status.tokens(None);
+        chat.shell.set_tokens(None);
         chat.notice(app, "Starting task…");
         chat.running = Some(Running {
             rx,
@@ -589,7 +589,7 @@ impl Chat {
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
-                            self.shell.status.tokens(None);
+                            self.shell.set_tokens(None);
                             running.started = Some(received_at);
                             running.elapsed_success = None;
                             self.shell.status.start(app);
@@ -627,8 +627,7 @@ impl Chat {
                         }
                         _ => {
                             self.shell
-                                .status
-                                .tokens(running.projection.token_label.as_deref());
+                                .set_tokens(running.projection.token_label.as_deref());
                             if !running.cancellation.requested() {
                                 let usage = if running.projection.token_label.is_some() {
                                     ""
@@ -1210,7 +1209,7 @@ mod tests {
     }
 
     #[test]
-    fn token_labels_use_only_reported_counts_in_same_status_row() {
+    fn token_labels_use_only_reported_counts_in_workspace_header() {
         assert_eq!(provider_token_label(None, None, None), None);
         assert_eq!(
             provider_token_label(Some(95), Some(91), Some(4)).as_deref(),
@@ -1220,13 +1219,11 @@ mod tests {
         assert_eq!(split, "91 in · 4 out · last decision");
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();
-        chat.shell.status.tokens(Some(&split));
+        chat.shell.set_tokens(Some(&split));
         chat.notice(&app, "Reply truncated");
         let frame = app.render().text();
-        let row = frame
-            .lines()
-            .find(|line| line.contains("Reply truncated"))
-            .unwrap();
+        let row = frame.lines().find(|line| line.contains(&split)).unwrap();
+        assert!(!row.contains("Reply truncated"));
         assert!(row.trim_end().ends_with(&split), "{row}");
         assert!(row.find(&split).unwrap() > 40);
         assert!(!row.contains('%'));
@@ -1237,15 +1234,15 @@ mod tests {
         chat.shell.resize(80, 24);
         let widened = app.render().text();
         assert_eq!(widened.matches(&split).count(), 1);
-        chat.shell.status.tokens(None);
+        chat.shell.set_tokens(None);
         assert!(!app.render().text().contains(&split));
     }
 
     #[test]
-    fn status_and_token_rail_align_with_responsive_composer_inner_edges() {
+    fn token_header_uses_outer_edge_and_status_keeps_composer_inner_edge() {
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();
-        chat.shell.status.tokens(Some("95 tokens · last decision"));
+        chat.shell.set_tokens(Some("95 tokens · last decision"));
         chat.notice(&app, "Reply truncated");
         let frame = app.render().text();
         let status = frame
@@ -1262,7 +1259,13 @@ mod tests {
             prompt.chars().position(|ch| ch == '❯')
         );
         assert_eq!(
-            status.trim_end().chars().count() + 2,
+            frame
+                .lines()
+                .find(|line| line.contains("95 tokens"))
+                .unwrap()
+                .trim_end()
+                .chars()
+                .count(),
             border.trim_end().chars().count()
         );
         app.resize(47, 16);
