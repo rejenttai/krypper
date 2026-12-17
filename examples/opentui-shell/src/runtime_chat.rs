@@ -242,6 +242,20 @@ impl Chat {
                 }
                 return;
             }
+            if key.matches("ctrl+p") {
+                cx.prevent_default();
+                cx.stop_propagation();
+                let mut chat = keys.borrow_mut();
+                let behavior = chat.follow_up;
+                let busy = chat.running.is_some();
+                chat.menu.open_commands(
+                    cx.app(),
+                    behavior,
+                    FollowUpCapabilities::default(),
+                    busy,
+                );
+                return;
+            }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -270,15 +284,17 @@ impl Chat {
 
     fn close_menu(&mut self, app: &App) {
         self.menu.close(app);
-        self.idle_footer();
+        if self.running.is_none() {
+            self.idle_footer();
+        }
     }
 
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · /connect · /models · /settings".to_owned(),
+            || "Manual model required · Ctrl+P commands".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · /models · /settings",
+                    "{} · {} · Ask / read-only · Ctrl+P commands",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )

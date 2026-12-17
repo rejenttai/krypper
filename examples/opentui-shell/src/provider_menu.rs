@@ -1,5 +1,5 @@
-//! Native, offline connection/model browser. Account and request authority
-//! remain in the shared CLI host. Never collect a key in a visible editor.
+//! Shared native command palette and dialog browser. Account and request
+//! authority remain in the shared CLI host, not the presentation layer.
 
 use crate::Shell;
 use opentui::prelude::*;
@@ -14,10 +14,10 @@ use rejentt::frontend::{
     session_model::SessionModelRoute,
 };
 use std::cell::RefCell;
+use std::rc::Rc;
 
 const DIALOG_WIDTH: u16 = 60;
 const DIALOG_INSET: u16 = 3;
-use std::rc::Rc;
 
 /// How Enter handles a follow-up while an invocation is active.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -56,6 +56,8 @@ enum Target {
     Provider(String),
     Model(SessionModelRoute),
     Connect,
+    OpenModels,
+    OpenSettings,
     FollowUpSettings,
     FollowUp(FollowUpBehavior),
 }
@@ -68,11 +70,19 @@ struct Row {
     target: Target,
 }
 
+struct RowWidgets {
+    line: usize,
+    container: View,
+    marker: Text,
+    label: Text,
+    detail: Text,
+}
+
 #[derive(Default)]
 struct Browser {
     rows: Vec<Row>,
     matches: Vec<usize>,
-    items: Vec<(usize, Text)>,
+    items: Vec<RowWidgets>,
     selected_index: usize,
 }
 
@@ -126,11 +136,26 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
-            let label = format!("  {}  {}", row.label, row.description);
-            let item = Text::new(app, label)
+            let marker = Text::new(app, " ")
+                .width(1)
+                .shrink(0.0);
+            let label = Text::new(app, row.label.clone())
+                .min_width(0)
+                .grow(1.0)
+                .truncate(true);
+            let detail = Text::new(app, row.description.clone())
+                .fg(theme.muted)
+                .max_width(Length::percent(45.0))
+                .truncate(true);
+            let item = View::new(app)
+                .row()
                 .height(1)
                 .shrink(0.0)
-                .truncate(true);
+                .width(Length::percent(100.0))
+                .gap(1)
+                .child(&marker)
+                .child(&label)
+                .child(&detail);
             let weak = Rc::downgrade(state);
             let scroll = list.clone();
             item.on_click(move |cx, _event| {
@@ -139,7 +164,13 @@ impl Browser {
                 }
             });
             content.add(&item);
-            browser.items.push((line, item));
+            browser.items.push(RowWidgets {
+                line,
+                container: item,
+                marker,
+                label,
+                detail,
+            });
             line += 1;
         }
         if browser.items.is_empty() {
@@ -155,21 +186,36 @@ impl Browser {
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
-        let Some((line, _)) = self.items.get(index) else {
+        let Some(selected) = self.items.get(index) else {
             return;
         };
         let theme = app.theme();
         self.selected_index = index;
-        for (position, (_, item)) in self.items.iter().enumerate() {
-            if position == index {
-                item.fg(theme.background).bg(theme.focus);
+        for (position, item) in self.items.iter().enumerate() {
+            let active = position == index;
+            let background = if active {
+                theme.highlight_bg
             } else {
-                item.fg(theme.foreground).bg(theme.background);
-            }
+                theme.surface
+            };
+            let foreground = if active {
+                theme.highlight_fg
+            } else {
+                theme.foreground
+            };
+            item.container.bg(background);
+            item.marker
+                .set_text(if active { "▏" } else { " " })
+                .fg(theme.accent)
+                .bg(background);
+            item.label.fg(foreground).bg(background);
+            item.detail
+                .fg(if active { foreground } else { theme.muted })
+                .bg(background);
         }
         let (_, offset) = list.scroll_position();
         let height = f64::from(list.rect().height).max(1.0);
-        let line = *line as f64;
+        let line = selected.line as f64;
         if line < offset {
             list.scroll_to(0.0, line);
         } else if line + 1.0 > offset + height {
@@ -230,6 +276,7 @@ pub(crate) enum MenuAction {
 
 pub(crate) struct ProviderMenu {
     shell: Shell,
+    backdrop: View,
     panel: View,
     heading: Text,
     input: Input,
@@ -250,11 +297,27 @@ impl ProviderMenu {
         let input = Input::new(app)
             .height(1)
             .shrink(0.0)
-            .max_length(2048);
+            .grow(1.0)
+            .min_width(0)
+            .max_length(2048)
+            .colors(theme.foreground, theme.surface)
+            .focused_colors(theme.foreground, theme.surface)
+            .placeholder_color(theme.muted);
+        let escape = Text::new(app, "esc")
+            .fg(theme.muted)
+            .width(3)
+            .shrink(0.0);
+        let search = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&input)
+            .child(&escape);
         let content = View::new(app).column().width(Length::percent(100.0));
         let list = ScrollBox::new(app)
             .axes(false, true)
-            .scrollbars(true)
+            .scrollbars(false)
             .min_height(0)
             .grow(1.0);
         list.add(&content);
@@ -264,20 +327,27 @@ impl ProviderMenu {
             .min_height(0)
             .grow(1.0)
             .visible(false);
+        let backdrop = View::new(app)
+            .absolute()
+            .position(Edge::Top, 0)
+            .position(Edge::Left, 0)
+            .z_index(2999)
+            .bg(Color::rgba(0, 0, 0, 150))
+            .visible(false);
         let panel = View::new(app)
             .column()
             .absolute()
             .z_index(3000)
-            .bg(theme.background)
+            .bg(theme.surface)
             .padding_x(DIALOG_INSET)
             .padding_y(1)
             .min_height(0)
             .child(&heading)
-            .child(&input)
+            .child(&search)
             .child(&list)
             .child(&details)
             .visible(false);
-        shell.root.child(&panel);
+        shell.root.child(&backdrop).child(&panel);
         let browser = Rc::new(RefCell::new(Browser::default()));
         let filter = browser.clone();
         let results = list.clone();
@@ -287,6 +357,7 @@ impl ProviderMenu {
         });
         Self {
             shell: shell.clone(),
+            backdrop,
             panel,
             heading,
             input,
@@ -309,6 +380,7 @@ impl ProviderMenu {
         if !self.is_open() {
             return;
         }
+        self.backdrop.width(cols).height(rows);
         let width = DIALOG_WIDTH.min(cols.saturating_sub(2)).max(1);
         let top = rows / 4;
         let available = rows.saturating_sub(top).max(1);
@@ -330,6 +402,7 @@ impl ProviderMenu {
     }
 
     fn show(&mut self, app: &App) {
+        self.backdrop.visible(true);
         self.panel.visible(true);
         let (cols, rows) = app.size();
         self.resize(cols, rows);
@@ -340,6 +413,7 @@ impl ProviderMenu {
         self.page = Page::Closed;
         self.follow_up_submenu = false;
         self.panel.visible(false);
+        self.backdrop.visible(false);
         self.input.set_value("");
         self.browser.borrow_mut().rows.clear();
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
@@ -351,7 +425,7 @@ impl ProviderMenu {
     fn show_rows(&mut self, app: &App, title: &str, rows: Vec<Row>) {
         self.page = Page::Browse;
         self.follow_up_submenu = false;
-        self.heading.set_text(title);
+        self.heading.set_text(title).visible(!title.is_empty());
         self.input.set_value("").placeholder("Search...");
         self.list.visible(true);
         self.details.visible(false);
@@ -363,7 +437,7 @@ impl ProviderMenu {
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
         self.follow_up_submenu = false;
-        self.heading.set_text(title);
+        self.heading.set_text(title).visible(true);
         self.input.set_value("").placeholder(placeholder);
         self.list.visible(false);
         self.details.set_text(hint);
@@ -381,6 +455,41 @@ impl ProviderMenu {
             message,
             "Enter / Esc to close",
         );
+    }
+
+    pub(crate) fn open_commands(
+        &mut self,
+        app: &App,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+        busy: bool,
+    ) {
+        self.follow_up = behavior;
+        self.follow_up_capabilities = capabilities;
+        let mut rows = Vec::new();
+        // Model and provider changes are not admitted during an active turn.
+        if !busy {
+            rows.push(Row {
+                label: "Switch model".into(),
+                description: "/models".into(),
+                category: "Suggested".into(),
+                target: Target::OpenModels,
+            });
+            rows.push(Row {
+                label: "Connect provider".into(),
+                description: "/connect".into(),
+                category: "Suggested".into(),
+                target: Target::Connect,
+            });
+        }
+        rows.push(Row {
+            label: "Open settings".into(),
+            description: "/settings".into(),
+            category: "Suggested".into(),
+            target: Target::OpenSettings,
+        });
+        self.show_rows(app, "", rows);
+        self.input.placeholder("Search commands");
     }
 
     pub(crate) fn open_settings(
@@ -513,6 +622,10 @@ impl ProviderMenu {
                 };
                 match target {
                     Some(Target::Connect) => self.open_providers(app),
+                    Some(Target::OpenModels) => self.open_models(app, None),
+                    Some(Target::OpenSettings) => {
+                        self.open_settings(app, self.follow_up, self.follow_up_capabilities);
+                    }
                     Some(Target::FollowUpSettings) => self.open_follow_up(app),
                     Some(Target::FollowUp(behavior)) => {
                         if self.follow_up_capabilities.supports(behavior) {
@@ -802,6 +915,31 @@ mod tests {
         menu.close(&app);
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn command_palette_opens_nested_settings_without_consuming_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("retained draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        assert!(menu.backdrop.is_visible());
+        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        menu.move_selection(&app, true);
+        menu.move_selection(&app, true);
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        menu.close(&app);
+        assert!(!menu.backdrop.is_visible());
+        assert_eq!(shell.draft.text(), "retained draft");
     }
 
     #[test]
