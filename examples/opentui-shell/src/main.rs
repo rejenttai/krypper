@@ -49,6 +49,8 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
+    work_mode_label: Text,
+    #[cfg(feature = "runtime-host")]
     reasoning: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
     reasoning_room: Rc<Cell<bool>>,
@@ -90,6 +92,17 @@ impl Shell {
             .grow(1.0);
         let status = working_status::WorkingStatus::new(app);
         let (composer, prompt, draft) = mount_composer(app);
+        // OpenTUI 0.9.18 gives native border titles the border style itself.
+        // Keep the border untouched; paint a styled one-row label over it.
+        #[cfg(feature = "runtime-host")]
+        let work_mode_label = Text::new(app, "")
+            .absolute()
+            .height(1)
+            .fg(RejenttDark::WORK_MODE_LABEL)
+            .bg(app.theme().background)
+            .bold()
+            .z_index(1)
+            .visible(false);
         #[cfg(feature = "runtime-host")]
         let slash_slot = View::new(app)
             .column()
@@ -116,6 +129,8 @@ impl Shell {
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
         root.child(&composer).child(&footer);
+        #[cfg(feature = "runtime-host")]
+        root.child(&work_mode_label);
 
         let shell = Self {
             root,
@@ -131,6 +146,8 @@ impl Shell {
             composer,
             #[cfg(feature = "runtime-host")]
             work_mode: Rc::new(Cell::new(None)),
+            #[cfg(feature = "runtime-host")]
+            work_mode_label,
             #[cfg(feature = "runtime-host")]
             reasoning: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
@@ -222,7 +239,12 @@ impl Shell {
             (Some(mode), None) => format!(" {mode} "),
             (None, _) => String::new(),
         };
-        self.composer.bottom_title(title);
+        if !title.is_empty() && self.work_mode_label.text() != title {
+            // The label vocabulary is ASCII plus the single-cell middle dot.
+            self.work_mode_label.width(title.chars().count() as u16);
+            self.work_mode_label.set_text(title);
+        }
+        self.work_mode_label.visible(mode.is_some());
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -255,6 +277,11 @@ impl Shell {
         {
             self.mode_room.set(border && cols >= 11);
             self.reasoning_room.set(border && cols >= 25);
+            // Horizontal padding and the corner stay outside the label. Its
+            // bottom offset tracks the fixed footer, not the draft height.
+            self.work_mode_label
+                .position(Edge::Right, horizontal + 1)
+                .position(Edge::Bottom, vertical + gap + u16::from(chrome));
             self.layout_work_mode();
         }
         // The status strip shares the composer's inner edges, not its border.
@@ -308,7 +335,6 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .row()
         .bg(theme.background)
         .border(BorderStyle::Rounded)
-        .bottom_title_alignment(Alignment::Right)
         .border_color(RejenttDark::COMPOSER_BORDER)
         .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
@@ -517,8 +543,16 @@ mod tests {
         let area = shell.composer.rect();
         let row = (area.screen_y + f64::from(area.height) - 1.0) as u32;
         let bottom = frame.row(row);
-        assert!(bottom.find("Build").unwrap() > 40);
+        let x = bottom.split("Build").next().unwrap().chars().count() as u32;
+        assert!(x > 40);
         assert!(bottom.contains('╯'));
+        let cell = frame.cell(x, row).unwrap();
+        assert_eq!(cell.fg, RejenttDark::WORK_MODE_LABEL);
+        assert!(cell.attributes.contains(Attributes::BOLD));
+        let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
+        assert_eq!(edge.symbol, "─");
+        assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
+        assert!(!edge.attributes.contains(Attributes::BOLD));
         shell.set_work_mode(Some("Plan"));
         assert!(app.render().row(row).contains("Plan"));
         assert_eq!(shell.draft.text(), "Keep this draft");
