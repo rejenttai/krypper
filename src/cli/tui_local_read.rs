@@ -327,9 +327,33 @@ pub fn run_chat_session_message_events(
     let previous_count = chat.session().list_tasks().len();
     let context = super::chat_context::prepare(chat.session(), route, goal)?;
     let args = session_turn_arguments(route, goal);
-    let mut sink = FrontendFrameSink::new(deliver);
-    let answer = std::cell::RefCell::new(None);
+    let before_admission = chat.before_admission()?;
+    let admitted = std::cell::Cell::new(false);
+    let prepared = std::cell::RefCell::new(None);
     let title = std::cell::RefCell::new(None);
+    let mut deliver_admission = |frame: crate::streaming::StreamEnvelope| {
+        let starting = matches!(
+            frame.event,
+            crate::streaming::StreamEvent::TurnStarted { .. }
+        );
+        if starting && !admitted.get() && cancellation.requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "chat admission cancelled",
+            ));
+        }
+        deliver(frame)?;
+        if starting && !admitted.replace(true) && !cancellation.requested() {
+            *title.borrow_mut() = prepared.borrow_mut().take().map(
+                |request: io::Result<super::thread_title::PreparedTitle>| {
+                    request.and_then(super::thread_title::PreparedTitle::start)
+                },
+            );
+        }
+        Ok(())
+    };
+    let mut sink = FrontendFrameSink::new(&mut deliver_admission);
+    let answer = std::cell::RefCell::new(None);
     let execution = super::task::run_pinned_frontend_task_in_chat(
         &args,
         &mut sink,
@@ -337,7 +361,9 @@ pub fn run_chat_session_message_events(
         &context.goal,
         &|admitted, source| {
             if first_submission && !cancellation.requested() {
-                *title.borrow_mut() = Some(super::ThreadTitleJob::start(admitted, source));
+                *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
+                    admitted, source,
+                ));
             }
         },
         &|flag| cancellation.bind(flag),
@@ -345,6 +371,11 @@ pub fn run_chat_session_message_events(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
     );
+    if !admitted.get() {
+        // No decision or title request can run before the initial delivery
+        // succeeds. Restore the retained draft-independent Core state.
+        chat.restore_unadmitted(before_admission);
+    }
     let turn = match complete_frontend_result(execution, answer.into_inner()) {
         Ok(turn) => turn,
         Err(cause) => {

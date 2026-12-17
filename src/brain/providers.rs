@@ -197,7 +197,15 @@ impl ProviderProfileSource {
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, _prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        None
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        _prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         Err(ModelError::InvalidToolCall("title generation unavailable"))
     }
 
@@ -247,7 +255,15 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
 
 impl ProviderDecisionSource for OllamaDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.chat_connection_tag(thread))
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_title_request(prompt)
     }
 
@@ -266,13 +282,29 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 
 impl ProviderDecisionSource for GeminiDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.core.chat_connection_tag(thread, &[]))
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_title_request(prompt)
     }
 }
 impl ProviderDecisionSource for ResponsesDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.core.chat_connection_tag(thread, &[]))
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_title_request(prompt)
     }
 
@@ -309,7 +341,18 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(
+            self.core
+                .chat_connection_tag(thread, &[self.chat_workspace_selector()]),
+        )
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_title_request(prompt)
     }
 
@@ -338,7 +381,15 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
     #[cfg(feature = "tui")]
-    fn prepare_thread_title(&self, prompt: &str) -> Result<super::PreparedTitleRequest, ModelError> {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.chat_connection_tag(thread))
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_title_request(prompt)
     }
 
@@ -529,6 +580,11 @@ pub(crate) struct ModelDecisionSource {
 }
 
 impl ModelDecisionSource {
+    #[cfg(feature = "tui")]
+    pub(crate) fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        self.source.chat_connection(thread)
+    }
+
     #[cfg(feature = "tui")]
     pub(crate) fn prepare_thread_title(
         &self,
@@ -790,7 +846,30 @@ struct HostedSourceCore {
     extension_declarations: Vec<Value>,
 }
 
+#[cfg(feature = "tui")]
+pub(super) fn chat_connection_tag(
+    key: &[u8],
+    thread: uuid::Uuid,
+    endpoint: &str,
+    route: &[&str],
+) -> ring::hmac::Tag {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut tag = ring::hmac::Context::with_key(&key);
+    tag.update(b"rejentt-chat-connection-v1");
+    tag.update(thread.as_bytes());
+    for field in std::iter::once(endpoint).chain(route.iter().copied()) {
+        tag.update(&(field.len() as u64).to_be_bytes());
+        tag.update(field.as_bytes());
+    }
+    tag.sign()
+}
+
 impl HostedSourceCore {
+    #[cfg(feature = "tui")]
+    fn chat_connection_tag(&self, thread: uuid::Uuid, route: &[&str]) -> ring::hmac::Tag {
+        chat_connection_tag(self.api_key.as_bytes(), thread, &self.endpoint, route)
+    }
+
     fn new(
         model: impl Into<String>,
         api_key: impl Into<String>,

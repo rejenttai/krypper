@@ -32,6 +32,8 @@ pub struct ChatSessionList {
 pub struct ChatSession {
     session: TaskSession,
     path: PathBuf,
+    #[cfg(feature = "tui")]
+    workspace: PathBuf,
     // One writer for the entire open/resume lifetime; never share a live chat
     // across independent host processes.
     _lock: CredentialFileLock,
@@ -84,7 +86,10 @@ impl ChatSession {
     /// Apply only a result belonging to this exact thread and first task.
     /// A completed title is never overwritten by a late duplicate.
     #[cfg(feature = "tui")]
-    pub fn apply_generated_title(&mut self, result: super::GeneratedThreadTitle) -> io::Result<bool> {
+    pub fn apply_generated_title(
+        &mut self,
+        result: super::GeneratedThreadTitle,
+    ) -> io::Result<bool> {
         if result.thread_id != self.thread_id()
             || self.session.list_tasks()[0].id() != result.first_task_id
             || saved_title(&self.path)?.is_some()
@@ -236,6 +241,8 @@ impl ChatSession {
         let chat = Self {
             session,
             path,
+            #[cfg(feature = "tui")]
+            workspace: workspace.to_owned(),
             _lock: lock,
         };
         chat.save()?;
@@ -249,9 +256,53 @@ impl ChatSession {
         Ok(Self {
             session,
             path,
+            #[cfg(feature = "tui")]
+            workspace: workspace.to_owned(),
             _lock: lock,
         })
     }
+    #[cfg(feature = "tui")]
+    pub(super) fn verify_connection(
+        &self,
+        source: &crate::brain::ModelDecisionSource,
+    ) -> io::Result<()> {
+        let tag = source
+            .chat_connection(self.thread_id())
+            .ok_or_else(connection_refused)?;
+        let path = self.path.with_extension("connection");
+        if !self.has_first_submission() {
+            // No historical text exists yet. A refused first admission can
+            // leave a binding, but a later initial attempt may replace it.
+            return persist_private_file(&path, tag.as_ref(), "chat connection")
+                .map_err(io::Error::other);
+        }
+        let file = open_private_file(&path).map_err(|_| connection_refused())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(connection_refused());
+        }
+        ensure_private_permissions_with_source(&path, &metadata, "chat connection")
+            .map_err(io::Error::other)?;
+        let mut saved = Vec::new();
+        file.take(33).read_to_end(&mut saved)?;
+        if saved != tag.as_ref() {
+            return Err(connection_refused());
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "tui")]
+    pub(super) fn before_admission(&self) -> io::Result<TaskSession> {
+        let bytes = self.session.export_checkpoint().map_err(io::Error::other)?;
+        TaskSession::restore_checkpoint_in_workspace(&bytes, &self.workspace)
+            .map_err(io::Error::other)
+    }
+
+    #[cfg(feature = "tui")]
+    pub(super) fn restore_unadmitted(&mut self, before: TaskSession) {
+        self.session = before;
+    }
+
     fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
         let mut result = ChatSessionList {
             sessions: Vec::new(),
@@ -325,6 +376,14 @@ fn read_saved_session(
         ));
     }
     Ok((session, metadata.modified().ok()))
+}
+
+#[cfg(feature = "tui")]
+fn connection_refused() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "chat history cannot be sent to this connection; select its original connection or start a new thread",
+    )
 }
 
 fn saved_title(path: &Path) -> io::Result<Option<String>> {
@@ -493,6 +552,106 @@ mod tests {
         let (next, _) = chat.begin_submission("Try another read").unwrap();
         assert_ne!(next, task);
         assert_eq!(chat.thread_id(), id);
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn host_rejected_initial_boundary_does_not_retain_or_replay_the_draft() {
+        use crate::cli::{run_chat_session_message_events, LocalReadCancellation};
+        use crate::frontend::session_model::SessionModelRoute;
+        use crate::streaming::StreamEvent;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let thread_id = chat.thread_id();
+        let task_id = chat.session().list_tasks()[0].id();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+        };
+        let mut offered = 0;
+        let result = run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "refused private draft",
+            &LocalReadCancellation::default(),
+            &mut |frame| {
+                assert!(matches!(frame.event, StreamEvent::TurnStarted { .. }));
+                offered += 1;
+                Err(io::ErrorKind::BrokenPipe.into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(offered, 1);
+        assert_eq!(chat.title(), NEW_CHAT);
+        assert_eq!(chat.session().list_tasks()[0].id(), task_id);
+        assert_eq!(chat.session().list_tasks()[0].state(), TaskState::Pending);
+        chat.save().unwrap();
+        drop(chat);
+        let chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
+        let context = super::super::chat_context::prepare(chat.session(), &route, "retry").unwrap();
+        assert_eq!(context.goal, "retry");
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn retained_chat_refuses_a_different_connection_even_with_the_same_model() {
+        use crate::brain::ModelProvider;
+        use crate::cli::model_selection::prepare_model_source;
+        use std::net::SocketAddr;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let source = |port, model: &str| {
+            prepare_model_source(
+                Some(model.into()),
+                Some(ModelProvider::Ollama),
+                1,
+                SocketAddr::from(([127, 0, 0, 1], port)),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        chat.verify_connection(&source(11434, "first-model"))
+            .unwrap();
+        let (task, turn) = chat.begin_submission("Original history").unwrap();
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        let thread_id = chat.thread_id();
+        drop(chat);
+        let mut chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
+        assert_eq!(
+            chat.verify_connection(&source(11435, "first-model"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        chat.verify_connection(&source(11434, "another-model"))
+            .unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+        };
+        std::fs::remove_file(chat.path.with_extension("connection")).unwrap();
+        let error = crate::cli::run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "do not transfer this",
+            &crate::cli::LocalReadCancellation::default(),
+            &mut |_| panic!("unbound retained history must fail before admission"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(chat.session().list_tasks().len(), 1);
+        assert_eq!(
+            chat.session().list_tasks()[0].description(),
+            "Original history"
+        );
     }
 
     #[cfg(feature = "tui")]

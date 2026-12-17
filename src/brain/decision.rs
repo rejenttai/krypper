@@ -98,6 +98,17 @@ pub struct OllamaDecisionSource {
 
 impl OllamaDecisionSource {
     #[cfg(feature = "tui")]
+    pub(super) fn chat_connection_tag(&self, thread: uuid::Uuid) -> ring::hmac::Tag {
+        let address = self.address.to_string();
+        super::providers::chat_connection_tag(
+            b"ollama",
+            thread,
+            self.profile_endpoint.as_deref().unwrap_or(&address),
+            &[],
+        )
+    }
+
+    #[cfg(feature = "tui")]
     pub(super) fn prepare_title_request(
         &self,
         prompt: &str,

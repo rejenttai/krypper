@@ -280,6 +280,10 @@ where
         let Some(goal) = goal else {
             return usage_error(error, Some("task"), "chat needs a goal");
         };
+        #[cfg(feature = "tui")]
+        if let Some(source) = model_source.as_ref() {
+            chat.verify_connection(source)?;
+        }
         conversation_goal = Some(context);
         let (task_id, turn_id) = chat.begin_submission(&goal)?;
         if let Some(source) = model_source.as_ref() {

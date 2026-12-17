@@ -51,6 +51,13 @@ fn map_anthropic_assembly_error(error: super::streaming::AnthropicAssemblyError)
 
 impl AnthropicDecisionSource {
     #[cfg(feature = "tui")]
+    pub(super) fn chat_workspace_selector(&self) -> &str {
+        self.workspace_id
+            .as_ref()
+            .map_or("", |workspace| workspace.0.as_str())
+    }
+
+    #[cfg(feature = "tui")]
     pub(super) fn prepare_title_request(
         &self,
         prompt: &str,

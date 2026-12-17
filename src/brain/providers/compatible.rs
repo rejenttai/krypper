@@ -630,13 +630,39 @@ pub struct OpenAiCompatibleDecisionSource {
 
 impl OpenAiCompatibleDecisionSource {
     #[cfg(feature = "tui")]
+    pub(super) fn chat_connection_tag(&self, thread: uuid::Uuid) -> ring::hmac::Tag {
+        let mut route = Vec::new();
+        // A router's model can select a different upstream service.
+        if matches!(
+            self.provider,
+            Some(
+                OpenAiCompatibleProvider::OpenRouter
+                    | OpenAiCompatibleProvider::CloudflareAiGateway
+            )
+        ) {
+            route.push(self.core.model.as_str());
+        }
+        for (key, value) in &self.extra_headers {
+            route.push(key);
+            route.push(value);
+        }
+        self.core.chat_connection_tag(thread, &route)
+    }
+
+    #[cfg(feature = "tui")]
     pub(super) fn prepare_title_request(
         &self,
         prompt: &str,
     ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
         use crate::brain::thread_title::{parse, request, Protocol};
 
-        let body = request(Protocol::Chat, &self.core.model, prompt)?;
+        let mut body = request(Protocol::Chat, &self.core.model, prompt)?;
+        if self.provider == Some(OpenAiCompatibleProvider::OpenRouter) {
+            let mut request: Value =
+                serde_json::from_slice(&body).map_err(|_| ModelError::InvalidJson)?;
+            request["provider"] = json!({"allow_fallbacks": false});
+            body = encode_model_request(&request)?;
+        }
         let agent = self.core.agent.clone();
         let endpoint = self.core.endpoint.clone();
         let api_key = self.core.api_key.clone();

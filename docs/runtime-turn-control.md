@@ -92,8 +92,8 @@ pending.
 ## Model-generated thread titles
 
 The existing built-in provider adapters support a separate bounded, tool-free
-metadata request through the Brain thread-title module. The first successful,
-saved submission starts one worker using its selected provider/model. The
+metadata request through the Brain thread-title module. Only after the frontend accepts the initial `TurnStarted` event does the first
+submission start one worker using its original selected provider/model. The
 worker returns only an identity-correlated title suggestion; the owning host
 polls it and persists the result in a private title sidecar for the same
 Thread ID. Session listing and resume read that title, with the existing
@@ -102,11 +102,13 @@ cannot replace an already generated title. No agent task or turn is created,
 no tools are advertised, and the main stream does not wait for title output.
 
 This is an opt-in host integration; the native menu still must retain and
-poll the job and apply the result to the originating chat. Title generation
-currently starts after a successful saved first turn rather than at admission.
-Connection bindings from the catalog branch, manual rename fencing, cancellation
-of pending metadata jobs, provider-specific structured-output support, live
-provider tests, and exact-head verification remain outstanding. There is no
+poll the job and apply the result to the originating chat. A failed initial event delivery restores the prior private
+chat state and never turns an unadmitted draft into model history. Retained
+conversation input requires the original provider connection; a different or
+unverifiable connection is refused before any model request. The private
+connection binding is an opaque per-thread verifier, not a credential export.
+Provider-specific structured-output support and live provider tests remain
+outstanding. There is no
 extra runtime dependency or hard-coded provider/model preference.
 
 ## Review corrections: retained-host recovery and replay budget

@@ -19,14 +19,33 @@ pub struct ThreadTitleJob {
     cancelled: Arc<AtomicBool>,
 }
 
-impl ThreadTitleJob {
-    pub(super) fn start(chat: &ChatSession, source: &ModelDecisionSource) -> io::Result<Self> {
+pub(super) struct PreparedTitle {
+    thread_id: Uuid,
+    first_task_id: Uuid,
+    request: crate::brain::PreparedTitleRequest,
+}
+
+impl PreparedTitle {
+    pub(super) fn prepare(chat: &ChatSession, source: &ModelDecisionSource) -> io::Result<Self> {
         let thread_id = chat.thread_id();
         let first = &chat.session().list_tasks()[0];
         let first_task_id = first.id();
         let request = source
             .prepare_thread_title(first.description())
             .map_err(|_| io::Error::other("title request unavailable"))?;
+        Ok(Self {
+            thread_id,
+            first_task_id,
+            request,
+        })
+    }
+
+    pub(super) fn start(self) -> io::Result<ThreadTitleJob> {
+        let Self {
+            thread_id,
+            first_task_id,
+            request,
+        } = self;
         let (sender, result) = mpsc::sync_channel(1);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
@@ -47,9 +66,11 @@ impl ThreadTitleJob {
                     let _ = sender.send(generated);
                 }
             })?;
-        Ok(Self { result, cancelled })
+        Ok(ThreadTitleJob { result, cancelled })
     }
+}
 
+impl ThreadTitleJob {
     /// Poll without blocking the renderer. Discard the job after completion.
     pub fn try_result(&self) -> io::Result<Option<GeneratedThreadTitle>> {
         match self.result.try_recv() {
