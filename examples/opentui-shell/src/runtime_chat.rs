@@ -2,6 +2,8 @@
 //! host; the UI receives its typed metadata and correlated canonical answer.
 //! This is not multi-turn model memory, raw provider preview or a second loop.
 
+use crate::motion::title::{TitleMode, TitleStatus};
+use crate::queued_input::QueuedInput;
 use crate::{streaming_presentation::AssistantMessage, Shell};
 use opentui::prelude::*;
 use rejentt::cli::{
@@ -217,6 +219,10 @@ pub(crate) struct Chat {
     host: Host,
     running: Option<Running>,
     timer: Option<TimerId>,
+    title: TitleStatus,
+    queued: Option<QueuedInput>,
+    queue_ready: bool,
+    queue_armed: bool,
     invocations: usize,
 }
 
@@ -227,6 +233,10 @@ impl Chat {
             host,
             running: None,
             timer: None,
+            title: TitleStatus::new(app),
+            queued: None,
+            queue_ready: false,
+            queue_armed: false,
             invocations: 0,
         }));
         state.borrow().idle_footer();
@@ -236,19 +246,28 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 Self::submit(&keys, cx.app());
-            } else if (key.matches("esc") || key.matches("ctrl+c"))
+            } else if key.matches("tab")
                 && keys.borrow().running.is_some()
+                && keys.borrow().shell.draft.is_focused()
             {
                 cx.prevent_default();
                 cx.stop_propagation();
+                keys.borrow_mut().queue_draft(cx.app());
+            } else if key.matches("alt+up") && keys.borrow().queued.is_some() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().restore_queued(cx.app());
+            } else if key.matches("ctrl+c") {
+                cx.prevent_default();
+                cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
-                if key.matches("ctrl+c") {
-                    // Explicit exit is independent of a blocked provider wait.
-                    chat.cancel(cx.app());
-                    cx.app().quit();
-                } else {
-                    chat.cancel(cx.app());
-                }
+                chat.cancel(cx.app());
+                chat.title.set(cx.app(), TitleMode::Idle);
+                cx.app().quit();
+            } else if key.matches("esc") && keys.borrow().running.is_some() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().cancel(cx.app());
             }
         });
         state
@@ -268,32 +287,106 @@ impl Chat {
         self.shell.footer.set_text(label);
     }
 
+    fn show_queue(&self, app: &App) {
+        self.shell.queued.set_text(self.queued.as_ref().map_or_else(
+            String::new,
+            |queued| {
+                let preview: String = queued.goal.chars().take(80).collect();
+                let preview = preview.replace(['\n', '\t'], " ");
+                format!("↳ Queued next request: {preview} · Alt+Up to edit")
+            },
+        ));
+        self.shell.resize(app.size().0, app.size().1);
+    }
+
+    fn queue_draft(&mut self, app: &App) {
+        if self.queued.is_some() || self.invocations >= MAX_INVOCATIONS {
+            self.shell.footer.set_text("Queue full · draft retained");
+            return;
+        }
+        let Some(route) = self.host.route.clone() else {
+            return;
+        };
+        let goal = self.shell.draft.text();
+        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
+            self.shell.footer.set_text("Enter a nonempty, bounded message");
+            return;
+        }
+        self.queued = Some(QueuedInput { goal, route });
+        self.queue_ready = false;
+        self.queue_armed = true;
+        self.shell.draft.set_text("");
+        self.show_queue(app);
+    }
+
+    fn restore_queued(&mut self, app: &App) {
+        if !self.shell.draft.text().is_empty() {
+            self.shell.footer.set_text("Clear or submit current draft before editing queue");
+            return;
+        }
+        if let Some(queued) = self.queued.take() {
+            self.queue_ready = false;
+            self.queue_armed = false;
+            self.shell.draft.set_text(&queued.goal);
+            self.shell.draft.focus();
+            self.show_queue(app);
+            self.shell.footer.set_text("Queued request restored to draft");
+        }
+    }
+
+    fn dispatch_queued(state: &Rc<RefCell<Self>>, app: &App) {
+        let goal = {
+            let mut chat = state.borrow_mut();
+            if chat.running.is_some() || !chat.queue_ready {
+                return;
+            }
+            chat.queue_ready = false;
+            let Some(queued) = chat.queued.as_ref() else {
+                return;
+            };
+            if !queued.matches_route(chat.host.route.as_ref()) {
+                chat.shell.footer.set_text("Model changed · Alt+Up to review queued request");
+                return;
+            }
+            queued.goal.clone()
+        };
+        if Self::start(state, app, goal, false) {
+            let mut chat = state.borrow_mut();
+            chat.queued.take();
+            chat.show_queue(app);
+        }
+    }
+
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
+        let goal = state.borrow().shell.draft.text();
+        Self::start(state, app, goal, true);
+    }
+
+    fn start(state: &Rc<RefCell<Self>>, app: &App, goal: String, clear_draft: bool) -> bool {
         let mut chat = state.borrow_mut();
         if chat.running.is_some() {
-            // Do not silently submit a second independent invocation or
-            // represent it as steering. Keep the user's pending draft intact.
+            // Only explicit Tab queues a separate invocation. The native
+            // read-only host does not offer in-flight steering.
             chat.shell
                 .footer
-                .set_text("Task active · draft retained · Esc to interrupt");
-            return;
+                .set_text("Task active · Tab to queue · Esc to interrupt");
+            return false;
         }
         if chat.invocations >= MAX_INVOCATIONS {
             chat.shell
                 .footer
                 .set_text("Pilot history limit · restart to continue");
-            return;
+            return false;
         }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();
-            return;
+            return false;
         };
-        let goal = chat.shell.draft.text();
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
             chat.shell
                 .footer
                 .set_text("Enter a nonempty, bounded message");
-            return;
+            return false;
         }
         let workspace = chat.host.workspace.clone();
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
@@ -317,7 +410,7 @@ impl Chat {
             });
         let Ok(worker) = worker else {
             chat.shell.footer.set_text("Could not start task worker");
-            return;
+            return false;
         };
         chat.invocations += 1;
         let prompt = Text::new(app, format!("❯ {goal}"))
@@ -325,7 +418,10 @@ impl Chat {
             .shrink(0.0);
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
-        chat.shell.draft.set_text("");
+        if clear_draft {
+            chat.shell.draft.set_text("");
+        }
+        chat.title.set(app, TitleMode::Working);
         chat.shell.footer.set_text("Starting task…");
         chat.shell.status.start_loading(app);
         chat.shell.resize(app.size().0, app.size().1);
@@ -345,7 +441,9 @@ impl Chat {
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
             tick.borrow_mut().drain(cx.app());
+            Self::dispatch_queued(&tick, cx.app());
         }));
+        true
     }
 
     fn cancel(&mut self, app: &App) {
@@ -353,6 +451,8 @@ impl Chat {
             if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
             }
+            self.queue_ready = false;
+            self.queue_armed = false;
             running.cancellation.request();
             self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
@@ -539,6 +639,7 @@ impl Chat {
         }
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
+        let cancelled = running.cancellation.requested();
         let mut assistant = running.assistant;
         let projection = running.projection;
         let submitted = running.submitted;
@@ -546,6 +647,8 @@ impl Chat {
         let joined = running.worker.join().is_ok();
         let mut label = "Task result unavailable";
         let mut delivery_incomplete = false;
+        let mut confirmed_reply = false;
+        let mut paused = false;
         if let (true, Some(Ok(result))) = (joined, result) {
             delivery_incomplete = result.event_delivery_error.is_some();
             let outcome = terminal_outcome(&projection, &result);
@@ -565,6 +668,7 @@ impl Chat {
                         });
                         label = if message.complete(&reply.text).is_ok() {
                             assistant.take();
+                            confirmed_reply = true;
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
                             } else {
@@ -578,7 +682,10 @@ impl Chat {
                     }
                 }
                 (Some(TaskInvocationOutcome::Cancelled), 130) => label = "Cancelled",
-                (Some(TaskInvocationOutcome::Paused), 0) => label = "Paused",
+                (Some(TaskInvocationOutcome::Paused), 0) => {
+                    paused = true;
+                    label = "Paused";
+                }
                 (Some(TaskInvocationOutcome::Failed), _) => label = "Failed",
                 _ => {}
             }
@@ -605,6 +712,19 @@ impl Chat {
         if delivery_incomplete {
             summary.push_str(" · Live updates interrupted");
         }
+        self.queue_ready = self.queue_armed && confirmed_reply && !cancelled && !delivery_incomplete;
+        self.queue_armed = false;
+        if self.queued.is_some() && !self.queue_ready {
+            summary.push_str(" · Queue held · Alt+Up to edit");
+        }
+        self.title.set(
+            app,
+            if paused {
+                TitleMode::Paused
+            } else {
+                TitleMode::Idle
+            },
+        );
         self.shell.footer.set_text(summary);
     }
 

@@ -10,6 +10,8 @@ mod working_status;
 #[allow(dead_code)]
 mod motion;
 #[cfg(feature = "runtime-host")]
+mod queued_input;
+#[cfg(feature = "runtime-host")]
 mod runtime_chat;
 
 use opentui::prelude::*;
@@ -28,6 +30,7 @@ struct Shell {
     workspace: Text,
     transcript: ScrollBox,
     status: working_status::WorkingStatus,
+    queued: Text,
     prompt: Text,
     draft: Textarea,
     composer: View,
@@ -47,6 +50,12 @@ impl Shell {
             .min_height(0)
             .grow(1.0);
         let status = working_status::WorkingStatus::new(app);
+        let queued = Text::new(app, "")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .visible(false);
         let (composer, prompt, draft) = mount_composer(app);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
@@ -59,6 +68,7 @@ impl Shell {
             .child(&workspace)
             .child(&transcript)
             .child(status.widget())
+            .child(&queued)
             .child(&composer)
             .child(&footer);
 
@@ -67,6 +77,7 @@ impl Shell {
             workspace,
             transcript,
             status,
+            queued,
             prompt,
             draft,
             composer,
@@ -105,10 +116,13 @@ impl Shell {
         self.prompt.visible(content_cols >= 3);
 
         self.status.set_room(rows >= 8 && cols >= 12);
+        self.queued
+            .visible(rows >= 10 && cols >= 12 && !self.queued.text().is_empty());
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2
             + gap * 2
-            + u16::from(self.status.widget().is_visible());
+            + u16::from(self.status.widget().is_visible())
+            + u16::from(self.queued.is_visible());
         let available = rows.saturating_sub(reserved);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
