@@ -1,0 +1,24 @@
+[package]
+name = "rejentt-opentui-shell"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.89"
+license = "Apache-2.0"
+publish = false
+
+# Isolated renderer qualification executable, not a shipped Rejentt binary.
+# Keep the existing workspace, lockfile and default installation untouched.
+[workspace]
+resolver = "2"
+
+[features]
+runtime-host = ["dep:rejentt"]
+
+[dependencies]
+opentui = "=0.9.18"
+# Reuse the existing authorized frontend host. The old renderer is not
+# launched. This remains an isolated, opt-in qualification executable.
+rejentt = { path = "../..", features = ["tui"], optional = true }
+
+[patch.crates-io]
+crossterm = { path = "../../vendor/crossterm-0.29.0" }

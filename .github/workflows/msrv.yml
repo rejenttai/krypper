@@ -40,6 +40,10 @@ jobs:
         run: cargo test --all-targets --locked
       - name: Check the optional App Server binary and probe on the minimum supported Rust version
         run: cargo check --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
+      - name: Qualify the isolated OpenTUI native renderer on Linux
+        if: hashFiles('examples/opentui-shell/Cargo.toml') != ''
+        timeout-minutes: 10
+        run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate with the minimum supported Rust version
         run: cargo test -p rejentt-sandbox --all-targets --locked
       - name: Test documentation examples with the minimum supported Rust version
