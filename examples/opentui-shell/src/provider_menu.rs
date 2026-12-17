@@ -200,7 +200,13 @@ impl ProviderMenu {
     }
 
     fn info(&mut self, app: &App, message: &str) {
-        self.show_form(app, Page::Info, "Connection information", message, "Enter / Esc to close");
+        self.show_form(
+            app,
+            Page::Info,
+            "Connection information",
+            message,
+            "Enter / Esc to close",
+        );
     }
 
     pub(crate) fn open_providers(&mut self, app: &App) {
@@ -223,12 +229,19 @@ impl ProviderMenu {
                 2
             }
         });
-        self.show_rows(app, "Connect provider · Enter to choose · Esc close", rows);
+        self.show_rows(
+            app,
+            "Connect provider · Enter to choose · Esc close",
+            rows,
+        );
     }
 
     pub(crate) fn open_models(&mut self, app: &App, provider: Option<&str>) {
         let Ok(groups) = configured_model_groups_for_current_user() else {
-            self.info(app, "Could not read model settings. Check rejentt setup --status.");
+            self.info(
+                app,
+                "Could not read model settings. Check rejentt setup --status.",
+            );
             return;
         };
         let mut rows = model_rows(&groups, provider);
@@ -273,7 +286,10 @@ impl ProviderMenu {
                         }) {
                             return MenuAction::Select(route);
                         }
-                        self.info(app, "Model configuration changed. Reopen the model menu.");
+                        self.info(
+                            app,
+                            "Model configuration changed. Reopen the model menu.",
+                        );
                     }
                     None => {}
                 }
@@ -323,7 +339,9 @@ impl ProviderMenu {
                         );
                         self.info(app, &info);
                     }
-                    Ok(false) => self.heading.set_text("Settings busy · Enter to retry · Esc cancel"),
+                    Ok(false) => {
+                        self.heading.set_text("Settings busy · Enter to retry · Esc cancel");
+                    }
                     Err(_) => self.info(app, "Could not save profile. Check rejentt setup --status."),
                 }
                 MenuAction::Stay
@@ -376,9 +394,8 @@ impl ProviderMenu {
 }
 
 fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[ConfiguredModelGroup<'_>]>) -> Row {
-    let configured = groups.is_some_and(|groups| {
-        groups.iter().any(|group| group.provider_id == entry.id)
-    });
+    let configured =
+        groups.is_some_and(|groups| groups.iter().any(|group| group.provider_id == entry.id));
     let method = if configured {
         "Configured · access unverified".to_owned()
     } else if let Some(reason) = unavailable_reason(&entry.id) {
@@ -447,8 +464,7 @@ fn review_lines(pending: &PendingCatalogProfile, cols: u16) -> String {
 
 fn review_fits(pending: &PendingCatalogProfile, cols: u16, rows: u16) -> bool {
     cols >= 24
-        && review_lines(pending, cols).lines().count()
-            <= usize::from(rows.saturating_sub(8))
+        && review_lines(pending, cols).lines().count() <= usize::from(rows.saturating_sub(8))
 }
 
 fn review_text(pending: &PendingCatalogProfile, cols: u16, rows: u16) -> String {

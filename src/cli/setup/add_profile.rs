@@ -201,13 +201,11 @@ pub struct PendingCatalogProfile {
 impl PendingCatalogProfile {
     /// Prepare a trusted preset or explicit cloud destination without writing
     /// settings, accepting a secret, or contacting a provider.
-    pub fn prepare(
-        catalog_id: &str,
-        profile_id: &str,
-        endpoint: Option<&str>,
-    ) -> io::Result<Self> {
+    pub fn prepare(catalog_id: &str, profile_id: &str, endpoint: Option<&str>) -> io::Result<Self> {
         if !cfg!(unix) || !is_profile_id_candidate(profile_id) {
-            return Err(io::Error::other("Invalid profile ID or unsupported platform"));
+            return Err(io::Error::other(
+                "Invalid profile ID or unsupported platform",
+            ));
         }
         let input = match (
             catalog_endpoint(catalog_id),

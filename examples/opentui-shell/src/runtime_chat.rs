@@ -234,13 +234,6 @@ impl Chat {
                 }
                 return;
             }
-            if key.matches("ctrl+p") && keys.borrow().running.is_none() {
-                cx.prevent_default();
-                cx.stop_propagation();
-                let mut chat = keys.borrow_mut();
-                chat.menu.open_models(cx.app(), None);
-                return;
-            }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -274,10 +267,10 @@ impl Chat {
 
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · /connect · Ctrl+P models".to_owned(),
+            || "Manual model required · /connect · /models".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · Ctrl+P models",
+                    "{} · {} · Ask / read-only · /models",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )

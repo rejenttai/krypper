@@ -105,7 +105,7 @@ Additional route references: [OpenCode external agents](https://opencode.ai/docs
 ### Native terminal connection browser (experimental OpenTUI host)
 
 In the opt-in runtime-chat pilot, `/connect` opens a searchable offline
-provider directory; `/models`, `/model`, or Ctrl+P opens configured built-in
+provider directory; `/models` (or `/model`) opens configured built-in
 model choices. Enter selects the exact provider/model pair for the current
 session; Esc closes the browser and restores the composer. The provider
 menu can create reviewed compatible/explicit cloud profiles without editing
