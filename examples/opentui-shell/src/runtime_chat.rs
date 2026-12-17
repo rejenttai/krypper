@@ -870,6 +870,43 @@ mod tests {
     }
 
     #[test]
+    fn a_slash_inside_the_draft_is_literal_even_after_a_newline_or_whitespace() {
+        for (prefix, literal) in [
+            ("อ่านไฟล์ ", "/"),
+            ("note\n", "/settings"),
+            (" ", "/settings"),
+        ] {
+            let (app, chat) = test_chat(24);
+            app.paste(prefix);
+            app.paste(literal);
+            app.render();
+            assert_eq!(
+                chat.borrow().shell.draft.text(),
+                format!("{prefix}{literal}")
+            );
+            assert!(!chat.borrow().slash.is_visible(&app));
+            app.press("enter");
+            assert!(!chat.borrow().menu.is_open());
+            assert_eq!(
+                chat.borrow().shell.draft.text(),
+                format!("{prefix}{literal}")
+            );
+        }
+    }
+
+    #[test]
+    fn initial_slash_suggestions_still_activate_on_enter() {
+        let (app, chat) = test_chat(24);
+        app.type_text("/set");
+        app.render();
+        assert!(chat.borrow().slash.is_visible(&app));
+        assert_eq!(chat.borrow().slash.selected(), Some(Command::Settings));
+        app.press("enter");
+        assert!(chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.text().is_empty());
+    }
+
+    #[test]
     fn resize_keeps_active_command_row_in_view() {
         let (app, chat) = test_chat(24);
         app.press("ctrl+p");

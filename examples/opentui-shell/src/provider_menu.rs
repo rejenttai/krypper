@@ -154,7 +154,10 @@ impl Command {
     }
 
     pub(crate) fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
+        if !text.starts_with('/') {
+            return None;
+        }
+        let text = text.trim_end();
         Self::ALL.into_iter().find(|command| {
             command.slash() == text || (*command == Self::Models && text == "/model")
         })
@@ -558,6 +561,7 @@ impl SlashMenu {
     pub(crate) fn is_visible(&self, app: &App) -> bool {
         let (_, rows) = app.size();
         self.open
+            && slash_query(&self.shell.draft.text()).is_some()
             && self
                 .shell
                 .slash_geometry
@@ -1476,6 +1480,10 @@ mod tests {
         slash.close(&app);
         assert_eq!(shell.draft.text(), "/set");
         assert_eq!(Command::parse("/model"), Some(Command::Models));
+        for literal in [" /settings", "\t/settings", "\n/settings"] {
+            assert_eq!(Command::parse(literal), None, "{literal:?}");
+        }
+        assert_eq!(Command::parse("/settings "), Some(Command::Settings));
         assert!(slash_query("/tmp/path").is_none());
         assert!(slash_query("read /settings").is_none());
     }
