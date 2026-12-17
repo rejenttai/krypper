@@ -312,10 +312,10 @@ impl CompatibleStream {
                 let name = name
                     .as_str()
                     .ok_or_else(|| framing.invalid_call("invalid streamed function name"))?;
-                // Once argument data starts, the name is fixed by the
-                // accepted framing. A late fragment must not transform a
-                // provisionally displayed completion into another tool.
-                if !name.is_empty() && !self.arguments.is_empty() {
+                // Some providers fragment the function name and arguments
+                // concurrently. Accept those fragments until a completion
+                // could be displayed; never change that completion afterward.
+                if !name.is_empty() && self.name == "complete_task" && !self.arguments.is_empty() {
                     return Err(
                         framing.invalid_call("streamed function name changed after arguments")
                     );
