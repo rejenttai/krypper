@@ -409,13 +409,17 @@ fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str
     {
         return Err("invalid provider profile endpoint");
     }
-    if profile.catalog_provider_id.as_ref().is_some_and(|catalog_id| {
-        catalog_id.is_empty()
-            || catalog_id.len() > 128
-            || !catalog_id
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-    }) {
+    if profile
+        .catalog_provider_id
+        .as_ref()
+        .is_some_and(|catalog_id| {
+            catalog_id.is_empty()
+                || catalog_id.len() > 128
+                || !catalog_id
+                    .bytes()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+        })
+    {
         return Err("invalid catalog provider ID");
     }
     let expected_reference = format!("profile:{id}:api-key");
@@ -507,10 +511,8 @@ mod tests {
         }
         let profiles = load_provider_profiles(&path).unwrap();
         assert_eq!(profiles.len(), 32);
-        let overflow = compatible_profile(
-            "overflow",
-            "https://example.invalid/v1/chat/completions",
-        );
+        let overflow =
+            compatible_profile("overflow", "https://example.invalid/v1/chat/completions");
         assert!(add_profile(&path, overflow).is_err());
         assert_eq!(load_provider_profiles(&path).unwrap(), profiles);
     }
