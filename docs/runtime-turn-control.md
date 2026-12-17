@@ -204,3 +204,16 @@ and automatic fallback retain their current behavior. Exact full-request token
 counting, provider-native remote compaction, durable active-turn checkpointing,
 renderer-specific progress handling and live provider qualification remain
 separate acceptance gaps. No additional runtime, dependency or tool authority.
+
+## Runtime ownership and headless hosts
+
+The context policy and semantic projection live in `src/runtime/context_management.rs`,
+compiled without the TUI feature. The existing task runner owns retained-chat
+context planning, validates the pinned connection, and performs compaction only
+after admission. The renderer-independent session host provides a submission
+API through `rejentt::runtime`; TUI-named functions/types remain compatibility
+exports. A future app server can call the same host API and deliver its events
+without linking a terminal renderer. The runtime samples reported usage itself,
+regardless of whether a frontend subscribed to usage events. No TUI owns the
+budget, summary, checkpoint, or compaction trigger. Original evidence stays in
+Harness. No change to provider permissions, fallback authority or dependencies.

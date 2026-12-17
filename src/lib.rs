@@ -17,6 +17,7 @@ pub mod harness;
 mod http_tls;
 pub mod memory;
 pub mod routing;
+pub mod runtime;
 pub mod streaming;
 pub mod task_lifecycle;
 pub(crate) mod tools;

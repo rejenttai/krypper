@@ -2,9 +2,7 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
-#[cfg(feature = "tui")]
 mod chat_context;
-#[cfg(feature = "tui")]
 pub use self::chat_context::ChatContextReport;
 mod chat_session;
 pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
@@ -33,14 +31,10 @@ mod setup_probe;
 mod task;
 mod task_args;
 mod task_history;
-#[cfg(feature = "tui")]
 mod thread_title;
-#[cfg(feature = "tui")]
 pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
-#[cfg(feature = "tui")]
-mod tui_local_read;
-#[cfg(feature = "tui")]
-pub use self::tui_local_read::{
+mod session_host;
+pub use self::session_host::{
     run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
     run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
     run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace, TuiChatMessageTurn,

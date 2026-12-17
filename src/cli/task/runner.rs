@@ -262,12 +262,14 @@ where
     }
 
     let mut owned_session;
-    let mut conversation_goal = None;
+    let mut pending_chat_context = None;
     let retained = host.retained_chat;
     let (session, task_id, turn_id, goal, history_start) = if let Some(retained) = retained {
         let super::RetainedChat {
             chat,
-            context,
+            route,
+            cancelled,
+            report,
             on_admission,
         } = retained;
         if early_task_session.is_some()
@@ -283,9 +285,14 @@ where
         let source = model_source
             .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
-        #[cfg(feature = "tui")]
         chat.verify_connection(source)?;
-        conversation_goal = Some(context(chat, source)?);
+        let context = super::super::chat_context::prepare(chat.session(), route, &goal)?;
+        pending_chat_context = Some(super::PendingChatContext {
+            context,
+            path: chat.compaction_path(),
+            cancelled,
+            report,
+        });
         let (task_id, turn_id) = chat.begin_submission(&goal)?;
         if let Some(source) = model_source.as_ref() {
             on_admission(chat, source);
@@ -510,7 +517,7 @@ where
         TaskTurnOptions {
             task_id,
             goal: &goal,
-            conversation_goal: conversation_goal.as_deref(),
+            pending_chat_context,
             max_actions,
             verified,
             verify_files: &verify_files,

@@ -196,12 +196,10 @@ impl ProviderProfileSource {
 
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         None
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         _prompt: &str,
@@ -257,12 +255,10 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
 }
 
 impl ProviderDecisionSource for OllamaDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.chat_connection_tag(thread))
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         prompt: &str,
@@ -285,12 +281,10 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 }
 
 impl ProviderDecisionSource for GeminiDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.core.chat_connection_tag(thread, &[]))
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         prompt: &str,
@@ -300,12 +294,10 @@ impl ProviderDecisionSource for GeminiDecisionSource {
     }
 }
 impl ProviderDecisionSource for ResponsesDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.core.chat_connection_tag(thread, &[]))
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         prompt: &str,
@@ -346,7 +338,6 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(
             self.core
@@ -354,7 +345,6 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
         )
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         prompt: &str,
@@ -387,12 +377,10 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 }
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
-    #[cfg(feature = "tui")]
     fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         Some(self.chat_connection_tag(thread))
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_metadata(
         &self,
         prompt: &str,
@@ -585,19 +573,16 @@ pub(crate) struct ModelDecisionSource {
     source: Box<dyn ProviderDecisionSource>,
     observation_context_budget_bytes: Option<usize>,
     last_observation_compaction: Option<ObservationCompactionReport>,
-    #[cfg(feature = "tui")]
-    active_context: Option<super::context_management::ActiveContext>,
-    #[cfg(feature = "tui")]
+    active_context: Option<crate::runtime::context_management::ActiveContext>,
     semantic_compacted: bool,
+    context_usage: Option<ModelTokenUsage>,
 }
 
 impl ModelDecisionSource {
-    #[cfg(feature = "tui")]
     pub(crate) fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
         self.source.chat_connection(thread)
     }
 
-    #[cfg(feature = "tui")]
     pub(crate) fn prepare_thread_title(
         &self,
         prompt: &str,
@@ -606,7 +591,6 @@ impl ModelDecisionSource {
             .prepare_metadata(prompt, super::thread_title::MetadataKind::Title)
     }
 
-    #[cfg(feature = "tui")]
     pub(crate) fn summarize_chat(
         &self,
         prompt: &str,
@@ -644,10 +628,9 @@ impl ModelDecisionSource {
             source,
             observation_context_budget_bytes: None,
             last_observation_compaction: None,
-            #[cfg(feature = "tui")]
             active_context: None,
-            #[cfg(feature = "tui")]
             semantic_compacted: false,
+            context_usage: None,
         }
     }
 
@@ -685,7 +668,6 @@ impl ModelDecisionSource {
                 tool_call_id: None,
             };
         }
-        #[cfg(feature = "tui")]
         let semantic = match self.prepare_semantic_context(goal, observations, cancellation) {
             Ok(value) => value,
             Err(error) => {
@@ -700,7 +682,6 @@ impl ModelDecisionSource {
                 };
             }
         };
-        #[cfg(feature = "tui")]
         let (goal, observations) = semantic.as_ref().map_or((goal, observations), |(goal, n)| {
             (goal.as_str(), &observations[*n..])
         });
@@ -709,6 +690,11 @@ impl ModelDecisionSource {
             Ok(None) => decide(self.source.as_mut(), goal, observations),
             Err(error) => Err(error),
         };
+        if let Some(context) = self.active_context.as_mut() {
+            let usage = self.source.take_token_usage();
+            context.record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
+            self.context_usage = usage;
+        }
         let selection = selection.unwrap_or_else(|error| DecisionSelection {
             action: action_from_error(error),
             tool_call_id: None,
@@ -731,33 +717,35 @@ impl ModelDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_text: &mut dyn FnMut(String),
     ) -> DecisionSelection {
-        self.choose_with_context(goal, observations, cancellation, |source, goal, observations| {
-            source.choose_action_with_text_deltas(
-                goal,
-                observations,
-                guidance,
-                cancellation,
-                on_text,
-            )
-        })
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                source.choose_action_with_text_deltas(
+                    goal,
+                    observations,
+                    guidance,
+                    cancellation,
+                    on_text,
+                )
+            },
+        )
     }
 
-    #[cfg(feature = "tui")]
     pub(crate) fn enable_semantic_context(
         &mut self,
-        budget: super::context_management::ContextBudget,
+        budget: crate::runtime::context_management::ContextBudget,
         pre_turn_compacted: bool,
     ) {
-        self.active_context = Some(super::context_management::ActiveContext::new(budget));
+        self.active_context = Some(crate::runtime::context_management::ActiveContext::new(budget));
         self.semantic_compacted = pre_turn_compacted;
     }
 
-    #[cfg(feature = "tui")]
     pub(crate) fn take_semantic_compaction(&mut self) -> bool {
         std::mem::take(&mut self.semantic_compacted)
     }
 
-    #[cfg(feature = "tui")]
     fn prepare_semantic_context(
         &mut self,
         goal: &str,
@@ -779,9 +767,9 @@ impl ModelDecisionSource {
                         prompt,
                         super::thread_title::MetadataKind::Compaction { max_bytes },
                     )
-                    .map_err(|_| super::context_management::compaction_failed())?;
-                let summary = request()
-                    .map_err(|_| super::context_management::compaction_failed())?;
+                    .map_err(|_| crate::runtime::context_management::compaction_failed())?;
+                let summary =
+                    request().map_err(|_| crate::runtime::context_management::compaction_failed())?;
                 if task_cancellation_requested(cancellation) {
                     return Err(std::io::ErrorKind::Interrupted.into());
                 }
@@ -810,6 +798,7 @@ impl ModelDecisionSource {
 
     fn clear_attempt_diagnostics(&mut self) {
         self.last_observation_compaction = None;
+        self.context_usage = None;
         // Unread token observations describe the previous provider call,
         // even if the new attempt stops before it can call the provider.
         let _ = self.source.take_token_usage();
@@ -847,12 +836,9 @@ impl ModelDecisionSource {
     }
 
     pub(crate) fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
-        let usage = self.source.take_token_usage();
-        #[cfg(feature = "tui")]
-        if let Some(context) = self.active_context.as_mut() {
-            context.record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
-        }
-        usage
+        self.context_usage
+            .take()
+            .or_else(|| self.source.take_token_usage())
     }
 
     pub(crate) fn ollama_source_mut(&mut self) -> Option<&mut OllamaDecisionSource> {
@@ -937,9 +923,14 @@ impl BoundedDecisionSource for ModelDecisionSource {
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
     ) -> DecisionSelection {
-        self.choose_with_context(goal, observations, cancellation, |source, goal, observations| {
-            Ok(source.choose_action_with_metadata(goal, observations, guidance, cancellation))
-        })
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                Ok(source.choose_action_with_metadata(goal, observations, guidance, cancellation))
+            },
+        )
     }
 }
 
@@ -953,7 +944,6 @@ struct HostedSourceCore {
     extension_declarations: Vec<Value>,
 }
 
-#[cfg(feature = "tui")]
 pub(super) fn chat_connection_tag(
     key: &[u8],
     thread: uuid::Uuid,
@@ -972,7 +962,6 @@ pub(super) fn chat_connection_tag(
 }
 
 impl HostedSourceCore {
-    #[cfg(feature = "tui")]
     fn chat_connection_tag(&self, thread: uuid::Uuid, route: &[&str]) -> ring::hmac::Tag {
         chat_connection_tag(self.api_key.as_bytes(), thread, &self.endpoint, route)
     }

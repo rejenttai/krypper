@@ -5,8 +5,6 @@
 
 mod action;
 mod context;
-#[cfg(feature = "tui")]
-pub(crate) mod context_management;
 mod decision;
 mod dto;
 mod errors;
@@ -21,9 +19,7 @@ mod providers;
 pub(crate) use providers::streaming as provider_streaming;
 mod reflection;
 mod request;
-#[cfg(feature = "tui")]
 mod thread_title;
-#[cfg(feature = "tui")]
 pub(crate) use thread_title::PreparedTitleRequest;
 mod tool_set;
 mod tools_schema;

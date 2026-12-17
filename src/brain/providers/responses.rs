@@ -36,7 +36,6 @@ pub struct ResponsesDecisionSource {
 }
 
 impl ResponsesDecisionSource {
-    #[cfg(feature = "tui")]
     pub(super) fn prepare_metadata_request(
         &self,
         prompt: &str,

@@ -33,7 +33,6 @@ pub struct GeminiDecisionSource {
 }
 
 impl GeminiDecisionSource {
-    #[cfg(feature = "tui")]
     pub(super) fn prepare_metadata_request(
         &self,
         prompt: &str,

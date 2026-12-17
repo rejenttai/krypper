@@ -3,12 +3,12 @@
 //! Checkpoint history stays authoritative. This module only prepares the
 //! model input and a derived semantic summary, never tool authority.
 
-use crate::frontend::session_model::SessionModelRoute;
-use crate::task_lifecycle::{TaskSession, TaskState, TurnOutcome};
-use crate::brain::context_management::{
+use crate::runtime::context_management::{
     compaction_failed, context_too_large, prefix_at_boundary, semantic_projection, ContextBudget,
     SummaryCheckpoint,
 };
+use crate::frontend::session_model::SessionModelRoute;
+use crate::task_lifecycle::{TaskSession, TaskState, TurnOutcome};
 use serde_json::json;
 use std::io::{self, Read};
 
@@ -116,7 +116,7 @@ fn save_summary(path: &std::path::Path, checkpoint: &SummaryCheckpoint) -> io::R
 impl ChatContext {
     pub(super) fn compact(
         &mut self,
-        chat: &super::ChatSession,
+        path: &std::path::Path,
         current: &str,
         source: &mut crate::brain::ModelDecisionSource,
         cancelled: impl Fn() -> bool,
@@ -125,8 +125,8 @@ impl ChatContext {
             source.enable_semantic_context(self.budget, false);
             return Ok(self.goal.clone());
         }
-        let path = chat.compaction_path();
-        let cache = load_summary(&path);
+        let cache = load_summary(path);
+        let mut generated = false;
         let (goal, checkpoint) = semantic_projection(
             &self.exchanges,
             current,
@@ -142,16 +142,17 @@ impl ChatContext {
                 if cancelled() {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
+                generated = true;
                 Ok(summary)
             },
         )?;
         if cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        save_summary(&path, &checkpoint)?;
+        save_summary(path, &checkpoint)?;
         self.report.omitted_exchanges = 0;
         self.report.semantic_compacted_exchanges = checkpoint.covered;
-        source.enable_semantic_context(self.budget, true);
+        source.enable_semantic_context(self.budget, generated);
         Ok(goal)
     }
 }

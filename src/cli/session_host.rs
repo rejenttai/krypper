@@ -1,4 +1,5 @@
-//! Narrow task host entry for the interactive frontend's local read pilot.
+//! Renderer-independent session host over the existing runtime and task runner.
+//! Legacy TUI-named entry points are compatibility shims, not UI policy.
 
 use crate::task_lifecycle::TaskSession;
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
@@ -326,8 +327,7 @@ pub fn run_chat_session_message_events(
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
     let previous_count = chat.session().list_tasks().len();
-    let context =
-        std::cell::RefCell::new(super::chat_context::prepare(chat.session(), route, goal)?);
+    let context_report = std::cell::RefCell::new(None);
     let args = session_turn_arguments(route, goal);
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
@@ -358,18 +358,18 @@ pub fn run_chat_session_message_events(
     let execution = super::task::run_pinned_frontend_task_in_chat(
         &args,
         &mut sink,
-        chat,
-        &|chat, source| {
-            context
-                .borrow_mut()
-                .compact(chat, goal, source, || cancellation.requested())
-        },
-        &|admitted, source| {
-            if first_submission && !cancellation.requested() {
-                *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
-                    admitted, source,
-                ));
-            }
+        super::task::RetainedChat {
+            chat,
+            route,
+            cancelled: &|| cancellation.requested(),
+            report: &context_report,
+            on_admission: &|admitted, source| {
+                if first_submission && !cancellation.requested() {
+                    *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
+                        admitted, source,
+                    ));
+                }
+            },
         },
         &|flag| cancellation.bind(flag),
         &|session_id, task_id, turn_id, result| {
@@ -412,7 +412,9 @@ pub fn run_chat_session_message_events(
     Ok(TuiChatMessageTurn {
         turn,
         save_error,
-        context: context.into_inner().report,
+        context: context_report
+            .into_inner()
+            .ok_or_else(|| io::Error::other("runtime did not prepare chat context"))?,
         title_job,
         title_error,
     })

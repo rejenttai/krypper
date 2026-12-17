@@ -35,7 +35,7 @@ use output::{
 pub(super) struct TaskTurnOptions<'a> {
     pub(super) task_id: uuid::Uuid,
     pub(super) goal: &'a str,
-    pub(super) conversation_goal: Option<&'a str>,
+    pub(super) pending_chat_context: Option<super::PendingChatContext<'a>>,
     pub(super) max_actions: usize,
     pub(super) verified: bool,
     pub(super) verify_files: &'a [PathBuf],
@@ -80,7 +80,7 @@ pub(super) fn run_task_turns(
     let TaskTurnOptions {
         task_id,
         goal,
-        conversation_goal,
+        pending_chat_context,
         max_actions,
         verified,
         verify_files,
@@ -139,6 +139,18 @@ pub(super) fn run_task_turns(
             usage_turn_announced = true;
         }
     }
+    // The initial TurnStarted delivery is the admission fence. No semantic
+    // request is dispatched until the runtime has crossed it successfully.
+    let conversation_goal = if let Some(mut pending) = pending_chat_context {
+        let Some(TaskDecisionSource::Single { source, .. }) = task_decision_source.as_mut() else {
+            return Err(io::Error::other("retained chat requires its pinned model connection"));
+        };
+        let projected = pending.context.compact(&pending.path, goal, source, pending.cancelled)?;
+        pending.report.replace(Some(pending.context.report));
+        Some(projected)
+    } else {
+        None
+    };
     loop {
         let mut displayed_observations = 0;
         let mut preceding_turns = Vec::new();
@@ -253,7 +265,7 @@ pub(super) fn run_task_turns(
                                     usage_delivery_error.get_or_insert(cause);
                                 }
                             }
-                            let decision_goal = conversation_goal.unwrap_or(decision_goal);
+                            let decision_goal = conversation_goal.as_deref().unwrap_or(decision_goal);
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
@@ -339,7 +351,6 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Cancel);
                             }
                             let action = selection.action.clone();
-                            #[cfg(feature = "tui")]
                             if let TaskDecisionSource::Single { source, .. } = decision_source {
                                 if source.take_semantic_compaction()
                                     && frontend_progress
@@ -1241,7 +1252,7 @@ mod text_stream_tests {
                 TaskTurnOptions {
                     task_id,
                     goal: "render the provider preview",
-                    conversation_goal: None,
+                    pending_chat_context: None,
                     // A Continue at the end of the action budget is a failed
                     // turn; leave room for the accepted pause path exercised
                     // by the checkpoint regression below.

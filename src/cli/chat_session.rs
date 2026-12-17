@@ -83,7 +83,6 @@ impl ChatSession {
 
     /// Apply only a result belonging to this exact thread and first task.
     /// A completed title is never overwritten by a late duplicate.
-    #[cfg(feature = "tui")]
     pub fn apply_generated_title(
         &mut self,
         result: super::GeneratedThreadTitle,
@@ -98,12 +97,10 @@ impl ChatSession {
         Ok(true)
     }
 
-    #[cfg(feature = "tui")]
     pub(super) fn compaction_path(&self) -> PathBuf {
         self.path.with_extension("summary")
     }
 
-    #[cfg(feature = "tui")]
     pub(super) fn has_first_submission(&self) -> bool {
         self.session.list_tasks()[0].state() != TaskState::Pending
     }
@@ -176,7 +173,6 @@ impl ChatSession {
     // The read-only retained runner is synchronous. Recover only the task
     // admitted by that invocation, not earlier unfinished work. Keep any
     // recorded terminal outcomes and activity; never retry an action.
-    #[cfg(feature = "tui")]
     pub(super) fn finalize_failed_submission(
         &mut self,
         previous_count: usize,
@@ -262,7 +258,6 @@ impl ChatSession {
             _lock: lock,
         })
     }
-    #[cfg(feature = "tui")]
     pub(super) fn verify_connection(
         &self,
         source: &crate::brain::ModelDecisionSource,
@@ -292,7 +287,6 @@ impl ChatSession {
         Ok(())
     }
 
-    #[cfg(feature = "tui")]
     pub(super) fn restore_unadmitted(
         &mut self,
         previous_count: usize,
@@ -374,7 +368,6 @@ fn read_saved_session(
     Ok((session, metadata.modified().ok()))
 }
 
-#[cfg(feature = "tui")]
 fn connection_refused() -> io::Error {
     io::Error::new(
         io::ErrorKind::PermissionDenied,
@@ -459,7 +452,6 @@ fn title_from_first_message(message: &str) -> String {
 mod tests {
     use super::*;
     use crate::task_lifecycle::TurnOutcome;
-    #[cfg(feature = "tui")]
     use crate::task_lifecycle::MAX_TASK_SESSION_CHECKPOINT_BYTES;
     use crate::test_support::TempDir;
 
@@ -527,7 +519,6 @@ mod tests {
             .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
     }
 
-    #[cfg(feature = "tui")]
     #[test]
     fn failed_admission_recovers_without_replaying_or_touching_other_work() {
         let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
@@ -552,7 +543,6 @@ mod tests {
         assert_eq!(chat.thread_id(), id);
     }
 
-    #[cfg(feature = "tui")]
     #[test]
     fn host_rejected_initial_boundary_does_not_retain_or_replay_the_draft() {
         use crate::cli::{run_chat_session_message_events, LocalReadCancellation};
@@ -593,7 +583,6 @@ mod tests {
         assert_eq!(context.goal, "retry");
     }
 
-    #[cfg(feature = "tui")]
     #[test]
     fn retained_chat_refuses_a_different_connection_even_with_the_same_model() {
         use crate::brain::ModelProvider;
@@ -652,7 +641,6 @@ mod tests {
         );
     }
 
-    #[cfg(feature = "tui")]
     #[test]
     fn rejected_follow_up_preserves_live_history_even_above_checkpoint_limit() {
         let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
@@ -700,7 +688,6 @@ mod tests {
         assert!(chat.begin_submission("Continue").is_ok());
     }
 
-    #[cfg(feature = "tui")]
     #[test]
     fn manual_title_fences_generated_results_and_survives_resume() {
         let workspace = TempDir::with_prefix("rejentt-chat-workspace-");

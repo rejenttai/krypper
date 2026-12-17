@@ -629,7 +629,6 @@ pub struct OpenAiCompatibleDecisionSource {
 }
 
 impl OpenAiCompatibleDecisionSource {
-    #[cfg(feature = "tui")]
     pub(super) fn chat_connection_tag(&self, thread: uuid::Uuid) -> ring::hmac::Tag {
         let mut route = Vec::new();
         // A router's model can select a different upstream service.
@@ -649,7 +648,6 @@ impl OpenAiCompatibleDecisionSource {
         self.core.chat_connection_tag(thread, &route)
     }
 
-    #[cfg(feature = "tui")]
     pub(super) fn prepare_metadata_request(
         &self,
         prompt: &str,
