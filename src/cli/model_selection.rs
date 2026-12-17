@@ -159,18 +159,7 @@ pub(super) fn prepare_model_source_for_selection(
                 )?),
                 None => ProviderSourceCredentials::None,
             };
-            let (protocol, endpoint, model) = selected.into_target();
-            let registry = ProviderDecisionSourceRegistry::with_builtins();
-            registry
-                .create(ProviderSourceConfig::for_profile(
-                    protocol,
-                    endpoint,
-                    model,
-                    action_budget,
-                    ollama_endpoint,
-                    credentials,
-                ))
-                .map_err(|error| error.message())?
+            profile_source(selected, action_budget, ollama_endpoint, credentials)?
         }
         ProviderSelection::BuiltIn(provider) => {
             validate_model_name_for_provider(&model, provider)?;
@@ -255,6 +244,91 @@ pub(super) fn prepare_model_source_for_selection(
         }
     };
     Ok(Some(source))
+}
+
+fn profile_source(
+    selected: super::provider_profiles::SelectedProfile<'_>,
+    action_budget: usize,
+    ollama_endpoint: SocketAddr,
+    credentials: ProviderSourceCredentials,
+) -> Result<ModelDecisionSource, &'static str> {
+    let (protocol, endpoint, model) = selected.into_target();
+    let registry = ProviderDecisionSourceRegistry::with_builtins();
+    registry
+        .create(ProviderSourceConfig::for_profile(
+            protocol,
+            endpoint,
+            model,
+            action_budget,
+            ollama_endpoint,
+            credentials,
+        ))
+        .map_err(|error| error.message())
+}
+
+/// Resolve admission and build the immutable source from one trusted profile
+/// snapshot. Release the settings lock before the first provider operation.
+#[cfg(feature = "tui")]
+pub(super) fn prepare_session_profile_source(
+    id: &str,
+    model: &str,
+    action_budget: usize,
+    binding: Option<crate::frontend::session_model::SessionConnectionBinding>,
+) -> std::io::Result<ModelDecisionSource> {
+    use super::settings::{load_credentials_for_browse, try_lock_provider_settings};
+    use std::io::{Error, ErrorKind};
+    let invalid = || {
+        Error::new(
+            ErrorKind::InvalidInput,
+            "expected a configured catalog profile and model",
+        )
+    };
+    let paths = user_settings_paths().ok_or_else(invalid)?;
+    let _lock = try_lock_provider_settings(&paths)
+        .map_err(Error::other)?
+        .ok_or_else(|| Error::new(ErrorKind::WouldBlock, "provider settings are busy"))?;
+    let profiles = load_provider_profiles(&paths.provider_profiles).map_err(Error::other)?;
+    let profile = profiles.iter().find(|p| p.id == id).ok_or_else(invalid)?;
+    let catalog_id = profile.catalog_provider_id.as_deref().ok_or_else(invalid)?;
+    let current =
+        super::provider_profiles::session_connection_binding(&paths.provider_profiles, profile);
+    if binding.is_none() || binding != current {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "provider connection changed; reselect the model in /model",
+        ));
+    }
+    if !crate::catalog_data::embedded_model_index()
+        .map_err(Error::other)?
+        .get(catalog_id, model)
+        .is_some_and(super::model_routing::session_model_supported)
+    {
+        return Err(invalid());
+    }
+    let selected = selected_profile(&profiles, id, model).map_err(|_| invalid())?;
+    // As in the picker, do not recover credential transactions or consult
+    // another store. Capture the credential in this same settings snapshot.
+    let credentials = match selected.credential_name() {
+        Some(name) => {
+            let key = super::model_routing::session_profile_key(&name, || {
+                load_credentials_for_browse(&paths.credentials)
+                    .ok()
+                    .flatten()?
+                    .get(&name)
+                    .map(str::to_owned)
+            })
+            .ok_or_else(invalid)?;
+            ProviderSourceCredentials::HostedApiKey(key.to_string())
+        }
+        None => ProviderSourceCredentials::None,
+    };
+    profile_source(
+        selected,
+        action_budget,
+        crate::brain::OLLAMA_ADDRESS,
+        credentials,
+    )
+    .map_err(|_| invalid())
 }
 
 /// Applies the optional `ANTHROPIC_WORKSPACE_ID` to an Anthropic source.

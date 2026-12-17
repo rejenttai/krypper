@@ -23,6 +23,7 @@ pub struct SessionModelGroup<'a> {
     pub provider_id: String,
     pub label: String,
     pub catalog_provider_id: Option<String>,
+    pub connection_binding: Option<super::session_model::SessionConnectionBinding>,
     pub models: Vec<&'a ModelSpec>,
 }
 
@@ -32,6 +33,7 @@ impl<'a> From<ConfiguredModelGroup<'a>> for SessionModelGroup<'a> {
             provider_id: group.provider_id.into(),
             label: group.label.into(),
             catalog_provider_id: None,
+            connection_binding: None,
             models: group.models,
         }
     }

@@ -890,6 +890,7 @@ impl ProviderMenu {
                         let groups = configured_session_model_groups_for_current_user().unwrap_or_default();
                         if groups.iter().any(|group| {
                             group.provider_id == route.provider
+                                && group.connection_binding == route.connection_binding
                                 && group.models.iter().any(|model| model.id == route.model)
                         }) {
                             return MenuAction::Select(route);
@@ -1048,6 +1049,7 @@ fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<R
                     target: Target::Model(SessionModelRoute {
                         provider: group.provider_id.clone(),
                         model: model.id.clone(),
+                        connection_binding: group.connection_binding,
                     }),
                 })
             })
@@ -1254,6 +1256,7 @@ mod tests {
             provider_id: "my-cerebras".into(),
             label: "Cerebras".into(),
             catalog_provider_id: Some("cerebras".into()),
+            connection_binding: None,
             models,
         }];
         let rows = model_rows(&groups, Some("cerebras"));

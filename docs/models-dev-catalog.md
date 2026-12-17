@@ -100,22 +100,40 @@ Additional route references: [Azure v1 authentication](https://learn.microsoft.c
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
 
-Catalog-selected profiles retain advisory catalog identity in the existing
-version-1 label as `Catalog v1: ID`. The in-memory `catalog_provider_id`
-is derived from that label and is not serialized as an additional field.
-The existing 16-profile and 64 KiB limits remain, so older strict version-1
-readers can inspect and rewrite the same file without a destructive reset.
-The native session picker projects configured linked profiles from the same
-embedded model index. The link never overrides the saved endpoint, protocol,
-or credential reference. Live access is not established by catalog presence
-or saved configuration.
+Catalog setup keeps the strict version-1 profile file and its existing
+16-profile and 64 KiB limits. A display label such as `Catalog v1: ID` alone
+never links a manual profile. The private, adjacent
+`provider-profiles.catalog-links-v1.json` contains only fingerprints of
+confirmed profile bindings and opaque generations for new connections.
+Changing the endpoint, protocol, label, credential
+reference or ID invalidates the association; disabling and re-enabling the
+same binding retains it. Older readers can still use the original profile file.
+Missing or unreadable links leave manual selection available, but do not admit
+a native catalog route. You can still disable profiles. If the links file is
+damaged, restore its matching private backup before saving changes, or move it aside with setup stopped and
+use fresh IDs to reconnect. Reset removes the links along with the profiles.
+
+The native picker and submission path reject catalog-linked models explicitly
+marked deprecated, without tool calling, or without text input or output.
+Unknown attributes are not verification. The task uses the admitted profile
+and credential snapshot, not another destination read later under the same ID.
+An active native route is bound to the confirmed connection when selected.
+If that connection changes, reselect the model before sending another turn.
+Refreshing a key on the same connection does not require reselection. An
+explicit environment key takes precedence over the saved store; a keyless
+route does not need access to that store.
+For Vertex Chat Completions, a Gemini catalog ID such as `gemini-3.5-flash`
+remains unchanged in the picker and becomes `google/gemini-3.5-flash` on the
+wire. This mapping does not apply to other connections.
 
 ### Native terminal connection browser (experimental OpenTUI host)
 
 In the opt-in runtime-chat pilot, `/connect` opens a searchable offline
 provider directory; `/models` (or `/model`) opens configured built-in and
-catalog-linked profile model choices. The exact profile ID and model ID are
-preserved through selection into the normal task host. Standard preset and
+catalog-linked profile model choices. The exact profile ID, model ID and host-issued connection binding are
+preserved through selection into the normal task host. The picker rechecks
+that binding before accepting a selection; changed connections require
+reopening the picker and selecting the model again. Standard preset and
 cloud onboarding derives the profile ID internally; a cloud destination and
 explicit endpoint confirmation are still required where applicable. Existing
 profiles or credentials are not overwritten. Credentials are configured

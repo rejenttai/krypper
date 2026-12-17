@@ -1658,8 +1658,17 @@ fn nvidia_reset_reports_vault_and_settings_cleanup_errors_together() {
     let broken_store = paths.nvidia_nim_credentials();
     fs::create_dir_all(&broken_store).unwrap();
     fs::create_dir(&paths.permission_mode).unwrap();
+    let links = crate::cli::provider_profiles::catalog_links_path(&paths.provider_profiles);
+    fs::create_dir(&links).unwrap();
+    fs::write(&paths.model_evidence, b"fixture evidence").unwrap();
 
     let diagnostic = remove_settings(&paths).unwrap_err().to_string();
+    assert!(
+        diagnostic.contains("provider catalog links"),
+        "{diagnostic}"
+    );
+    assert!(!paths.model_evidence.exists());
+    assert!(links.is_dir());
     assert!(
         diagnostic.contains(&broken_store.display().to_string()),
         "{diagnostic}"
@@ -2105,12 +2114,15 @@ fn reset_cleanup_retries_settings_sync_after_unlinks_are_visible() {
     let epoch = provider_profile_epoch(&paths).unwrap();
     fs::write(&paths.model, b"test defaults").unwrap();
     fs::write(&paths.provider_profiles, b"test profiles").unwrap();
+    let links = crate::cli::provider_profiles::catalog_links_path(&paths.provider_profiles);
+    fs::write(&links, b"test links").unwrap();
     let mut attempts = 0;
     for fail in [true, false] {
         let outcome = remove_noncredential_settings(&paths, |file| {
             attempts += 1;
             assert_eq!(file, paths.model);
             assert!(!paths.model.exists() && !paths.provider_profiles.exists());
+            assert!(!links.exists());
             assert_eq!(provider_profile_epoch(&paths).unwrap(), epoch);
             if fail {
                 return Err(io::Error::other(

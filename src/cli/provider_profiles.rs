@@ -11,7 +11,7 @@ use crate::brain::{
     validate_profile_endpoint, DecisionProtocol, ModelProvider,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::io::{self, Read};
@@ -89,8 +89,8 @@ pub(super) struct ProviderProfile {
     pub(super) enabled: bool,
     pub(super) protocol: ProfileProtocol,
     pub(super) endpoint: String,
-    // Derived from the versioned label; never add fields to the strict v1
-    // document. The label is advisory and cannot override a trusted route.
+    // Only an independently recorded setup binding can qualify a v1 label.
+    // Never add fields to the strict legacy profile document.
     #[serde(skip)]
     pub(super) catalog_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,12 +183,10 @@ impl std::error::Error for ProviderProfilesLoadError {
     }
 }
 
-pub(super) fn load_provider_profiles(
-    path: &Path,
-) -> Result<Vec<ProviderProfile>, ProviderProfilesLoadError> {
+fn read_profile_bytes(path: &Path) -> Result<Option<Vec<u8>>, ProviderProfilesLoadError> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
-        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(cause) => {
             return Err(ProviderProfilesLoadError::io(
                 SettingsIoAction::Inspect,
@@ -217,6 +215,80 @@ pub(super) fn load_provider_profiles(
     if bytes.len() as u64 > MAX_PROVIDER_PROFILE_BYTES {
         return Err(ProviderProfilesLoadError::TooLarge(path.to_owned()));
     }
+    Ok(Some(bytes))
+}
+
+// A display label alone cannot grant catalog admission or change how a
+// legacy manual profile is selected. Keep only fingerprints of confirmed
+// bindings beside the strict v1 file, never endpoints or credentials.
+pub(super) fn catalog_links_path(path: &Path) -> PathBuf {
+    path.with_extension("catalog-links-v1.json")
+}
+
+fn binding_fingerprint(profile: &ProviderProfile) -> [u8; 32] {
+    // Activation is mutable, but a changed endpoint, protocol, ID, reference
+    // or catalog label must not inherit an old association.
+    let mut identity = profile.clone();
+    identity.enabled = true;
+    let bytes = serde_json::to_vec(&identity).expect("profile contains only scalar fields");
+    ring::digest::digest(&ring::digest::SHA256, &bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA-256 is 32 bytes")
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(untagged)]
+enum CatalogLink {
+    // Keep the canonical UUID string on disk without relying on transitive
+    // activation of uuid/serde on a particular target.
+    Generated(([u8; 32], String)),
+    Legacy([u8; 32]),
+}
+
+type CatalogLinks = BTreeMap<[u8; 32], Option<uuid::Uuid>>;
+
+fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError> {
+    let path = catalog_links_path(path);
+    let Some(bytes) = read_profile_bytes(&path)? else {
+        return Ok(CatalogLinks::new());
+    };
+    let links: Vec<CatalogLink> = serde_json::from_slice(&bytes)
+        .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.clone()))?;
+    if links.len() > MAX_PROVIDER_PROFILES {
+        return Err(ProviderProfilesLoadError::InvalidProfile(path));
+    }
+    links
+        .into_iter()
+        .map(|link| match link {
+            CatalogLink::Generated((digest, generation)) => {
+                let generation = uuid::Uuid::parse_str(&generation)
+                    .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.clone()))?;
+                Ok((digest, Some(generation)))
+            }
+            CatalogLink::Legacy(digest) => Ok((digest, None)),
+        })
+        .collect()
+}
+
+#[cfg(feature = "tui")]
+pub(super) fn session_connection_binding(
+    path: &Path,
+    profile: &ProviderProfile,
+) -> Option<crate::frontend::session_model::SessionConnectionBinding> {
+    let digest = binding_fingerprint(profile);
+    let generation = catalog_links(path).ok()?.get(&digest).copied()?;
+    Some(crate::frontend::session_model::SessionConnectionBinding(
+        digest, generation,
+    ))
+}
+
+pub(super) fn load_provider_profiles(
+    path: &Path,
+) -> Result<Vec<ProviderProfile>, ProviderProfilesLoadError> {
+    let Some(bytes) = read_profile_bytes(path)? else {
+        return Ok(Vec::new());
+    };
     let document: ProviderProfileDocument = serde_json::from_slice(&bytes)
         .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.to_owned()))?;
     if document.version != 1 {
@@ -225,11 +297,16 @@ pub(super) fn load_provider_profiles(
         ));
     }
     let mut profiles = document.profiles;
-    for profile in &mut profiles {
-        profile.catalog_provider_id = catalog_id_from_label(&profile.label).map(str::to_owned);
-    }
     validate_profiles(&profiles)
         .map_err(|_| ProviderProfilesLoadError::InvalidProfile(path.to_owned()))?;
+    // Missing or unreadable advisory data must not lock users out of
+    // previously valid v1 manual profiles. No link means no native admission.
+    let links = catalog_links(path).unwrap_or_default();
+    for profile in &mut profiles {
+        if !links.is_empty() && links.contains_key(&binding_fingerprint(profile)) {
+            profile.catalog_provider_id = catalog_id_from_label(&profile.label).map(str::to_owned);
+        }
+    }
     profiles.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(profiles)
 }
@@ -238,9 +315,31 @@ pub(super) fn save_provider_profiles(
     path: &Path,
     profiles: &[ProviderProfile],
 ) -> Result<(), String> {
+    save_profiles_with_link_policy(path, profiles, ProfileSave::Update)
+}
+
+pub(super) fn save_revoked_profiles(
+    path: &Path,
+    profiles: &[ProviderProfile],
+) -> Result<(), String> {
+    save_profiles_with_link_policy(path, profiles, ProfileSave::Revoke)
+}
+
+enum ProfileSave {
+    Update,
+    Revoke,
+    Add([u8; 32]),
+}
+
+fn save_profiles_with_link_policy(
+    path: &Path,
+    profiles: &[ProviderProfile],
+    operation: ProfileSave,
+) -> Result<(), String> {
     validate_profiles(profiles).map_err(str::to_owned)?;
     if profiles.is_empty() {
-        return remove_file_if_present(path, "provider profiles")
+        remove_file_if_present(path, "provider profiles").map_err(|error| error.to_string())?;
+        return remove_file_if_present(&catalog_links_path(path), "provider catalog links")
             .map_err(|error| error.to_string());
     }
     let mut profiles = profiles.to_vec();
@@ -256,6 +355,56 @@ pub(super) fn save_provider_profiles(
             "provider profiles exceed {MAX_PROVIDER_PROFILE_BYTES} bytes"
         ));
     }
+    // Setup holds the provider settings lock. Publish the fingerprints
+    // first: an interrupted add can never grant a route without its matching
+    // approved profile. Rebuild on every save to discard orphaned associations
+    // before an ID can be reused, including by a manual profile.
+    let previous =
+        match catalog_links(path) {
+            Ok(links) => links,
+            // Invalid metadata grants no association. Permit revocations without
+            // deleting the metadata or allowing a new binding while it is unreadable.
+            Err(_) if matches!(operation, ProfileSave::Revoke) => {
+                return persist_private_file(path, &bytes, "provider profiles")
+                    .map_err(|error| error.to_string());
+            }
+            Err(_) => return Err(
+                "cannot update provider catalog links; inspect the private catalog-links-v1 file"
+                    .into(),
+            ),
+        };
+    let links: CatalogLinks = document
+        .profiles
+        .iter()
+        .filter(|p| p.catalog_provider_id.is_some())
+        .map(binding_fingerprint)
+        .map(|digest| {
+            // A re-created profile must not adopt an orphan's generation
+            // from an incomplete removal, even with the same exact fields.
+            if matches!(operation, ProfileSave::Add(fresh) if fresh == digest) {
+                return (digest, Some(uuid::Uuid::new_v4()));
+            }
+            (
+                digest,
+                previous
+                    .get(&digest)
+                    .copied()
+                    .unwrap_or_else(|| Some(uuid::Uuid::new_v4())),
+            )
+        })
+        .collect();
+    if links != previous {
+        let records: Vec<_> = links
+            .into_iter()
+            .map(|(digest, generation)| match generation {
+                Some(generation) => CatalogLink::Generated((digest, generation.to_string())),
+                None => CatalogLink::Legacy(digest),
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&records).map_err(|_| "cannot serialize catalog links")?;
+        persist_private_file(&catalog_links_path(path), &bytes, "provider catalog links")
+            .map_err(|error| error.to_string())?;
+    }
     persist_private_file(path, &bytes, "provider profiles").map_err(|error| error.to_string())
 }
 
@@ -270,8 +419,9 @@ pub(super) fn add_profile(path: &Path, profile: ProviderProfile) -> Result<(), S
     if profiles.iter().any(|existing| existing.id == profile.id) {
         return Err("provider profile ID already exists".to_owned());
     }
+    let fresh = binding_fingerprint(&profile);
     profiles.push(profile);
-    save_provider_profiles(path, &profiles)
+    save_profiles_with_link_policy(path, &profiles, ProfileSave::Add(fresh))
 }
 
 #[cfg(test)]
@@ -295,7 +445,11 @@ pub(super) fn set_profile_enabled(path: &Path, id: &str, enabled: bool) -> Resul
         validate_profile(profile).map_err(str::to_owned)?;
     }
     profile.enabled = enabled;
-    save_provider_profiles(path, &profiles)
+    if enabled {
+        save_provider_profiles(path, &profiles)
+    } else {
+        save_revoked_profiles(path, &profiles)
+    }
 }
 
 #[cfg(test)]
@@ -314,7 +468,7 @@ pub(super) fn remove_profile(
     credentials.remove(&credential_name(id));
     save_credentials(credential_path, &mut credentials).map_err(|error| error.to_string())?;
     profiles.remove(index);
-    save_provider_profiles(profile_path, &profiles)
+    save_revoked_profiles(profile_path, &profiles)
 }
 
 /// One validated destination for a single selection. The credential lookup
@@ -361,8 +515,18 @@ pub(super) fn selected_profile<'a>(
     {
         return Err("provider is not offered by Rejentt");
     }
-    let model = model.into();
+    let mut model = model.into();
     profile.protocol.validate_model(&model)?;
+    // Vertex's OpenAI-compatible request names the Google publisher.
+    // Preserve catalog identity everywhere else, including the picker.
+    if profile.catalog_provider_id.as_deref() == Some("google-vertex")
+        && profile.protocol == ProfileProtocol::OpenAiCompatibleChat
+        && model.starts_with("gemini-")
+        && !model.contains('/')
+    {
+        model.insert_str(0, "google/");
+        profile.protocol.validate_model(&model)?;
+    }
     let endpoint = profile
         .protocol
         .endpoint_for_model(&profile.endpoint, &model);
@@ -421,7 +585,9 @@ fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str
     {
         return Err("invalid provider profile endpoint");
     }
-    if profile.catalog_provider_id.as_deref() != catalog_id_from_label(&profile.label) {
+    if profile.catalog_provider_id.is_some()
+        && profile.catalog_provider_id.as_deref() != catalog_id_from_label(&profile.label)
+    {
         return Err("invalid catalog provider association");
     }
     let expected_reference = format!("profile:{id}:api-key");
@@ -521,6 +687,139 @@ mod tests {
         assert_eq!(selected.into_target().1, profile.endpoint);
         profile.catalog_provider_id = Some("invalid/provider".into());
         assert!(validate_profile(&profile).is_err());
+    }
+
+    #[test]
+    fn catalog_link_generations_use_uuid_strings_and_reject_invalid_strings() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        let mut profile = compatible_profile("fixture", "https://one.invalid/v1");
+        profile.label = catalog_profile_label("cerebras");
+        profile.catalog_provider_id = Some("cerebras".into());
+        add_profile(&path, profile.clone()).unwrap();
+        let links_path = catalog_links_path(&path);
+        let mut document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&links_path).unwrap()).unwrap();
+        let generation = catalog_links(&path).unwrap()[&binding_fingerprint(&profile)].unwrap();
+        assert_eq!(document[0][1], generation.to_string());
+        document[0][1] = "not-a-uuid".into();
+        fs::write(links_path, serde_json::to_vec(&document).unwrap()).unwrap();
+        assert!(matches!(
+            catalog_links(&path),
+            Err(ProviderProfilesLoadError::InvalidJson(_))
+        ));
+        assert!(load_provider_profiles(&path).unwrap()[0]
+            .catalog_provider_id
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_labels_do_not_change_manual_selection_or_grant_catalog_access() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        for id in ["opencode", "google-vertex", "cerebras"] {
+            let mut manual = compatible_profile("legacy", "https://example.invalid/v1");
+            manual.label = catalog_profile_label(id);
+            save_provider_profiles(&path, &[manual]).unwrap();
+            let profiles = load_provider_profiles(&path).unwrap();
+            assert!(profiles[0].catalog_provider_id.is_none());
+            let target = selected_profile(&profiles, "legacy", "gemini-3.5-flash")
+                .unwrap()
+                .into_target();
+            assert_eq!(target.2, "gemini-3.5-flash");
+        }
+        assert!(!catalog_links_path(&path).exists());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn recreated_binding_is_new_without_disturbing_other_connections() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        let mut profile = compatible_profile("fixture", "https://one.invalid/v1");
+        profile.label = catalog_profile_label("google-vertex");
+        profile.catalog_provider_id = Some("google-vertex".into());
+
+        // Existing digest-only sidecars still pin the exact approved binding.
+        add_profile(&path, profile.clone()).unwrap();
+        fs::write(
+            catalog_links_path(&path),
+            serde_json::to_vec(&[binding_fingerprint(&profile)]).unwrap(),
+        )
+        .unwrap();
+        let original = session_connection_binding(&path, &profile).unwrap();
+        add_profile(
+            &path,
+            compatible_profile("second", "https://two.invalid/v1"),
+        )
+        .unwrap();
+        assert_eq!(session_connection_binding(&path, &profile), Some(original));
+
+        // An exact recreation is a fresh connection, not that legacy binding.
+        save_provider_profiles(&path, &[]).unwrap();
+        add_profile(&path, profile.clone()).unwrap();
+        let first = session_connection_binding(&path, &profile).unwrap();
+        assert_ne!(first, original);
+        // Simulate cleanup completing the profile unlink but not the sidecar.
+        fs::remove_file(&path).unwrap();
+        add_profile(&path, profile.clone()).unwrap();
+        assert_ne!(session_connection_binding(&path, &profile), Some(first));
+    }
+
+    #[test]
+    fn catalog_links_require_an_exact_binding_and_do_not_follow_reused_ids() {
+        let directory = TempDir::new();
+        let path = directory.path().join("profiles.json");
+        let mut profile = compatible_profile("fixture", "https://one.invalid/v1");
+        profile.label = catalog_profile_label("google-vertex");
+        profile.catalog_provider_id = Some("google-vertex".into());
+        add_profile(&path, profile.clone()).unwrap();
+        let links = catalog_links_path(&path);
+        let raw = fs::read(&links).unwrap();
+        assert!(!String::from_utf8_lossy(&raw).contains("one.invalid"));
+        set_profile_enabled(&path, "fixture", false).unwrap();
+        set_profile_enabled(&path, "fixture", true).unwrap();
+        assert_eq!(load_provider_profiles(&path).unwrap(), [profile.clone()]);
+        let document = fs::read_to_string(&path).unwrap();
+        fs::write(&path, document.replace("one.invalid", "two.invalid")).unwrap();
+        assert!(load_provider_profiles(&path).unwrap()[0]
+            .catalog_provider_id
+            .is_none());
+        // An interrupted save can leave a link without a profile. Even an
+        // otherwise identical manual re-add must not adopt that orphan.
+        fs::remove_file(&path).unwrap();
+        profile.catalog_provider_id = None;
+        add_profile(&path, profile.clone()).unwrap();
+        assert_eq!(load_provider_profiles(&path).unwrap(), [profile.clone()]);
+        fs::write(&links, b"invalid").unwrap();
+        assert_eq!(load_provider_profiles(&path).unwrap(), [profile]);
+        let before = fs::read(&path).unwrap();
+        assert!(add_profile(&path, compatible_profile("second", "https://three.invalid")).is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        assert_eq!(fs::read(&links).unwrap(), b"invalid");
+        save_provider_profiles(&path, &[]).unwrap();
+        assert!(!links.exists());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_vertex_compatible_gemini_requests_are_publisher_qualified() {
+        let mut profile = compatible_profile("fixture", "https://example.invalid/v1");
+        let selected = |profile: &ProviderProfile, model: &str| {
+            selected_profile(std::slice::from_ref(profile), "fixture", model)
+                .unwrap()
+                .into_target()
+                .2
+        };
+        let model = "gemini-3.5-flash";
+        assert_eq!(selected(&profile, model), model);
+        profile.catalog_provider_id = Some("google-vertex".into());
+        assert_eq!(selected(&profile, model), "google/gemini-3.5-flash");
+        for plain in ["google/gemini-3.5-flash", "meta/llama", "other-model"] {
+            assert_eq!(selected(&profile, plain), plain);
+        }
+        profile.protocol = ProfileProtocol::OpenAiResponses;
+        assert_eq!(selected(&profile, model), model);
     }
 
     #[test]
