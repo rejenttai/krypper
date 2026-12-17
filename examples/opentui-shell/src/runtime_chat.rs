@@ -9,7 +9,9 @@ use rejentt::cli::{
     LocalReadWorkspace, TuiMessageTurn,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
-use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskActivityKind, TaskInvocationOutcome};
+use rejentt::streaming::{
+    StreamEnvelope, StreamEvent, TaskActivityKind, TaskInvocationOutcome, TaskPhase,
+};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
@@ -61,6 +63,7 @@ struct Projection {
     turn: Option<String>,
     terminal: Option<(String, TaskInvocationOutcome)>,
     last_decision: Option<u64>,
+    progress: Option<(u64, u8)>,
     usage: Option<String>,
     activity_count: u64,
     last_activity: &'static str,
@@ -80,8 +83,27 @@ impl Projection {
                 if self.turn.as_ref() != Some(turn_id) {
                     self.turn = Some(turn_id.clone());
                     self.last_decision = None;
+                    self.progress = None;
                     self.usage = None;
                 }
+                true
+            }
+            StreamEvent::TaskPhaseChanged {
+                task_id,
+                turn_id,
+                decision,
+                phase,
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
+                let stage = match phase {
+                    TaskPhase::SelectingAction => 0,
+                    TaskPhase::ContextCompacted => 1,
+                    TaskPhase::ActionSelected { .. } => 2,
+                };
+                let next = (*decision, stage);
+                if *decision == 0 || self.progress.is_some_and(|previous| next <= previous) {
+                    return false;
+                }
+                self.progress = Some(next);
                 true
             }
             StreamEvent::TaskActivityRecorded { task_id, kind, .. }
@@ -122,6 +144,23 @@ impl Projection {
                 true
             }
         }
+    }
+}
+
+// Only fixed labels; an operation proposal is not a dispatched action.
+fn phase_label(phase: &TaskPhase) -> &'static str {
+    match phase {
+        TaskPhase::SelectingAction => "Working",
+        TaskPhase::ContextCompacted => "Observation context compacted",
+        TaskPhase::ActionSelected { operation } => match operation.as_str() {
+            "read_file" | "read_range" => "Preparing file read",
+            "list_directory" => "Preparing directory listing",
+            "search_text" | "search_tree_text" => "Preparing search",
+            "complete_task" => "Finalizing response",
+            "continue" => "Preparing next step",
+            "cancel" => "Cancellation selected",
+            _ => "Checking action",
+        },
     }
 }
 
@@ -188,7 +227,9 @@ impl Chat {
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
         let mut chat = state.borrow_mut();
         if chat.running.is_some() {
-            // Draft remains editable; never discard it or queue a second task.
+            // Do not silently submit a second independent invocation or
+            // represent it as steering. Keep the user's pending draft intact.
+            chat.shell.footer.set_text("Task active · draft retained · Esc to interrupt");
             return;
         }
         if chat.invocations >= MAX_INVOCATIONS {
@@ -280,6 +321,11 @@ impl Chat {
                                 self.shell.status.update(app, "Cancelling", false);
                             }
                             self.shell.resize(app.size().0, app.size().1);
+                        }
+                        StreamEvent::TaskPhaseChanged { phase, .. } => {
+                            if !running.cancellation.requested() {
+                                self.shell.status.update(app, phase_label(&phase), true);
+                            }
                         }
                         StreamEvent::TaskActivityRecorded { .. } => {
                             running.activity.set_text(format!(
@@ -423,6 +469,40 @@ mod tests {
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!projection.accept(&report("task", 3)));
+    }
+
+    #[test]
+    fn phases_require_active_identity_and_monotonic_decision_stage() {
+        let mut projection = Projection::default();
+        let phase = |task: &str, turn: &str, decision, phase| StreamEvent::TaskPhaseChanged {
+            task_id: task.into(),
+            turn_id: turn.into(),
+            decision,
+            phase,
+        };
+        assert!(!projection.accept(&phase("task", "turn", 1, TaskPhase::SelectingAction)));
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(!projection.accept(&phase("other", "turn", 1, TaskPhase::SelectingAction)));
+        assert!(!projection.accept(&phase("task", "other", 1, TaskPhase::SelectingAction)));
+        assert!(projection.accept(&phase("task", "turn", 1, TaskPhase::SelectingAction)));
+        assert!(projection.accept(&phase("task", "turn", 1, TaskPhase::ContextCompacted)));
+        let selected = TaskPhase::ActionSelected {
+            operation: "search_text".into(),
+        };
+        assert_eq!(phase_label(&selected), "Preparing search");
+        assert!(projection.accept(&phase("task", "turn", 1, selected.clone())));
+        assert!(!projection.accept(&phase("task", "turn", 1, selected)));
+        assert!(!projection.accept(&phase("task", "turn", 1, TaskPhase::SelectingAction)));
+        assert!(projection.accept(&phase("task", "turn", 2, TaskPhase::SelectingAction)));
+        assert!(projection.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Cancelled,
+        }));
+        assert!(!projection.accept(&phase("task", "turn", 3, TaskPhase::SelectingAction)));
     }
 
     #[test]
