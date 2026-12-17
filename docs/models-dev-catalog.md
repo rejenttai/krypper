@@ -125,3 +125,18 @@ route does not need access to that store.
 For Vertex Chat Completions, a Gemini catalog ID such as `gemini-3.5-flash`
 remains unchanged in the picker and becomes `google/gemini-3.5-flash` on the
 wire. This mapping does not apply to other connections.
+
+### Native terminal connection browser (experimental OpenTUI host)
+
+In the opt-in runtime-chat pilot, `/connect` opens a searchable offline
+provider directory; `/models` (or `/model`) opens configured built-in and
+catalog-linked profile model choices. The exact profile ID, model ID and host-issued connection binding are
+preserved through selection into the normal task host. The picker rechecks
+that binding before accepting a selection; changed connections require
+reopening the picker and selecting the model again. Standard preset and
+cloud onboarding derives the profile ID internally; a cloud destination and
+explicit endpoint confirmation are still required where applicable. Existing
+profiles or credentials are not overwritten. Credentials are configured
+outside the pilot; the menu does not collect secrets. Configuration is not
+live verification. Legacy manually created profiles without a catalog link
+remain CLI-selectable and are not inferred into the picker.
