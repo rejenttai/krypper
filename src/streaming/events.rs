@@ -210,7 +210,10 @@ mod usage_tests {
         assert_eq!(usage.prompt_tokens, Some(0));
         assert_eq!(usage.total_tokens, None);
         assert_eq!(
-            StreamEvent::StreamError { code: "fixture".into() }.final_model_usage(),
+            StreamEvent::StreamError {
+                code: "fixture".into()
+            }
+            .final_model_usage(),
             None
         );
     }
