@@ -206,8 +206,8 @@ impl ModelRoutingService {
             .into_iter()
             .map(SessionModelGroup::from)
             .collect();
-        let profiles = load_provider_profiles(&self.paths.provider_profiles)
-            .map_err(std::io::Error::other)?;
+        let profiles =
+            load_provider_profiles(&self.paths.provider_profiles).map_err(std::io::Error::other)?;
         let credentials = load_credentials_for_browse(&self.paths.credentials)
             .map_err(std::io::Error::other)?
             .unwrap_or_else(CredentialStore::empty);
@@ -217,16 +217,16 @@ impl ModelRoutingService {
             let Some(catalog_id) = profile.catalog_provider_id.as_deref() else {
                 continue;
             };
-            if !profile.enabled || !registry.contains(profile.protocol.decision_protocol().adapter_id()) {
+            if !profile.enabled
+                || !registry.contains(profile.protocol.decision_protocol().adapter_id())
+            {
                 continue;
             }
             let models: Vec<_> = index
                 .for_catalog_provider(catalog_id)
                 .iter()
                 .filter(|model| model.status.as_deref() != Some("deprecated"))
-                .filter(|model| {
-                    selected_profile(&profiles, &profile.id, model.id.as_str()).is_ok()
-                })
+                .filter(|model| selected_profile(&profiles, &profile.id, model.id.as_str()).is_ok())
                 .collect();
             let Some(first) = models.first() else {
                 continue;
@@ -692,9 +692,11 @@ mod tests {
         let key = "REJENTT_PROVIDER_FIXTURE_CEREBRAS_API_KEY";
         {
             let _key = RestoreEnvironmentVariable::remove(key);
-            assert!(routing.session_model_groups().unwrap().iter().all(|group| {
-                group.provider_id != "fixture-cerebras"
-            }));
+            assert!(routing
+                .session_model_groups()
+                .unwrap()
+                .iter()
+                .all(|group| { group.provider_id != "fixture-cerebras" }));
         }
         {
             let _key = RestoreEnvironmentVariable::set(key, "fixture-not-sent");
@@ -705,7 +707,10 @@ mod tests {
                 .unwrap();
             assert_eq!(group.catalog_provider_id.as_deref(), Some("cerebras"));
             assert!(!group.models.is_empty());
-            assert!(group.models.iter().all(|model| model.provider == "cerebras"));
+            assert!(group
+                .models
+                .iter()
+                .all(|model| model.provider == "cerebras"));
             assert!(!format!("{groups:?}").contains("fixture-not-sent"));
         }
     }
