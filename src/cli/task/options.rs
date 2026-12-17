@@ -513,8 +513,7 @@ mod usage_tests {
             ("cloudflare", "@cf/meta/model", true),
             ("groq", "/tmp/fixture", false),
         ] {
-            let args = ["--json", "--provider", provider, "--model", model]
-                .map(OsString::from);
+            let args = ["--json", "--provider", provider, "--model", model].map(OsString::from);
             let parsed = parse_task_arguments(&args).unwrap();
             assert_eq!(parsed.final_usage_route(), None);
             assert_eq!(parsed.eligible_final_usage_route().is_some(), eligible);

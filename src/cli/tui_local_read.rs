@@ -293,9 +293,7 @@ struct FrontendFrameSink<'a> {
 }
 
 impl<'a> FrontendFrameSink<'a> {
-    fn new(
-        deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-    ) -> Self {
+    fn new(deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>) -> Self {
         Self {
             deliver,
             pending: Vec::new(),
