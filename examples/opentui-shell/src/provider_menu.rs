@@ -161,8 +161,6 @@ fn matches_query(text: &str, needle: &str) -> bool {
 
 fn provider_priority(id: &str) -> usize {
     match id {
-        "opencode" | "opencode-zen" => 0,
-        "opencode-go" => 1,
         "google-ai-plan" => 2,
         "openai" => 3,
         "anthropic" => 4,

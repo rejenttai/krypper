@@ -1262,7 +1262,7 @@ different saved default if it points to this profile. Then remove only this
 profile's entry from the private file and unset its environment variable.
 Do not use a full reset for one profile.
 
-The JSON schema is versioned and strict. It supports at most 32 profiles, subject to a total document limit of
+The JSON schema is versioned and strict. It supports at most 16 profiles and
 64 KiB, rejects unknown fields and built-in selector conflicts, and fails
 before a provider request when a profile is invalid or disabled.
 

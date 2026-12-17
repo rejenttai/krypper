@@ -4,8 +4,8 @@ use super::{
     usage_error, UserSettingsPaths,
 };
 use crate::cli::provider_profiles::{
-    add_profile, credential_name, is_profile_id_candidate, validate_profile, ProfileProtocol,
-    ProviderProfile,
+    add_profile, catalog_profile_label, credential_name, is_profile_id_candidate, validate_profile,
+    ProfileProtocol, ProviderProfile,
 };
 use crate::cli::settings::{
     advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
@@ -40,13 +40,6 @@ fn prepare(
             entry.id, entry.catalog_model_count
         )
         .map_err(|_| "cannot display catalog provider")?;
-        if matches!(id, "opencode" | "opencode-zen") {
-            writeln!(
-                output,
-                "OpenCode Console paid models only; free chat models are unavailable to external agents."
-            )
-            .map_err(|_| "cannot display connection requirements")?;
-        }
         catalog_endpoint(id)
     } else {
         None
@@ -102,7 +95,7 @@ fn prepare(
         credential_ref: protocol
             .has_api_key()
             .then(|| format!("profile:{id}:api-key")),
-        label: id.clone(),
+        label: catalog_id.map_or_else(|| id.clone(), catalog_profile_label),
         id,
         enabled: true,
         protocol,
@@ -345,6 +338,8 @@ mod tests {
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("openai")).is_err());
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("missing-provider")).is_err());
         for id in [
+            "opencode",
+            "opencode-zen",
             "opencode-go",
             "byteplus",
             "volcengine",
