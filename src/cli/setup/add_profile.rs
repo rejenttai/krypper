@@ -11,7 +11,9 @@ use crate::cli::settings::{
     advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
     sync_provider_settings_entry,
 };
-use crate::frontend::provider_directory::connection_presets::{catalog_endpoint, excluded};
+use crate::frontend::provider_directory::connection_presets::{
+    catalog_endpoint, cloud_endpoint_hint, unavailable_reason,
+};
 use std::io::{self, Read, Write};
 
 fn prepare(
@@ -20,8 +22,8 @@ fn prepare(
     catalog_id: Option<&str>,
 ) -> Result<ProviderProfile, &'static str> {
     let preset = if let Some(id) = catalog_id {
-        if excluded(id) {
-            return Err("OpenCode service connections are not included");
+        if let Some(reason) = unavailable_reason(id) {
+            return Err(reason);
         }
         let entries = crate::frontend::provider_directory::browse()
             .map_err(|_| "cannot read provider directory")?;
@@ -38,10 +40,21 @@ fn prepare(
             entry.id, entry.catalog_model_count
         )
         .map_err(|_| "cannot display catalog provider")?;
+        if matches!(id, "opencode" | "opencode-zen") {
+            writeln!(
+                output,
+                "OpenCode Console paid models only; free chat models are unavailable to external agents."
+            )
+            .map_err(|_| "cannot display connection requirements")?;
+        }
         catalog_endpoint(id)
     } else {
         None
     };
+    let cloud_hint = catalog_id.and_then(cloud_endpoint_hint);
+    if let Some(hint) = cloud_hint {
+        writeln!(output, "{hint}").map_err(|_| "cannot display connection requirements")?;
+    }
     let mut lines = input.take(4096);
     let mut ask = |prompt| {
         prompt_required_line(&mut lines, output, prompt)
@@ -51,9 +64,10 @@ fn prepare(
     if !is_profile_id_candidate(&id) {
         return Err("invalid or reserved profile ID");
     }
-    let choice = match preset {
-        Some(_) => "openai-compatible-chat".to_owned(),
-        None => ask("Protocol (openai-compatible-chat, openai-responses, anthropic-messages, gemini-generate-content or ollama-chat): ")?,
+    let choice = if preset.is_some() || cloud_hint.is_some() {
+        "openai-compatible-chat".to_owned()
+    } else {
+        ask("Protocol (openai-compatible-chat, openai-responses, anthropic-messages, gemini-generate-content or ollama-chat): ")?
     };
     let protocol = match choice.as_str() {
         "openai-compatible-chat" => ProfileProtocol::OpenAiCompatibleChat,
@@ -230,11 +244,46 @@ mod tests {
         assert!(catalog_endpoint("openai").is_none());
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("openai")).is_err());
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("missing-provider")).is_err());
-        for id in ["opencode", "opencode-go", "opencode-zen"] {
+        for id in [
+            "opencode-go",
+            "byteplus",
+            "volcengine",
+            "deepgram",
+            "typesafe-ai",
+        ] {
             assert_eq!(
                 prepare(&mut &b""[..], &mut Vec::new(), Some(id)).err(),
-                Some("OpenCode service connections are not included")
+                unavailable_reason(id)
             );
+        }
+    }
+
+    #[test]
+    fn cloud_setup_requires_an_explicit_destination() {
+        for (id, endpoint) in [
+            (
+                "azure",
+                "https://fixture.openai.azure.com/openai/v1/chat/completions",
+            ),
+            (
+                "amazon-bedrock",
+                "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1/chat/completions",
+            ),
+            (
+                "google-vertex",
+                "https://aiplatform.googleapis.com/v1/projects/fixture/locations/global/endpoints/openapi/chat/completions",
+            ),
+        ] {
+            let input = format!("fixture-cloud\n{endpoint}\n");
+            let profile = prepare(&mut input.as_bytes(), &mut Vec::new(), Some(id)).unwrap();
+            assert_eq!(profile.protocol, ProfileProtocol::OpenAiCompatibleChat);
+            assert_eq!(profile.endpoint, endpoint);
+            assert!(prepare(
+                &mut &b"fixture-cloud\nhttp://127.0.0.1/v1/chat/completions\n"[..],
+                &mut Vec::new(),
+                Some(id)
+            )
+            .is_err());
         }
     }
 

@@ -70,9 +70,18 @@ Meta, MiniMax, Moonshot AI, Together AI, Venice, Vercel AI Gateway and the
 Z.AI Coding Plan route. Regional or workspace-specific endpoints may require
 the existing manual profile flow; choose credentials for the exact approved
 destination. Other catalog entries require a user-selected supported protocol
-and endpoint. OpenCode services (including Zen/Go) are excluded from
-catalog-selected connection setup. The upstream snapshot remains unchanged;
-an advisory catalog row is not a connection. The original `--add-profile` flow remains available.
+and endpoint. OpenCode Console paid text models are offered through its
+documented Chat Completions endpoint; external clients cannot use free chat
+models. Go onboarding remains unavailable until stable conversation session
+headers are implemented. Azure, Bedrock and Vertex can use explicitly entered
+resource, region or project Chat Completions URLs with respectively an API
+key, Bedrock API key or current OAuth access token. Automatic Entra/ADC
+refresh, AWS SigV4 and native Converse are not implemented by this flow.
+BytePlus/Volcengine video, Deepgram transcription and TypeSafe AI System One
+require specialist adapters; guided chat setup rejects those routes rather
+than presenting them as supported. The upstream snapshot remains unchanged;
+an advisory catalog row is not a connection. The original `--add-profile`
+flow remains available.
 
 The existing confirmation, endpoint validation, credential reference and
 profile store still apply. Setup neither reads a key from the catalog nor
@@ -87,3 +96,8 @@ Connection references: [OpenCode provider configuration](https://opencode.ai/doc
 [Fireworks](https://docs.fireworks.ai/api-reference/post-chatcompletions),
 [Together](https://docs.together.ai/reference/chat-completions), and
 [Moonshot](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/configuration/providers.md).
+
+Additional route references: [OpenCode external agents](https://opencode.ai/docs/console/harnesses/),
+[Azure v1 authentication](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/model-router-apis),
+[Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
+[Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
