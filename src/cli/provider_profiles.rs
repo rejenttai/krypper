@@ -18,7 +18,7 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_PROVIDER_PROFILE_BYTES: u64 = 64 * 1024;
-const MAX_PROVIDER_PROFILES: usize = 16;
+const MAX_PROVIDER_PROFILES: usize = 32;
 const MAX_PROFILE_ID_BYTES: usize = 32;
 const MAX_PROFILE_LABEL_CHARS: usize = 64;
 const MAX_PROFILE_ENDPOINT_BYTES: usize = 2048;
@@ -463,6 +463,28 @@ mod tests {
             endpoint: endpoint.to_owned(),
             credential_ref: Some(format!("profile:{id}:api-key")),
         }
+    }
+
+    #[test]
+    fn expanded_profile_directory_round_trips_and_rejects_overflow() {
+        let directory = TempDir::new();
+        let path = directory.path().join("provider-profiles.json");
+        for index in 0..MAX_PROVIDER_PROFILES {
+            let id = format!("fixture-{index}");
+            add_profile(
+                &path,
+                compatible_profile(&id, "https://example.invalid/v1/chat/completions"),
+            )
+            .unwrap();
+        }
+        let profiles = load_provider_profiles(&path).unwrap();
+        assert_eq!(profiles.len(), 32);
+        let overflow = compatible_profile(
+            "overflow",
+            "https://example.invalid/v1/chat/completions",
+        );
+        assert!(add_profile(&path, overflow).is_err());
+        assert_eq!(load_provider_profiles(&path).unwrap(), profiles);
     }
 
     #[test]
