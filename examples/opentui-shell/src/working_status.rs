@@ -26,8 +26,12 @@ struct Phase {
 #[derive(Clone)]
 pub(crate) struct WorkingStatus {
     row: Text,
+    strip: View,
+    token_label: Text,
+    token_room: Rc<Cell<bool>>,
     phase: Rc<RefCell<Option<Phase>>>,
     room: Rc<Cell<bool>>,
+    notice: Rc<RefCell<Vec<Span<'static>>>>,
     timer: Rc<Cell<Option<TimerId>>>,
     origin: Instant,
     motion: bool,
@@ -40,14 +44,32 @@ impl WorkingStatus {
     }
 
     fn with_motion(app: &App, motion: bool, truecolor: bool) -> Self {
+        let row = Text::new(app, "")
+            .height(1)
+            .min_width(0)
+            .grow(1.0)
+            .truncate(true);
+        let token_label = Text::new(app, "")
+            .height(1)
+            .shrink(0.0)
+            .fg(crate::RejenttDark::SECONDARY)
+            .visible(false);
+        let strip = View::new(app)
+            .row()
+            .gap(2)
+            .height(1)
+            .shrink(0.0)
+            .child(&row)
+            .child(&token_label)
+            .visible(false);
         Self {
-            row: Text::new(app, "")
-                .height(1)
-                .shrink(0.0)
-                .truncate(true)
-                .visible(false),
+            row,
+            strip,
+            token_label,
+            token_room: Rc::new(Cell::new(app.size().0 >= 64)),
             phase: Rc::new(RefCell::new(None)),
             room: Rc::new(Cell::new(true)),
+            notice: Rc::new(RefCell::new(Vec::new())),
             timer: Rc::new(Cell::new(None)),
             origin: app.now(),
             motion,
@@ -55,13 +77,35 @@ impl WorkingStatus {
         }
     }
 
-    pub(crate) fn widget(&self) -> &Text {
-        &self.row
+    pub(crate) fn widget(&self) -> &View {
+        &self.strip
+    }
+
+    pub(crate) fn set_token_room(&self, room: bool) {
+        self.token_room.set(room);
+        self.set_room(self.room.get());
+    }
+
+    pub(crate) fn tokens(&self, label: Option<&str>) {
+        self.token_label.set_text(label.unwrap_or(""));
+        self.set_room(self.room.get());
     }
 
     pub(crate) fn set_room(&self, room: bool) {
         self.room.set(room);
-        self.row.visible(room && self.phase.borrow().is_some());
+        let show_tokens = room && self.token_room.get() && !self.token_label.text().is_empty();
+        self.token_label.visible(show_tokens);
+        self.strip.visible(
+            room && (show_tokens
+                || self.phase.borrow().is_some()
+                || !self.notice.borrow().is_empty()),
+        );
+    }
+
+    pub(crate) fn notice(&self, app: &App, spans: Vec<Span<'static>>) {
+        *self.notice.borrow_mut() = spans;
+        self.set_room(self.room.get());
+        self.paint(app);
     }
 
     /// Only call on an authoritative start/resume, never just because a
@@ -106,14 +150,17 @@ impl WorkingStatus {
     /// Remove the busy row and cancel its timer on terminal outcome.
     pub(crate) fn stop(&self, app: &App) {
         self.phase.borrow_mut().take();
+        self.notice.borrow_mut().clear();
         if let Some(timer) = self.timer.take() {
             app.cancel_timer(timer);
         }
-        self.row.visible(false).set_text("");
+        self.row.set_text("");
+        self.set_room(self.room.get());
     }
 
     fn paint(&self, app: &App) {
         let Some(phase) = *self.phase.borrow() else {
+            self.row.set_text(self.notice.borrow().clone());
             return;
         };
         if !self.room.get() {
@@ -122,7 +169,7 @@ impl WorkingStatus {
         let now = app.now();
         let palette = app.palette().and_then(|p| p.foreground.zip(p.background));
         let colors = if self.truecolor { palette } else { None };
-        let spans = status_spans(
+        let mut spans = status_spans(
             phase.heading,
             now.saturating_duration_since(phase.started),
             now.saturating_duration_since(phase.heading_since),
@@ -132,6 +179,14 @@ impl WorkingStatus {
             self.truecolor,
             colors,
         );
+        let notice = self.notice.borrow();
+        if !notice.is_empty() {
+            spans.push(Span::styled(
+                " · ",
+                Style::new().fg(crate::RejenttDark::SECONDARY),
+            ));
+            spans.extend(notice.iter().cloned());
+        }
         self.row.set_text(spans);
     }
 }
@@ -244,23 +299,23 @@ mod tests {
         app.root().add(status.widget());
         assert!(!status.widget().is_visible());
         status.start(&app);
-        assert!(status.widget().text().starts_with("• Working"));
+        assert!(status.row.text().starts_with("• Working"));
         app.advance(Duration::from_millis(640));
-        assert!(status.widget().text().starts_with("◦ Working"));
+        assert!(status.row.text().starts_with("◦ Working"));
         app.advance(Duration::from_millis(640));
-        assert!(status.widget().text().starts_with("• Working"));
+        assert!(status.row.text().starts_with("• Working"));
         status.stop(&app);
         assert!(!status.widget().is_visible());
         assert!(status.timer.get().is_none());
         app.advance(Duration::from_secs(2));
-        assert!(status.widget().text().is_empty());
+        assert!(status.row.text().is_empty());
 
         let reduced = WorkingStatus::with_motion(&app, false, false);
         app.root().add(reduced.widget());
         reduced.start(&app);
-        assert!(reduced.widget().text().starts_with("Working"));
+        assert!(reduced.row.text().starts_with("Working"));
         app.advance(Duration::from_secs(1));
-        assert!(reduced.widget().text().contains("1s"));
+        assert!(reduced.row.text().contains("1s"));
         reduced.stop(&app);
     }
 
@@ -310,15 +365,15 @@ mod tests {
         status.start(&app);
         app.advance(Duration::from_secs(2));
         status.update(&app, "Exploring files", true);
-        assert!(status.widget().text().contains("Exploring files (2s"));
+        assert!(status.row.text().contains("Exploring files (2s"));
         status.set_room(false);
         assert!(!status.widget().is_visible());
         app.advance(Duration::from_secs(1));
         status.set_room(true);
         status.paint(&app);
-        assert!(status.widget().text().contains("3s"));
+        assert!(status.row.text().contains("3s"));
         status.update(&app, "Cancelling", false);
-        assert!(!status.widget().text().contains("esc to interrupt"));
+        assert!(!status.row.text().contains("esc to interrupt"));
         status.stop(&app);
         assert_eq!(elapsed_label(3661), "1h 01m 01s");
     }

@@ -188,6 +188,7 @@ impl Shell {
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
         self.prompt.visible(content_cols >= 3);
 
+        self.status.set_token_room(cols >= 60);
         self.status.set_room(rows >= 8 && cols >= 12);
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2

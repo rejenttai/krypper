@@ -74,6 +74,7 @@ struct Projection {
     last_decision: Option<u64>,
     progress: Option<(u64, u8)>,
     usage: Option<String>,
+    token_label: Option<String>,
 }
 
 impl Projection {
@@ -94,6 +95,7 @@ impl Projection {
                 self.last_decision = None;
                 self.progress = None;
                 self.usage = None;
+                self.token_label = None;
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -142,6 +144,11 @@ impl Projection {
                     return false;
                 }
                 self.last_decision = Some(usage.decision);
+                self.token_label = provider_token_label(
+                    usage.total_tokens,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                );
                 self.usage = usage.has_aggregate_counts().then(|| {
                     let count = |n: Option<u64>| n.map_or_else(|| "?".into(), |v| v.to_string());
                     format!(
@@ -156,6 +163,21 @@ impl Projection {
             }
         }
     }
+}
+
+fn provider_token_label(
+    total: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> Option<String> {
+    let count = match (total, input, output) {
+        (Some(total), _, _) => format!("{total} tokens"),
+        (None, Some(input), Some(output)) => format!("{input} in · {output} out"),
+        (None, Some(input), None) => format!("{input} input tokens"),
+        (None, None, Some(output)) => format!("{output} output tokens"),
+        (None, None, None) => return None,
+    };
+    Some(format!("{count} · last decision"))
 }
 
 // Only fixed labels; an operation proposal is not a dispatched action.
@@ -377,6 +399,8 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     self.host.route = Some(route);
+                    self.shell.status.tokens(None);
+                    self.notice(app, "");
                     self.close_menu(app);
                     self.idle_footer();
                 }
@@ -415,6 +439,17 @@ impl Chat {
             .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
     }
 
+    fn notice(&self, app: &App, text: impl Into<String>) {
+        let text = text.into();
+        let spans = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::styled(text, Style::new().fg(app.theme().muted))]
+        };
+        self.shell.status.notice(app, spans);
+        self.shell.resize(app.size().0, app.size().1);
+    }
+
     fn open_command(&mut self, app: &App, command: Command) {
         if self.menu.open_command(
             app,
@@ -426,9 +461,7 @@ impl Chat {
             self.slash.close(app);
             self.shell.draft.set_text("");
         } else {
-            self.shell
-                .footer
-                .set_text("Command unavailable while working");
+            self.notice(app, "Command unavailable while working");
         }
     }
 
@@ -445,15 +478,11 @@ impl Chat {
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
-            chat.shell
-                .footer
-                .set_text("Task active · draft retained · Esc to interrupt");
+            chat.notice(app, "Task active · draft retained · Esc to interrupt");
             return;
         }
         if chat.invocations >= MAX_INVOCATIONS {
-            chat.shell
-                .footer
-                .set_text("Pilot history limit · restart to continue");
+            chat.notice(app, "Pilot history limit · restart to continue");
             return;
         }
         let Some(route) = chat.host.route.clone() else {
@@ -461,9 +490,7 @@ impl Chat {
             return;
         };
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
-            chat.shell
-                .footer
-                .set_text("Enter a nonempty, bounded message");
+            chat.notice(app, "Enter a nonempty, bounded message");
             return;
         }
         let workspace = chat.host.workspace.clone();
@@ -487,7 +514,7 @@ impl Chat {
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
-            chat.shell.footer.set_text("Could not start task worker");
+            chat.notice(app, "Could not start task worker");
             return;
         };
         chat.invocations += 1;
@@ -496,7 +523,8 @@ impl Chat {
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         chat.shell.draft.set_text("");
-        chat.shell.footer.set_text("Starting task…");
+        chat.shell.status.tokens(None);
+        chat.notice(app, "Starting task…");
         chat.running = Some(Running {
             rx,
             cancellation,
@@ -518,11 +546,16 @@ impl Chat {
         if let Some(running) = &self.running {
             running.cancellation.request();
             self.shell.status.update(app, "Cancelling", false);
-            self.shell.footer.set_text(crate::RejenttDark::shortcut(
-                "Cancellation requested… · ",
-                "Ctrl+C",
-                " to exit",
-            ));
+            let prefix = if running.started.is_none() {
+                "Cancellation requested… · "
+            } else {
+                ""
+            };
+            self.shell.status.notice(
+                app,
+                crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
+            );
+            self.shell.resize(app.size().0, app.size().1);
         }
     }
 
@@ -539,13 +572,18 @@ impl Chat {
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
+                            self.shell.status.tokens(None);
                             running.started = Some(received_at);
                             running.elapsed_success = None;
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
                                 self.shell.status.update(app, "Cancelling", false);
+                                self.shell.status.notice(
+                                    app,
+                                    crate::RejenttDark::shortcut("", "Ctrl+C", " to exit"),
+                                );
                             } else {
-                                self.shell.footer.set_text("Usage unavailable");
+                                self.notice(app, "Usage unavailable");
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -571,14 +609,16 @@ impl Chat {
                             self.shell.resize(app.size().0, app.size().1);
                         }
                         _ => {
+                            self.shell
+                                .status
+                                .tokens(running.projection.token_label.as_deref());
                             if !running.cancellation.requested() {
-                                self.shell.footer.set_text(
-                                    running
-                                        .projection
-                                        .usage
-                                        .as_deref()
-                                        .unwrap_or("Usage unavailable"),
-                                );
+                                let usage = if running.projection.token_label.is_some() {
+                                    ""
+                                } else {
+                                    "Usage unavailable"
+                                };
+                                self.notice(app, usage);
                             }
                         }
                     }
@@ -649,7 +689,7 @@ impl Chat {
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
                             } else {
-                                "Completed"
+                                ""
                             }
                         } else {
                             "Reply could not be displayed"
@@ -684,14 +724,14 @@ impl Chat {
                 }
             }
         }
-        let mut summary = match projection.usage {
-            Some(usage) => format!("{label} · {usage}"),
-            None => label.to_owned(),
-        };
+        let mut summary = label.to_owned();
         if delivery_incomplete {
-            summary.push_str(" · Live updates interrupted");
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str("Live updates interrupted");
         }
-        self.shell.footer.set_text(summary);
+        self.notice(app, summary);
     }
 
     // App::run consumes the handle and tears down all native widgets,
@@ -1127,6 +1167,60 @@ mod tests {
         assert_eq!(row(&final_frame, "     Response body"), y);
         assert_eq!(row(&final_frame, "     Worked for 0.6s"), y + 2);
         assert_eq!(final_frame.matches("Worked for").count(), 1);
+    }
+
+    #[test]
+    fn token_labels_use_only_reported_counts_in_same_status_row() {
+        assert_eq!(provider_token_label(None, None, None), None);
+        assert_eq!(
+            provider_token_label(Some(95), Some(91), Some(4)).as_deref(),
+            Some("95 tokens · last decision")
+        );
+        let split = provider_token_label(None, Some(91), Some(4)).unwrap();
+        assert_eq!(split, "91 in · 4 out · last decision");
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        chat.shell.status.tokens(Some(&split));
+        chat.notice(&app, "Reply truncated");
+        let frame = app.render().text();
+        let row = frame
+            .lines()
+            .find(|line| line.contains("Reply truncated"))
+            .unwrap();
+        assert!(row.trim_end().ends_with(&split), "{row}");
+        assert!(row.find(&split).unwrap() > 40);
+        assert!(!row.contains('%'));
+        chat.notice(&app, "");
+        assert!(app.render().text().contains(&split));
+        chat.shell.resize(47, 16);
+        assert!(!chat.shell.status.widget().is_visible());
+        chat.shell.resize(80, 24);
+        let widened = app.render().text();
+        assert_eq!(widened.matches(&split).count(), 1);
+        chat.shell.status.tokens(None);
+        assert!(!app.render().text().contains(&split));
+    }
+
+    #[test]
+    fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        let old_footer = chat.shell.footer.text();
+        assert!(old_footer.contains("Ctrl+P commands"));
+        chat.notice(&app, "Reply could not be displayed");
+        let warning = app.render().text();
+        assert!(warning.contains("Reply could not be displayed"));
+        assert!(warning.contains(&old_footer));
+        let status = chat.shell.status.widget().rect();
+        assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        chat.shell.resize(80, 7);
+        assert!(!chat.shell.status.widget().is_visible());
+        chat.shell.resize(80, 24);
+        app.render();
+        assert!(chat.shell.status.widget().is_visible());
+        chat.notice(&app, "");
+        assert!(!chat.shell.status.widget().is_visible());
+        assert_eq!(chat.shell.footer.text(), old_footer);
     }
 
     #[test]
