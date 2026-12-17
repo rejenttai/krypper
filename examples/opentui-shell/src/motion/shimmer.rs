@@ -28,7 +28,10 @@ pub(crate) fn heading_spans(
     let (sweep_elapsed, reveal) = if let Some(previous) = outgoing {
         match transition::sample(elapsed) {
             transition::HeadingFrame::Fade(alpha) => {
-                return vec![Span::styled(previous, Style::new().fg(blend(fg, bg, alpha)))];
+                return vec![Span::styled(
+                    previous,
+                    Style::new().fg(blend(fg, bg, alpha)),
+                )];
             }
             transition::HeadingFrame::Reveal(opacity) => (elapsed, opacity),
         }
@@ -48,7 +51,11 @@ pub(crate) fn heading_spans(
         let opacity = ((edge - column as f64 - 0.5) / 2.0).clamp(0.0, 1.0);
         let shade = (0.5 + 0.5 * light_band(distance)) * opacity;
         spans.push(Span::styled(
-            if opacity == 0.0 { " ".into() } else { ch.to_string() },
+            if opacity == 0.0 {
+                " ".into()
+            } else {
+                ch.to_string()
+            },
             Style::new().fg(blend(fg, bg, shade)),
         ));
     }

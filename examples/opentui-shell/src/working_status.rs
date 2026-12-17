@@ -70,7 +70,12 @@ impl WorkingStatus {
     /// Only call on an authoritative start/resume, never just because a
     /// draft was typed. Repeated starts keep the existing clock.
     pub(crate) fn start(&self, app: &App) {
-        if self.phase.borrow().as_ref().is_some_and(|phase| !phase.loading) {
+        if self
+            .phase
+            .borrow()
+            .as_ref()
+            .is_some_and(|phase| !phase.loading)
+        {
             return;
         }
         self.begin(app, false);
@@ -140,10 +145,8 @@ impl WorkingStatus {
         let palette = app.palette().and_then(|p| p.foreground.zip(p.background));
         let colors = if self.truecolor { palette } else { None };
         if phase.loading {
-            let glyph = spinner::loading_glyph(
-                now.saturating_duration_since(phase.started),
-                self.motion,
-            );
+            let glyph =
+                spinner::loading_glyph(now.saturating_duration_since(phase.started), self.motion);
             self.row.set_text(format!("{glyph} {}", phase.heading));
             return;
         }
@@ -177,11 +180,18 @@ fn status_spans(
     let mut spans = Vec::new();
     if motion {
         spans.push(spinner::activity_dot(
-            elapsed, pulse_elapsed, truecolor, colors,
+            elapsed,
+            pulse_elapsed,
+            truecolor,
+            colors,
         ));
     }
     spans.extend(shimmer::heading_spans(
-        heading, heading_elapsed, motion, colors, outgoing,
+        heading,
+        heading_elapsed,
+        motion,
+        colors,
+        outgoing,
     ));
 
     let time = elapsed_label(elapsed.as_secs());

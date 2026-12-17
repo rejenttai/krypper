@@ -17,7 +17,10 @@ fn title_at(mode: TitleMode, elapsed: Duration, animated: bool) -> String {
     match mode {
         TitleMode::Idle => "Rejentt".into(),
         TitleMode::Working if animated => {
-            format!("{} Rejentt · Working", spinner::loading_glyph(elapsed, true))
+            format!(
+                "{} Rejentt · Working",
+                spinner::loading_glyph(elapsed, true)
+            )
         }
         TitleMode::Working => "Rejentt · Working".into(),
         TitleMode::Paused if animated && (elapsed.as_secs() % 2 == 0) => {

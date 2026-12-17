@@ -23,7 +23,9 @@ mod tests {
     #[test]
     fn fade_then_reveal_reaches_full_visibility() {
         assert!(matches!(sample(Duration::ZERO), HeadingFrame::Fade(x) if x == 0.5));
-        assert!(matches!(sample(Duration::from_millis(100)), HeadingFrame::Reveal(x) if x > 0.0 && x < 1.0));
+        assert!(
+            matches!(sample(Duration::from_millis(100)), HeadingFrame::Reveal(x) if x > 0.0 && x < 1.0)
+        );
         assert!(matches!(sample(Duration::from_secs(1)), HeadingFrame::Reveal(x) if x == 1.0));
     }
 }

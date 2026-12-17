@@ -151,7 +151,7 @@ impl Projection {
                 task_id,
                 turn_id,
                 outcome,
-            } if self.task.as_ref() == Some(task_id) => {
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
@@ -288,14 +288,13 @@ impl Chat {
     }
 
     fn show_queue(&self, app: &App) {
-        self.shell.queued.set_text(self.queued.as_ref().map_or_else(
-            String::new,
-            |queued| {
+        self.shell
+            .queued
+            .set_text(self.queued.as_ref().map_or_else(String::new, |queued| {
                 let preview: String = queued.goal.chars().take(80).collect();
                 let preview = preview.replace(['\n', '\t'], " ");
                 format!("↳ Queued next request: {preview} · Alt+Up to edit")
-            },
-        ));
+            }));
         self.shell.resize(app.size().0, app.size().1);
     }
 
@@ -309,11 +308,15 @@ impl Chat {
         };
         let goal = self.shell.draft.text();
         if goal.trim_start().starts_with('/') {
-            self.shell.footer.set_text("Command retained · finish current task first");
+            self.shell
+                .footer
+                .set_text("Command retained · finish current task first");
             return;
         }
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
-            self.shell.footer.set_text("Enter a nonempty, bounded message");
+            self.shell
+                .footer
+                .set_text("Enter a nonempty, bounded message");
             return;
         }
         self.queued = Some(QueuedInput { goal, route });
@@ -325,7 +328,9 @@ impl Chat {
 
     fn restore_queued(&mut self, app: &App) {
         if !self.shell.draft.text().is_empty() {
-            self.shell.footer.set_text("Clear or submit current draft before editing queue");
+            self.shell
+                .footer
+                .set_text("Clear or submit current draft before editing queue");
             return;
         }
         if let Some(queued) = self.queued.take() {
@@ -334,7 +339,9 @@ impl Chat {
             self.shell.draft.set_text(&queued.goal);
             self.shell.draft.focus();
             self.show_queue(app);
-            self.shell.footer.set_text("Queued request restored to draft");
+            self.shell
+                .footer
+                .set_text("Queued request restored to draft");
         }
     }
 
@@ -349,7 +356,9 @@ impl Chat {
                 return;
             };
             if !queued.matches_route(chat.host.route.as_ref()) {
-                chat.shell.footer.set_text("Model changed · Alt+Up to review queued request");
+                chat.shell
+                    .footer
+                    .set_text("Model changed · Alt+Up to review queued request");
                 return;
             }
             queued.goal.clone()
@@ -504,7 +513,9 @@ impl Chat {
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
-                        StreamEvent::TaskPhaseChanged { phase, decision, .. } => {
+                        StreamEvent::TaskPhaseChanged {
+                            phase, decision, ..
+                        } => {
                             if running.cancellation.requested() {
                                 continue;
                             }
@@ -512,7 +523,9 @@ impl Chat {
                             // earlier completion preview. Preserve its prefix as
                             // interrupted history, not as the canonical reply.
                             if matches!(&phase, TaskPhase::SelectingAction)
-                                && running.assistant_decision.is_some_and(|prior| prior < decision)
+                                && running
+                                    .assistant_decision
+                                    .is_some_and(|prior| prior < decision)
                             {
                                 if let Some(mut prior) = running.assistant.take() {
                                     let _ = prior.interrupt();
@@ -573,8 +586,7 @@ impl Chat {
                             });
                             activity.set_text(format!(
                                 "• {} activities · {}",
-                                running.projection.activity_count,
-                                running.projection.last_activity
+                                running.projection.activity_count, running.projection.last_activity
                             ));
                         }
                         StreamEvent::TaskOutcome { .. } => {
@@ -722,7 +734,8 @@ impl Chat {
         if delivery_incomplete {
             summary.push_str(" · Live updates interrupted");
         }
-        self.queue_ready = self.queue_armed && confirmed_reply && !cancelled && !delivery_incomplete;
+        self.queue_ready =
+            self.queue_armed && confirmed_reply && !cancelled && !delivery_incomplete;
         self.queue_armed = false;
         if self.queued.is_some() && !self.queue_ready {
             summary.push_str(" · Queue held · Alt+Up to edit");
@@ -858,6 +871,37 @@ mod tests {
     }
 
     #[test]
+    fn stale_turn_outcome_cannot_end_current_answer_stream() {
+        let mut projection = Projection::default();
+        for turn_id in ["prior", "current"] {
+            assert!(projection.accept(&StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: turn_id.into(),
+            }));
+        }
+        let outcome = |turn_id: &str| StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: turn_id.into(),
+            outcome: TaskInvocationOutcome::Succeeded,
+        };
+        assert!(!projection.accept(&outcome("prior")));
+        assert!(projection.terminal.is_none());
+        assert!(projection.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "current".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        assert!(projection.accept(&StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: "current".into(),
+            decision: 1,
+            text: "answer".into(),
+        }));
+        assert!(projection.accept(&outcome("current")));
+    }
+
+    #[test]
     fn activity_projection_rejects_replayed_and_foreign_turn_results() {
         let mut projection = Projection::default();
         let activity = |turn: &str, position| StreamEvent::TaskActivityRecorded {
@@ -926,7 +970,7 @@ mod tests {
         assert!(projection.usage.is_none());
         assert!(projection.accept(&StreamEvent::TaskOutcome {
             task_id: "task".into(),
-            turn_id: "turn".into(),
+            turn_id: "next".into(),
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!projection.accept(&report("task", 3)));
