@@ -11,19 +11,8 @@ use crate::cli::settings::{
     advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
     sync_provider_settings_entry,
 };
+use crate::frontend::provider_directory::connection_presets::{catalog_endpoint, excluded};
 use std::io::{self, Read, Write};
-
-// Reviewed connection defaults, not executable metadata imported from the catalog.
-// The existing profile validator and explicit confirmation remain authoritative.
-fn catalog_endpoint(id: &str) -> Option<&'static str> {
-    match id {
-        "cerebras" => Some("https://api.cerebras.ai/v1/chat/completions"),
-        "fireworks-ai" => Some("https://api.fireworks.ai/inference/v1/chat/completions"),
-        "togetherai" => Some("https://api.together.ai/v1/chat/completions"),
-        "moonshotai" => Some("https://api.moonshot.ai/v1/chat/completions"),
-        _ => None,
-    }
-}
 
 fn prepare(
     input: &mut dyn Read,
@@ -31,6 +20,9 @@ fn prepare(
     catalog_id: Option<&str>,
 ) -> Result<ProviderProfile, &'static str> {
     let preset = if let Some(id) = catalog_id {
+        if excluded(id) {
+            return Err("OpenCode service connections are not included");
+        }
         let entries = crate::frontend::provider_directory::browse()
             .map_err(|_| "cannot read provider directory")?;
         let entry = entries
@@ -177,6 +169,15 @@ pub(super) fn run(
     input: &mut dyn Read,
     output: &mut dyn Write,
     error: &mut dyn Write,
+) -> io::Result<i32> {
+    run_for_catalog(paths, input, output, error, None)
+}
+
+pub(super) fn run_for_catalog(
+    paths: &UserSettingsPaths,
+    input: &mut dyn Read,
+    output: &mut dyn Write,
+    error: &mut dyn Write,
     catalog_id: Option<&str>,
 ) -> io::Result<i32> {
     let epoch = match provider_profile_epoch(paths) {
@@ -229,6 +230,12 @@ mod tests {
         assert!(catalog_endpoint("openai").is_none());
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("openai")).is_err());
         assert!(prepare(&mut &b""[..], &mut Vec::new(), Some("missing-provider")).is_err());
+        for id in ["opencode", "opencode-go", "opencode-zen"] {
+            assert_eq!(
+                prepare(&mut &b""[..], &mut Vec::new(), Some(id)).err(),
+                Some("OpenCode service connections are not included")
+            );
+        }
     }
 
     #[test]

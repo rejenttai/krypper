@@ -1,5 +1,6 @@
 //! Read-only provider discovery; catalog metadata never defines connections.
 
+pub mod connection_presets;
 pub mod metadata;
 
 use crate::brain::{

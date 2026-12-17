@@ -64,10 +64,15 @@ either upstream service.
 `rejentt providers` lists available catalog identities without connecting.
 `rejentt models --provider ID` accepts an exact catalog provider ID as well as
 existing built-in selectors. On Unix, `rejentt setup --add-profile ID` starts
-from a catalog-only entry and asks for a new profile ID. Reviewed initial
-Chat Completions defaults cover Cerebras, Fireworks AI, Together AI and
-Moonshot AI; other catalog entries require a user-selected supported protocol
-and endpoint. The original `--add-profile` flow remains available.
+from a catalog-only entry and asks for a new profile ID. Reviewed initial Chat Completions defaults cover Alibaba (Singapore and
+Beijing), Baseten, Cerebras, Cohere, DeepInfra, DigitalOcean, Fireworks AI,
+Meta, MiniMax, Moonshot AI, Together AI, Venice, Vercel AI Gateway and the
+Z.AI Coding Plan route. Regional or workspace-specific endpoints may require
+the existing manual profile flow; choose credentials for the exact approved
+destination. Other catalog entries require a user-selected supported protocol
+and endpoint. OpenCode services (including Zen/Go) are excluded from
+catalog-selected connection setup. The upstream snapshot remains unchanged;
+an advisory catalog row is not a connection. The original `--add-profile` flow remains available.
 
 The existing confirmation, endpoint validation, credential reference and
 profile store still apply. Setup neither reads a key from the catalog nor

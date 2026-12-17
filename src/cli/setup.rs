@@ -150,7 +150,10 @@ pub(super) fn run(
                 _ => return usage_error(error, Some("setup"), "invalid catalog provider ID"),
             },
         };
-        return add_profile::run(&paths, input, output, error, catalog_id);
+        return match catalog_id {
+            Some(id) => add_profile::run_for_catalog(&paths, input, output, error, Some(id)),
+            None => add_profile::run(&paths, input, output, error),
+        };
     }
     if let SetupMode::SavedKey(change) = mode {
         return change.run(&paths, input, output, error, input::prompt_required_secret);
