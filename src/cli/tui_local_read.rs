@@ -326,34 +326,94 @@ impl TuiWorkMode {
     }
 }
 
-/// Runtime-owned mode selection for a single native chat session. This does
-/// not save preferences or affect other CLI/frontend invocations.
-pub struct TuiWorkModeState(TuiWorkMode);
+/// Workspace permissions exposed by the opt-in native chat. Neither grants
+/// host-process, extension, or full-computer access.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiWorkspacePermission {
+    ReadOnly,
+    Ask,
+}
+
+impl TuiWorkspacePermission {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadOnly => "Read-only",
+            Self::Ask => "Ask",
+        }
+    }
+}
+
+/// Immutable work mode and effective permissions for a single submitted turn.
+#[derive(Clone, Copy)]
+pub struct TuiTurnAccess {
+    mode: TuiWorkMode,
+    build_permission: TuiWorkspacePermission,
+}
+
+impl TuiTurnAccess {
+    pub const fn effective_permission(self) -> TuiWorkspacePermission {
+        match self.mode {
+            TuiWorkMode::Plan => TuiWorkspacePermission::ReadOnly,
+            TuiWorkMode::Build => self.build_permission,
+        }
+    }
+}
+
+/// Runtime-owned session selection. It does not change saved preferences or
+/// affect other CLI/frontend invocations.
+pub struct TuiWorkModeState(TuiTurnAccess);
 
 impl TuiWorkModeState {
     pub fn new() -> Self {
-        Self(TuiWorkMode::Plan)
+        Self(TuiTurnAccess {
+            mode: TuiWorkMode::Plan,
+            build_permission: TuiWorkspacePermission::Ask,
+        })
     }
 
     pub fn selected(&self) -> TuiWorkMode {
+        self.0.mode
+    }
+
+    pub fn build_permission(&self) -> TuiWorkspacePermission {
+        self.0.build_permission
+    }
+
+    pub fn snapshot(&self) -> TuiTurnAccess {
         self.0
     }
 
-    /// Only the embedding that actually supplies per-action approvals may
-    /// make Build available.
+    pub fn select_build_permission(
+        &mut self,
+        permission: TuiWorkspacePermission,
+        supports_build_approvals: bool,
+    ) -> io::Result<TuiWorkspacePermission> {
+        if permission == TuiWorkspacePermission::Ask && !supports_build_approvals {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Ask requires workspace approval support",
+            ));
+        }
+        self.0.build_permission = permission;
+        Ok(self.0.effective_permission())
+    }
+
     pub fn select(
         &mut self,
         mode: TuiWorkMode,
         supports_build_approvals: bool,
     ) -> io::Result<TuiWorkMode> {
-        if mode == TuiWorkMode::Build && !supports_build_approvals {
+        if mode == TuiWorkMode::Build
+            && self.0.build_permission == TuiWorkspacePermission::Ask
+            && !supports_build_approvals
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Build requires workspace approval support",
+                "Build with Ask requires workspace approval support",
             ));
         }
-        self.0 = mode;
-        Ok(self.0)
+        self.0.mode = mode;
+        Ok(self.0.mode)
     }
 }
 
@@ -399,16 +459,44 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
     approval: Option<&mut TuiBuildApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
+    run_tui_access_message_events(
+        workspace,
+        route,
+        goal,
+        TuiTurnAccess {
+            mode,
+            build_permission: TuiWorkspacePermission::Ask,
+        },
+        reasoning,
+        cancellation,
+        approval,
+        deliver,
+    )
+}
+
+/// The frontend can provide an approval channel, but it never chooses whether
+/// dispatch asks: only the runtime's immutable effective permission does.
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_access_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
-    let approval = match (mode, approval) {
-        (TuiWorkMode::Build, Some(approval)) => Some(approval),
-        (TuiWorkMode::Plan, _) => None,
-        (TuiWorkMode::Build, None) => {
+    let approval = match (access.effective_permission(), approval) {
+        (TuiWorkspacePermission::ReadOnly, _) => None,
+        (TuiWorkspacePermission::Ask, Some(approval)) => Some(approval),
+        (TuiWorkspacePermission::Ask, None) => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Build requires workspace approval support",
-            ))
+                "Ask requires workspace approval support",
+            ));
         }
     };
     run_session_message_turn_with_mode(
@@ -418,7 +506,7 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
         &mut sink,
         cancellation,
         true,
-        Some(mode),
+        Some(access.mode),
         reasoning.value_for(route)?,
         approval,
     )
@@ -685,6 +773,43 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_permission_is_bounded_by_plan_and_frozen_for_the_turn() {
+        let mut state = TuiWorkModeState::default();
+        assert_eq!(state.build_permission(), TuiWorkspacePermission::Ask);
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert!(state.select(TuiWorkMode::Build, false).is_err());
+        state.select(TuiWorkMode::Build, true).unwrap();
+        let turn = state.snapshot();
+        state
+            .select_build_permission(TuiWorkspacePermission::ReadOnly, true)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        assert_eq!(turn.effective_permission(), TuiWorkspacePermission::Ask);
+        assert!(state
+            .select_build_permission(TuiWorkspacePermission::Ask, false)
+            .is_err());
+        state.select(TuiWorkMode::Plan, false).unwrap();
+        state
+            .select_build_permission(TuiWorkspacePermission::Ask, true)
+            .unwrap();
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::ReadOnly
+        );
+        state.select(TuiWorkMode::Build, true).unwrap();
+        assert_eq!(
+            state.snapshot().effective_permission(),
+            TuiWorkspacePermission::Ask
+        );
+    }
 
     #[test]
     #[cfg(any(target_os = "linux", target_os = "macos"))]

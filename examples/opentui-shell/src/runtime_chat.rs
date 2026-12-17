@@ -11,7 +11,7 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_work_mode_message_events_with_reasoning, session_model_default, tui_reasoning_options,
+    run_tui_access_message_events, session_model_default, tui_reasoning_options,
     LocalReadCancellation, LocalReadWorkspace, TuiMessageTurn, TuiReasoning, TuiReasoningState,
     TuiWorkModeState,
 };
@@ -314,6 +314,8 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
+            let permission = chat.mode.build_permission();
+            chat.menu.set_build_permission(permission);
             chat.shell.set_work_mode(Some(mode.label()));
             chat.idle_footer();
         }
@@ -510,6 +512,15 @@ impl Chat {
                     }
                 }
             }
+            MenuAction::SetWorkspacePermission(permission) => {
+                if self.running.is_none()
+                    && self.mode.select_build_permission(permission, true).is_ok()
+                {
+                    self.menu.set_build_permission(permission);
+                    self.close_menu(app);
+                    self.idle_footer();
+                }
+            }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
             }
@@ -552,9 +563,10 @@ impl Chat {
             || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Permissions · ",
+                    "{} · {} · {} · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
+                    self.mode.snapshot().effective_permission().label(),
                 )
             },
         );
@@ -716,7 +728,7 @@ impl Chat {
             return;
         }
         let workspace = chat.host.workspace.clone();
-        let mode = chat.mode.selected();
+        let access = chat.mode.snapshot();
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -758,11 +770,11 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_work_mode_message_events_with_reasoning(
+                let result = run_tui_access_message_events(
                     &workspace,
                     &route,
                     &worker_goal,
-                    mode,
+                    access,
                     reasoning,
                     &worker_control,
                     Some(approve),
@@ -1560,24 +1572,29 @@ mod tests {
     }
 
     #[test]
-    fn route_footer_keeps_permissions_label_separate_from_work_mode() {
+    fn route_footer_shows_effective_runtime_permissions() {
         let (_, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
             provider: "ollama".into(),
             model: "qwen3:0.6b".into(),
         });
-        for mode in [
-            rejentt::cli::TuiWorkMode::Plan,
-            rejentt::cli::TuiWorkMode::Build,
+        for (mode, label) in [
+            (rejentt::cli::TuiWorkMode::Plan, "Read-only"),
+            (rejentt::cli::TuiWorkMode::Build, "Ask"),
         ] {
             chat.mode.select(mode, true).unwrap();
             chat.idle_footer();
             assert_eq!(
                 chat.shell.footer.text(),
-                "ollama · qwen3:0.6b · Permissions · Ctrl+P commands"
+                format!("ollama · qwen3:0.6b · {label} · Ctrl+P commands")
             );
         }
+        chat.mode
+            .select_build_permission(rejentt::cli::TuiWorkspacePermission::ReadOnly, true)
+            .unwrap();
+        chat.idle_footer();
+        assert!(chat.shell.footer.text().contains(" · Read-only · "));
     }
 
     #[test]

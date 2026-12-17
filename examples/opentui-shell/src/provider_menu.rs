@@ -3,7 +3,9 @@
 
 use crate::Shell;
 use opentui::prelude::*;
-use rejentt::cli::{configured_model_groups_for_current_user, TuiReasoning, TuiWorkMode};
+use rejentt::cli::{
+    configured_model_groups_for_current_user, TuiReasoning, TuiWorkMode, TuiWorkspacePermission,
+};
 use rejentt::frontend::{
     configured_models::ConfiguredModelGroup,
     provider_directory::{browse, ProviderDirectoryEntry},
@@ -137,15 +139,17 @@ pub(crate) enum Command {
     Settings,
     Mode,
     Reasoning,
+    Permissions,
 }
 
 impl Command {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
         Self::Mode,
         Self::Reasoning,
+        Self::Permissions,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -154,6 +158,7 @@ impl Command {
             Self::Models => "/models",
             Self::Mode => "/mode",
             Self::Reasoning => "/reasoning",
+            Self::Permissions => "/permissions",
             Self::Settings => "/settings",
         }
     }
@@ -164,6 +169,7 @@ impl Command {
             Self::Models => "Switch model",
             Self::Mode => "Mode",
             Self::Reasoning => "Reasoning",
+            Self::Permissions => "Permissions",
             Self::Settings => "Open settings",
         }
     }
@@ -193,6 +199,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Settings,
             Command::Mode,
             Command::Reasoning,
+            Command::Permissions,
         ]
     };
     order
@@ -236,6 +243,7 @@ enum Target {
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
+    WorkspacePermission(TuiWorkspacePermission),
 }
 
 #[derive(Clone)]
@@ -687,6 +695,7 @@ pub(crate) enum MenuAction {
     ApproveBuild(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
+    SetWorkspacePermission(TuiWorkspacePermission),
 }
 
 struct BrowseSnapshot {
@@ -711,6 +720,7 @@ pub(crate) struct ProviderMenu {
     page: Page,
     follow_up: FollowUpBehavior,
     work_mode: TuiWorkMode,
+    build_permission: TuiWorkspacePermission,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
@@ -814,6 +824,7 @@ impl ProviderMenu {
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
             work_mode: TuiWorkMode::Plan,
+            build_permission: TuiWorkspacePermission::Ask,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
             history: Vec::new(),
@@ -1011,6 +1022,7 @@ impl ProviderMenu {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
+            Command::Permissions => self.open_permissions(app),
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
@@ -1021,13 +1033,51 @@ impl ProviderMenu {
         self.work_mode = mode;
     }
 
+    pub(crate) fn set_build_permission(&mut self, permission: TuiWorkspacePermission) {
+        self.build_permission = permission;
+    }
+
+    fn open_permissions(&mut self, app: &App) {
+        let (title, category) = if self.work_mode == TuiWorkMode::Plan {
+            (
+                "Permissions · Plan: Read-only",
+                "Build preference · no shell",
+            )
+        } else {
+            ("Permissions", "Workspace files · no shell")
+        };
+        let rows = [
+            TuiWorkspacePermission::ReadOnly,
+            TuiWorkspacePermission::Ask,
+        ]
+        .into_iter()
+        .map(|permission| Row {
+            label: if permission == self.build_permission {
+                format!("✓ {}", permission.label())
+            } else {
+                permission.label().into()
+            },
+            description: match permission {
+                TuiWorkspacePermission::ReadOnly => "Read workspace only",
+                TuiWorkspacePermission::Ask => "Confirm each file edit",
+            }
+            .into(),
+            category: category.into(),
+            target: Target::WorkspacePermission(permission),
+        })
+        .collect();
+        self.show_rows(app, title, rows);
+        let chosen = usize::from(self.build_permission == TuiWorkspacePermission::Ask);
+        self.browser.borrow_mut().select(app, &self.list, chosen);
+    }
+
     fn open_mode(&mut self, app: &App) {
         let rows = [TuiWorkMode::Build, TuiWorkMode::Plan]
             .into_iter()
             .map(|mode| Row {
                 label: mode.label().into(),
                 description: match mode {
-                    TuiWorkMode::Build => "Confirm each edit",
+                    TuiWorkMode::Build => "Use Build permissions",
                     TuiWorkMode::Plan => "No file edits",
                 }
                 .into(),
@@ -1356,6 +1406,11 @@ impl ProviderMenu {
                             return MenuAction::SetReasoning(choice);
                         }
                     }
+                    Some(Target::WorkspacePermission(permission)) => {
+                        if !self.busy {
+                            return MenuAction::SetWorkspacePermission(permission);
+                        }
+                    }
                     Some(Target::WorkMode(mode)) => {
                         if !self.busy {
                             return MenuAction::SetMode(mode);
@@ -1636,7 +1691,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 5);
+        assert_eq!(menu.browser.borrow().rows.len(), 6);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -1646,7 +1701,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 5);
+        assert_eq!(menu.browser.borrow().rows.len(), 6);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -1679,6 +1734,37 @@ mod tests {
         assert_eq!(Command::parse("/mode"), Some(Command::Mode));
         assert_eq!(Command::parse("draft /mode"), None);
         assert!(slash_query("draft /mode").is_none());
+    }
+
+    #[test]
+    fn permissions_picker_is_a_real_build_preference_with_plan_explained() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_mode(TuiWorkMode::Plan);
+        menu.set_build_permission(TuiWorkspacePermission::Ask);
+        assert!(menu.open_command(
+            &app,
+            Command::Permissions,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false
+        ));
+        let frame = app.render().text();
+        assert!(frame.contains("Plan: Read-only"));
+        assert!(frame.contains("Build preference"));
+        assert!(frame.contains("✓ Ask"));
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::Ask)
+        ));
+        menu.move_selection(&app, false);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::ReadOnly)
+        ));
+        assert!(!Command::Permissions.allowed(true));
+        assert_eq!(Command::parse("already typing /permissions"), None);
     }
 
     #[test]
