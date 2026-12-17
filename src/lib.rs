@@ -25,6 +25,7 @@ pub use contracts::goal_turn::DecisionSelection;
 pub use contracts::process_execution::{
     ProcessExecutionProfile, ProcessOutcome, ProcessResource, ProcessResult,
 };
+pub use contracts::thread_input::{prepare_text_input, InputError, InputPart};
 pub use contracts::tool_call_id::{ToolCallId, ToolCallIdError};
 pub use rejentt_sandbox::{ProcessOutputChunk, ProcessOutputObserver};
 pub use tools::process::{
