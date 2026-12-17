@@ -117,6 +117,115 @@ pub enum StreamEvent {
     },
 }
 
+/// Borrowed view of one provider-reported final usage sample. This is a
+/// decision/attempt report, not accumulated billing or context occupancy.
+/// Missing counts remain unknown, and cached/reasoning counts are subsets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FinalModelUsage<'a> {
+    pub task_id: &'a str,
+    pub turn_id: &'a str,
+    pub decision: u64,
+    pub attempt: u64,
+    pub provider: &'a str,
+    pub model: &'a str,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub cached_prompt_tokens: Option<u64>,
+    pub reasoning_completion_tokens: Option<u64>,
+}
+
+impl FinalModelUsage<'_> {
+    /// True even when a known aggregate is zero. Subsets alone are not
+    /// aggregate counts; never synthesize an aggregate from them.
+    pub fn has_aggregate_counts(&self) -> bool {
+        self.prompt_tokens.is_some()
+            || self.completion_tokens.is_some()
+            || self.total_tokens.is_some()
+    }
+}
+
+impl StreamEvent {
+    /// Read the existing usage event without copying route identifiers,
+    /// adding counts, inferring context occupancy, or changing wire format.
+    pub fn final_model_usage(&self) -> Option<FinalModelUsage<'_>> {
+        let Self::TaskModelUsageFinal {
+            task_id,
+            turn_id,
+            decision,
+            attempt,
+            provider,
+            model,
+            prompt_tokens,
+            completion_tokens,
+            total_tokens,
+            cached_prompt_tokens,
+            reasoning_completion_tokens,
+        } = self
+        else {
+            return None;
+        };
+        Some(FinalModelUsage {
+            task_id,
+            turn_id,
+            decision: *decision,
+            attempt: *attempt,
+            provider,
+            model,
+            prompt_tokens: *prompt_tokens,
+            completion_tokens: *completion_tokens,
+            total_tokens: *total_tokens,
+            cached_prompt_tokens: *cached_prompt_tokens,
+            reasoning_completion_tokens: *reasoning_completion_tokens,
+        })
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::*;
+
+    #[test]
+    fn final_usage_preserves_route_attempt_and_unknown_counts() {
+        let mut event = StreamEvent::TaskModelUsageFinal {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 2,
+            attempt: 3,
+            provider: "fixture".into(),
+            model: "model".into(),
+            prompt_tokens: None,
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: Some(4),
+            reasoning_completion_tokens: Some(2),
+        };
+        let usage = event.final_model_usage().unwrap();
+        assert_eq!((usage.task_id, usage.turn_id), ("task", "turn"));
+        assert_eq!((usage.provider, usage.model), ("fixture", "model"));
+        assert_eq!((usage.decision, usage.attempt), (2, 3));
+        assert_eq!(usage.cached_prompt_tokens, Some(4));
+        assert_eq!(usage.reasoning_completion_tokens, Some(2));
+        assert_eq!(usage.total_tokens, None);
+        assert!(!usage.has_aggregate_counts());
+
+        if let StreamEvent::TaskModelUsageFinal { prompt_tokens, .. } = &mut event {
+            *prompt_tokens = Some(0);
+        }
+        let usage = event.final_model_usage().unwrap();
+        assert!(usage.has_aggregate_counts());
+        assert_eq!(usage.prompt_tokens, Some(0));
+        assert_eq!(usage.total_tokens, None);
+        assert_eq!(
+            StreamEvent::StreamError {
+                code: "fixture".into()
+            }
+            .final_model_usage(),
+            None
+        );
+    }
+}
+
 /// Host-observed model decision boundaries. A selected action is only a
 /// proposal: it is not authorization, dispatch, or evidence of completion.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
