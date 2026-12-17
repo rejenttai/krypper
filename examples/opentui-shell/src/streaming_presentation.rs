@@ -45,6 +45,26 @@ impl AssistantMessage {
         }
     }
 
+    #[cfg(feature = "runtime-host")]
+    pub(crate) fn mount_timed(
+        app: &App,
+        transcript: &ScrollBox,
+        max_bytes: usize,
+        time: Option<&Text>,
+    ) -> Self {
+        let Some(time) = time else {
+            return Self::mount(app, transcript, max_bytes);
+        };
+        let document = Markdown::new(app).streaming(true);
+        transcript.add(&crate::message_clock::row(app, &document, Some(time)));
+        Self {
+            document,
+            pending: String::new(),
+            max_bytes,
+            closed: false,
+        }
+    }
+
     /// Accept an ordered, assistant-visible delta atomically. A full queue
     /// leaves the input unaccepted: the caller must retain it and retry after
     /// draining, or split an oversized delta at a UTF-8 boundary before retry.

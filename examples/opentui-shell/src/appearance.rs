@@ -35,21 +35,16 @@ impl RejenttDark {
     }
 
     #[cfg(feature = "runtime-host")]
-    pub(super) fn submitted_prompt(app: &App, goal: &str) -> View {
+    pub(super) fn submitted_prompt(app: &App, goal: &str, time: Option<&Text>) -> View {
         let prompt = Text::new(app, format!("❯ {goal}"))
             .fg(app.theme().foreground)
             .wrap(WrapMode::Word)
             .shrink(0.0);
         // Paint the trailing space of each wrapped visual row without changing
         // the editable draft, any assistant cell, or transcript scroll policy.
-        let band = View::new(app)
-            .column()
-            .shrink(0.0)
+        crate::message_clock::row(app, &prompt, time)
             .padding_y(1)
             .bg(Self::USER_MESSAGE)
-            .child(&prompt);
-        crate::transcript_layout::align_message(app, &band);
-        band
     }
 
     #[cfg(feature = "runtime-host")]
@@ -83,7 +78,7 @@ mod tests {
         let app = t.app();
         let shell = crate::Shell::mount(app, std::path::Path::new("/workspace"), None);
         let goal = "Submitted prompt has enough ordinary words to wrap over a compact terminal without clipping";
-        let band = RejenttDark::submitted_prompt(app, goal);
+        let band = RejenttDark::submitted_prompt(app, goal, None);
         shell.transcript.add(&band);
         let assistant = Text::new(app, "another assistant line").height(1);
         crate::transcript_layout::align_message(app, &assistant);

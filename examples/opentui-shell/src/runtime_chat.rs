@@ -62,6 +62,7 @@ struct Running {
     worker: JoinHandle<()>,
     activity: Text,
     prompt: View,
+    prompt_time: Option<Text>,
     submitted: Option<String>,
     projection: Projection,
 }
@@ -504,7 +505,8 @@ impl Chat {
             return;
         };
         chat.invocations += 1;
-        let prompt = crate::RejenttDark::submitted_prompt(app, &goal);
+        let time = chat.shell.message_clock.capture(app);
+        let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         let activity = Text::new(app, "")
@@ -523,6 +525,7 @@ impl Chat {
             worker,
             activity,
             prompt,
+            prompt_time: time,
             submitted: Some(goal),
             projection: Projection::default(),
         });
@@ -645,8 +648,10 @@ impl Chat {
                         reply_matches(&projection, reply, delivery_incomplete)
                             && !reply.text.trim().is_empty()
                     }) {
-                        let mut message =
-                            AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES);
+                        let time = self.shell.message_clock.capture(app);
+                        let mut message = AssistantMessage::mount_timed(
+                            app, &self.shell.transcript, MAX_REPLY_BYTES, time.as_ref(),
+                        );
                         label = if message.complete(&reply.text).is_ok() {
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
@@ -670,6 +675,9 @@ impl Chat {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
                 running.activity.detach();
+                if let Some(time) = running.prompt_time {
+                    time.detach();
+                }
                 if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
@@ -811,7 +819,8 @@ mod tests {
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
             activity: Text::new(app, ""),
-            prompt: crate::RejenttDark::submitted_prompt(app, ""),
+            prompt: crate::RejenttDark::submitted_prompt(app, "", None),
+            prompt_time: None,
             submitted: None,
             projection: Projection::default(),
         });
@@ -908,6 +917,9 @@ mod tests {
                 chat.borrow().shell.transcript.children().len(),
                 baseline + 1
             );
+            let chat = chat.borrow();
+            let echo = chat.last_unstarted_prompt.as_ref().unwrap();
+            assert_eq!(echo.children().len(), 1, "unadmitted draft echo has no time");
         }
     }
 

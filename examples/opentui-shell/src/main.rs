@@ -14,6 +14,8 @@ mod working_status;
 
 mod appearance;
 mod transcript_layout;
+#[cfg(feature = "runtime-host")]
+mod message_clock;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
@@ -38,6 +40,8 @@ struct Shell {
     root: View,
     workspace: Text,
     transcript: ScrollBox,
+    #[cfg(feature = "runtime-host")]
+    message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
     prompt: Text,
     draft: Textarea,
@@ -93,6 +97,8 @@ impl Shell {
             root,
             workspace,
             transcript,
+            #[cfg(feature = "runtime-host")]
+            message_clock: message_clock::MessageClock::default(),
             status,
             prompt,
             draft,
@@ -159,6 +165,8 @@ impl Shell {
         let vertical = if compact { 0 } else { OUTER_VERTICAL };
         self.root.padding_x(horizontal).padding_y(vertical);
         transcript_layout::resize(&self.transcript, cols, horizontal);
+        #[cfg(feature = "runtime-host")]
+        self.message_clock.resize(cols);
         let cols = cols.saturating_sub(horizontal * 2);
         let rows = rows.saturating_sub(vertical * 2);
         let chrome = rows >= 6;
