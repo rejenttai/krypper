@@ -29,6 +29,7 @@ struct DialogGeometry {
     width: u16,
     height: u16,
     list_rows: u16,
+    tight: bool,
 }
 
 fn dialog_width(preferred: u16, cols: u16) -> u16 {
@@ -43,12 +44,19 @@ fn list_geometry(
     has_heading: bool,
 ) -> DialogGeometry {
     let width = dialog_width(preferred, cols);
-    let top = rows / 4;
-    let available = rows.saturating_sub(top).max(1);
-    // One row of vertical padding at each edge, the search row, a
-    // separating blank row, and an optional heading.
-    let chrome = 4 + u16::from(has_heading);
+    // Prefer the normal quarter-screen gap. Raise the panel before dropping
+    // its vertical padding on short terminals.
+    let normal_chrome = 4 + u16::from(has_heading);
     let limit = (rows / 2).saturating_sub(6).max(1);
+    let requested = content_rows.max(1).min(limit);
+    let tight = rows < normal_chrome.saturating_add(requested);
+    let chrome = if tight {
+        1 + u16::from(has_heading)
+    } else {
+        normal_chrome
+    };
+    let top = (rows / 4).min(rows.saturating_sub(chrome.saturating_add(requested)));
+    let available = rows.saturating_sub(top).max(1);
     let list_rows = content_rows
         .max(1)
         .min(limit)
@@ -59,6 +67,7 @@ fn list_geometry(
         width,
         height: chrome.saturating_add(list_rows).min(available),
         list_rows,
+        tight,
     }
 }
 
@@ -85,8 +94,11 @@ fn layout_browse(
         .position(Edge::Top, geometry.top)
         .width(geometry.width)
         .height(geometry.height)
+        .padding_y(u16::from(!geometry.tight))
         .padding_x(DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2));
-    list.height(geometry.list_rows).grow(0.0);
+    list.height(geometry.list_rows)
+        .margin_edge(Edge::Top, u16::from(!geometry.tight))
+        .grow(0.0);
 }
 
 /// How Enter handles a follow-up while an invocation is active.
@@ -772,6 +784,7 @@ impl ProviderMenu {
             .position(Edge::Top, top)
             .width(width)
             .height(height)
+            .padding_y(1)
             .padding_x(DIALOG_INSET.min(width.saturating_sub(1) / 2));
         if let Page::Review(pending) = &self.page {
             self.details.set_text(review_text(pending, cols, rows));
@@ -1328,6 +1341,11 @@ mod tests {
         let tiny = list_geometry(12, 6, DIALOG_WIDTH, 100, true);
         assert!(tiny.width <= 12);
         assert!(tiny.top + tiny.height <= 6);
+        assert_eq!(tiny.list_rows, 1);
+        let compact = list_geometry(12, 4, DIALOG_WIDTH, 100, true);
+        assert!(compact.tight);
+        assert_eq!(compact.list_rows, 1);
+        assert!(compact.top + compact.height <= 4);
     }
 
     #[test]
@@ -1462,6 +1480,45 @@ mod tests {
         assert_eq!(Command::parse("/model"), Some(Command::Models));
         assert!(slash_query("/tmp/path").is_none());
         assert!(slash_query("read /settings").is_none());
+    }
+
+    #[test]
+    fn slash_overlay_does_not_reflow_the_composer_or_transcript() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        app.render();
+        let before_composer = shell.composer.rect();
+        let before_transcript = shell.transcript.rect();
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        app.render();
+        shell.layout_slash();
+        app.render();
+        let anchor = shell.composer.rect();
+        let popup = shell.slash_slot.rect();
+        assert_eq!(anchor.screen_y, before_composer.screen_y);
+        assert_eq!(anchor.width, before_composer.width);
+        assert_eq!(shell.transcript.rect().height, before_transcript.height);
+        assert_eq!(popup.width, anchor.width);
+        assert_eq!(popup.screen_y + f64::from(popup.height), anchor.screen_y);
+        assert_eq!(popup.screen_x, anchor.screen_x);
+        assert!(popup.height <= 10.0);
+        slash.close(&app);
+        assert!(!shell.slash_slot.is_visible());
+    }
+
+    #[test]
+    fn same_query_preserves_target_when_rows_change() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        slash.refresh(&app, "/", false);
+        slash.move_selection(&app, true);
+        assert_eq!(slash.selected(), Some(Command::Models));
+        slash.browser.borrow_mut().rows.reverse();
+        Browser::filter(&slash.browser, &app, "/", &slash.list, &slash.content);
+        assert_eq!(slash.selected(), Some(Command::Models));
     }
 
     #[test]

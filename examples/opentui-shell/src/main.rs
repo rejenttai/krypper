@@ -24,6 +24,8 @@ const OUTER_VERTICAL: u16 = 1;
 const MAX_DRAFT_ROWS: u16 = 6;
 const DRAFT_PLACEHOLDER: &str = "Write a draft...";
 
+type SlashGeometry = (u16, u16, u16, u16);
+
 #[derive(Clone)]
 struct Shell {
     root: View,
@@ -35,7 +37,7 @@ struct Shell {
     composer: View,
     slash_slot: View,
     slash_rows: Rc<Cell<u16>>,
-    slash_geometry: Rc<Cell<Option<(u16, u16, u16, u16)>>>,
+    slash_geometry: Rc<Cell<Option<SlashGeometry>>>,
     footer: Text,
 }
 
@@ -108,8 +110,8 @@ impl Shell {
     fn layout_slash(&self) {
         let anchor = self.composer.rect();
         let parent = self.root.rect();
-        let left = (anchor.x - parent.x).max(0.0) as u16;
-        let bottom = (anchor.y - parent.y).max(0.0) as u16;
+        let left = (anchor.screen_x - parent.screen_x).max(0.0) as u16;
+        let bottom = (anchor.screen_y - parent.screen_y).max(0.0) as u16;
         let width = anchor.width.max(0.0) as u16;
         let height = self.slash_rows.get().min(10).min(bottom);
         let geometry = (height > 0 && width > 0)
