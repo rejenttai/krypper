@@ -485,6 +485,7 @@ where
             task_history_events,
             history_start,
             model_usage_jsonl,
+            frontend_progress: host.frontend_usage,
             usage_route: usage_route
                 .as_ref()
                 .map(|(provider, model)| (*provider, model.as_str())),

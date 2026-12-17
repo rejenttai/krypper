@@ -23,6 +23,13 @@ pub enum StreamEvent {
         task_id: String,
         turn_id: String,
     },
+    /// Transient frontend progress, not a persisted lifecycle transition.
+    TaskPhaseChanged {
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        phase: TaskPhase,
+    },
     ItemStarted {
         item_id: String,
         kind: ItemKind,
@@ -108,6 +115,16 @@ pub enum StreamEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_call_id: Option<String>,
     },
+}
+
+/// Host-observed model decision boundaries. A selected action is only a
+/// proposal: it is not authorization, dispatch, or evidence of completion.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TaskPhase {
+    SelectingAction,
+    ActionSelected { operation: String },
+    ContextCompacted,
 }
 
 /// Safe lifecycle data projected from a TaskSession history record.
