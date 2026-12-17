@@ -186,8 +186,9 @@ profile/stream integration and live model qualification remain outstanding. No n
 
 The existing model-context contract owns the provider-neutral model budget,
 semantic prefix projection and rolling-summary validation. The retained host
-uses that same policy for completed conversation exchanges and enables it on
-the existing ModelDecisionSource for active workspace observations. Before a
+uses that same policy for completed conversation exchanges. The task turn
+driver holds Harness active-context state and invokes the existing
+ModelDecisionSource only for summary and decision requests. Before a
 subsequent model decision, the model-facing view can summarize older evidence
 and preserve a recent contiguous suffix. Original observations remain in the
 Harness; summaries do not replace lifecycle state, tool permissions, or evidence

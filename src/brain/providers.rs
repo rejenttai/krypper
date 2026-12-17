@@ -573,13 +573,6 @@ pub(crate) struct ModelDecisionSource {
     source: Box<dyn ProviderDecisionSource>,
     observation_context_budget_bytes: Option<usize>,
     last_observation_compaction: Option<ObservationCompactionReport>,
-    active_context: Option<Box<SemanticContextState>>,
-    semantic_compacted: bool,
-}
-
-struct SemanticContextState {
-    context: crate::harness::context::semantic::ActiveContext,
-    usage: Option<ModelTokenUsage>,
 }
 
 impl ModelDecisionSource {
@@ -632,8 +625,6 @@ impl ModelDecisionSource {
             source,
             observation_context_budget_bytes: None,
             last_observation_compaction: None,
-            active_context: None,
-            semantic_compacted: false,
         }
     }
 
@@ -671,35 +662,11 @@ impl ModelDecisionSource {
                 tool_call_id: None,
             };
         }
-        let semantic = match self.prepare_semantic_context(goal, observations, cancellation) {
-            Ok(value) => value,
-            Err(error) => {
-                self.clear_attempt_diagnostics();
-                return DecisionSelection {
-                    action: if task_cancellation_requested(cancellation) {
-                        WorkspaceAction::Cancel
-                    } else {
-                        action_from_error(error)
-                    },
-                    tool_call_id: None,
-                };
-            }
-        };
-        let (goal, observations) = semantic.as_ref().map_or((goal, observations), |(goal, n)| {
-            (goal.as_str(), &observations[*n..])
-        });
         let selection = match self.model_observations(observations) {
             Ok(Some(compacted)) => decide(self.source.as_mut(), goal, &compacted),
             Ok(None) => decide(self.source.as_mut(), goal, observations),
             Err(error) => Err(error),
         };
-        if let Some(context) = self.active_context.as_mut() {
-            let usage = self.source.take_token_usage();
-            context
-                .context
-                .record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
-            context.usage = usage;
-        }
         let selection = selection.unwrap_or_else(|error| DecisionSelection {
             action: action_from_error(error),
             tool_call_id: None,
@@ -738,62 +705,6 @@ impl ModelDecisionSource {
         )
     }
 
-    pub(crate) fn enable_semantic_context(
-        &mut self,
-        budget: crate::contracts::model_context::semantic::ContextBudget,
-        pre_turn_compacted: bool,
-    ) {
-        self.active_context = Some(Box::new(SemanticContextState {
-            context: crate::harness::context::semantic::ActiveContext::new(budget),
-            usage: None,
-        }));
-        self.semantic_compacted = pre_turn_compacted;
-        // Context accounting belongs to the runtime even with no usage subscriber.
-        if self.source.supports_final_token_usage() {
-            self.source.enable_final_token_usage();
-        }
-    }
-
-    pub(crate) fn take_semantic_compaction(&mut self) -> bool {
-        std::mem::take(&mut self.semantic_compacted)
-    }
-
-    fn prepare_semantic_context(
-        &mut self,
-        goal: &str,
-        observations: &[WorkspaceObservation],
-        cancellation: Option<&AtomicBool>,
-    ) -> Result<Option<(String, usize)>, ModelError> {
-        let Some(context) = self.active_context.as_mut() else {
-            return Ok(None);
-        };
-        let source = &self.source;
-        let mut generated = false;
-        let result = context
-            .context
-            .prepare(goal, observations, |prompt, max_bytes| {
-                if task_cancellation_requested(cancellation) {
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                let request = source
-                    .prepare_metadata(
-                        prompt,
-                        super::thread_title::MetadataKind::Compaction { max_bytes },
-                    )
-                    .map_err(|_| crate::contracts::model_context::semantic::compaction_failed())?;
-                let summary = request()
-                    .map_err(|_| crate::contracts::model_context::semantic::compaction_failed())?;
-                if task_cancellation_requested(cancellation) {
-                    return Err(std::io::ErrorKind::Interrupted.into());
-                }
-                generated = true;
-                Ok(summary)
-            })
-            .map_err(|_| ModelError::ObservationsTooLarge)?;
-        self.semantic_compacted |= generated;
-        Ok(result)
-    }
-
     pub(crate) fn set_observation_context_budget(
         &mut self,
         budget_bytes: usize,
@@ -811,9 +722,6 @@ impl ModelDecisionSource {
 
     fn clear_attempt_diagnostics(&mut self) {
         self.last_observation_compaction = None;
-        if let Some(context) = self.active_context.as_mut() {
-            context.usage = None;
-        }
         // Unread token observations describe the previous provider call,
         // even if the new attempt stops before it can call the provider.
         let _ = self.source.take_token_usage();
@@ -851,10 +759,7 @@ impl ModelDecisionSource {
     }
 
     pub(crate) fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
-        self.active_context
-            .as_mut()
-            .and_then(|context| context.usage.take())
-            .or_else(|| self.source.take_token_usage())
+        self.source.take_token_usage()
     }
 
     pub(crate) fn ollama_source_mut(&mut self) -> Option<&mut OllamaDecisionSource> {

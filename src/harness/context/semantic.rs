@@ -1,13 +1,15 @@
 //! Harness-owned active-turn context projection. The shared model-context
 //! contract owns budget and summary validation; providers supply the request.
 
-use crate::contracts::goal_turn::WorkspaceObservation;
+use crate::brain::ModelDecisionSource;
+use crate::contracts::goal_turn::{task_cancellation_requested, WorkspaceObservation};
 use crate::contracts::model_context::semantic::{
-    context_too_large, semantic_projection, ContextBudget, SummaryCheckpoint,
+    compaction_failed, context_too_large, semantic_projection, ContextBudget, SummaryCheckpoint,
 };
 use crate::contracts::model_context::ModelObservation;
 use serde_json::json;
 use std::io;
+use std::sync::atomic::AtomicBool;
 
 const MAX_ACTIVE_SOURCE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -34,6 +36,30 @@ impl ActiveContext {
 
     pub(crate) fn record_prompt_usage(&mut self, prompt: Option<u64>) {
         self.measured_prompt = prompt;
+    }
+
+    pub(crate) fn prepare_with_model(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        source: &ModelDecisionSource,
+        cancellation: Option<&AtomicBool>,
+    ) -> io::Result<(Option<(String, usize)>, bool)> {
+        let mut generated = false;
+        let projection = self.prepare(goal, observations, |prompt, max_bytes| {
+            if task_cancellation_requested(cancellation) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let summary = source
+                .summarize_chat(prompt, max_bytes)
+                .map_err(|_| compaction_failed())?;
+            if task_cancellation_requested(cancellation) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            generated = true;
+            Ok(summary)
+        })?;
+        Ok((projection, generated))
     }
 
     /// Return a summary-enriched goal and the number of old observations

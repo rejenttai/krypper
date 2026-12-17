@@ -31,7 +31,7 @@ pub(super) struct ChatContext {
     pub(super) goal: String,
     pub(super) report: ChatContextReport,
     exchanges: Vec<String>,
-    budget: ContextBudget,
+    pub(super) budget: ContextBudget,
 }
 
 pub(super) fn prepare(
@@ -118,12 +118,11 @@ impl ChatContext {
         &mut self,
         path: &std::path::Path,
         current: &str,
-        source: &mut crate::brain::ModelDecisionSource,
+        source: &crate::brain::ModelDecisionSource,
         cancelled: impl Fn() -> bool,
-    ) -> io::Result<String> {
+    ) -> io::Result<(String, bool)> {
         if self.report.omitted_exchanges == 0 {
-            source.enable_semantic_context(self.budget, false);
-            return Ok(self.goal.clone());
+            return Ok((self.goal.clone(), false));
         }
         let cache = load_summary(path);
         let mut generated = false;
@@ -152,8 +151,7 @@ impl ChatContext {
         save_summary(path, &checkpoint)?;
         self.report.omitted_exchanges = 0;
         self.report.semantic_compacted_exchanges = checkpoint.covered;
-        source.enable_semantic_context(self.budget, generated);
-        Ok(goal)
+        Ok((goal, generated))
     }
 }
 

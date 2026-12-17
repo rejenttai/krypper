@@ -176,4 +176,3 @@ pub(crate) fn context_too_large() -> io::Error {
         "current chat message exceeds the estimated context budget; shorten it or use a permitted model with a larger budget. Original history is retained",
     )
 }
-

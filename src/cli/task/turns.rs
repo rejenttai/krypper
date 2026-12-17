@@ -9,6 +9,7 @@ use crate::agent_loop::{
 };
 use crate::brain::ModelDecisionSource;
 use crate::contracts::goal_turn::{task_cancellation_requested, DecisionSelection};
+use crate::harness::context::semantic::ActiveContext;
 use crate::harness::execution::{
     run_goal_turn_with_budget_and_permission_gate, workspace_action_name, ActionPermissionGate,
     GoalTurnResult,
@@ -141,15 +142,23 @@ pub(super) fn run_task_turns(
     }
     // The initial TurnStarted delivery is the admission fence. No semantic
     // request is dispatched until the runtime has crossed it successfully.
+    let mut active_context = None;
+    let mut semantic_compacted = false;
     let conversation_goal = if let Some(mut pending) = pending_chat_context {
         let Some(TaskDecisionSource::Single { source, .. }) = task_decision_source.as_mut() else {
             return Err(io::Error::other(
                 "retained chat requires its pinned model connection",
             ));
         };
-        let projected = pending
-            .context
-            .compact(&pending.path, goal, source, pending.cancelled)?;
+        let (projected, compacted) =
+            pending
+                .context
+                .compact(&pending.path, goal, source, pending.cancelled)?;
+        semantic_compacted = compacted;
+        active_context = Some(ActiveContext::new(pending.context.budget));
+        if source.supports_final_token_usage() {
+            source.enable_final_token_usage();
+        }
         pending.report.replace(Some(pending.context.report));
         Some(projected)
     } else {
@@ -271,6 +280,40 @@ pub(super) fn run_task_turns(
                             }
                             let decision_goal =
                                 conversation_goal.as_deref().unwrap_or(decision_goal);
+                            let semantic = if let (
+                                Some(context),
+                                TaskDecisionSource::Single { source, .. },
+                            ) = (active_context.as_mut(), &mut *decision_source)
+                            {
+                                match context.prepare_with_model(
+                                    decision_goal,
+                                    observations,
+                                    source,
+                                    cancellation,
+                                ) {
+                                    Ok((projection, generated)) => {
+                                        semantic_compacted |= generated;
+                                        projection
+                                    }
+                                    Err(_) => {
+                                        let action = if task_cancellation_requested(cancellation) {
+                                            WorkspaceAction::Cancel
+                                        } else {
+                                            crate::brain::action_from_error(
+                                                crate::brain::ModelError::ObservationsTooLarge,
+                                            )
+                                        };
+                                        return selection_without_id(action);
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let (decision_goal, model_observations) = semantic
+                                .as_ref()
+                                .map_or((decision_goal, observations), |(goal, covered)| {
+                                    (goal.as_str(), &observations[*covered..])
+                                });
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
@@ -291,7 +334,7 @@ pub(super) fn run_task_turns(
                                 };
                                 decision_source.choose_action_with_text_deltas(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                     &mut emit_text,
@@ -299,7 +342,7 @@ pub(super) fn run_task_turns(
                             } else {
                                 decision_source.choose_action_with_metadata(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                 )
@@ -311,13 +354,19 @@ pub(super) fn run_task_turns(
                             let final_usage_route = usage_route.filter(|_| {
                                 matches!(decision_source, TaskDecisionSource::Single { .. })
                             });
-                            let usage = if (!cancelled && model_usage_jsonl)
+                            let usage = if active_context.is_some()
+                                || (!cancelled && model_usage_jsonl)
                                 || final_usage_route.is_some()
                             {
                                 decision_source.take_token_usage()
                             } else {
                                 None
                             };
+                            if let Some(context) = active_context.as_mut() {
+                                context.record_prompt_usage(
+                                    usage.and_then(|usage| usage.prompt_tokens),
+                                );
+                            }
                             if let (Some((provider, model)), Some(usage)) = (
                                 final_usage_route.filter(|_| {
                                     output_error.is_none()
@@ -356,26 +405,24 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Cancel);
                             }
                             let action = selection.action.clone();
-                            if let TaskDecisionSource::Single { source, .. } = decision_source {
-                                if source.take_semantic_compaction()
-                                    && frontend_progress
-                                    && usage_turn_announced
-                                    && !usage_stream_damaged
-                                {
-                                    let event = StreamEvent::TaskPhaseChanged {
-                                        task_id: task_id.to_string(),
-                                        turn_id: turn_id.to_string(),
-                                        decision: decisions as u64,
-                                        phase: TaskPhase::ContextCompacted,
-                                    };
-                                    if let Err(cause) = write_stream_event(
-                                        writers,
-                                        &mut stream_event_sequence,
-                                        event,
-                                    ) {
-                                        usage_stream_damaged = true;
-                                        usage_delivery_error.get_or_insert(cause);
-                                    }
+                            if std::mem::take(&mut semantic_compacted)
+                                && frontend_progress
+                                && usage_turn_announced
+                                && !usage_stream_damaged
+                            {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::ContextCompacted,
+                                };
+                                if let Err(cause) = write_stream_event(
+                                    writers,
+                                    &mut stream_event_sequence,
+                                    event,
+                                ) {
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
                                 }
                             }
                             if let Some(report) = decision_source.take_observation_compaction() {
