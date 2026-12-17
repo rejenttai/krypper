@@ -207,7 +207,9 @@ mod tests {
             ("cerebras".to_owned(), 1),
         ]);
         let entries = join(&counts, provider_descriptors());
-        assert!(entries.iter().all(|entry| !connection_presets::excluded_provider(&entry.id)));
+        assert!(entries
+            .iter()
+            .all(|entry| !connection_presets::excluded_provider(&entry.id)));
         assert!(entries.iter().any(|entry| entry.id == "cerebras"));
     }
 

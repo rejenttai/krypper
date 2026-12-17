@@ -354,9 +354,11 @@ pub(super) fn selected_profile<'a>(
     if !profile.enabled {
         return Err("provider profile is disabled");
     }
-    if profile.catalog_provider_id.as_deref().is_some_and(
-        crate::frontend::provider_directory::connection_presets::excluded_provider,
-    ) {
+    if profile
+        .catalog_provider_id
+        .as_deref()
+        .is_some_and(crate::frontend::provider_directory::connection_presets::excluded_provider)
+    {
         return Err("provider is not offered by Rejentt");
     }
     let model = model.into();
