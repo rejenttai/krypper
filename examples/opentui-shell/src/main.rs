@@ -264,7 +264,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {
-        chat.borrow_mut().shutdown(&app);
+        chat.borrow_mut().shutdown();
     }
     result?;
     Ok(())

@@ -359,11 +359,11 @@ impl Chat {
         self.shell.footer.set_text(summary);
     }
 
-    pub(crate) fn shutdown(&mut self, app: &App) {
-        if let Some(timer) = self.timer.take() {
-            app.cancel_timer(timer);
-        }
-        self.shell.status.stop(app);
+    // App::run consumes the handle and tears down all native widgets,
+    // timers and callbacks before returning. Only clean up the host here;
+    // never access the closed native scene after terminal restoration.
+    pub(crate) fn shutdown(&mut self) {
+        self.timer.take();
         if let Some(running) = self.running.take() {
             running.cancellation.request();
             // Release a blocked bounded send before waiting for host cleanup.
