@@ -195,7 +195,8 @@ impl CompatibleStream {
         Ok(())
     }
 
-    /// Decode only the new suffix of an already-validated completion call.
+    /// Decode the new suffix of a provisionally identified completion.
+    /// Final execution still requires the entire validated stream.
     pub(in crate::brain::providers) fn observe_completion(&mut self) -> Option<String> {
         if self.name != "complete_task" || !self.saw_function_type || self.call_id.is_none() {
             return None;
@@ -311,6 +312,14 @@ impl CompatibleStream {
                 let name = name
                     .as_str()
                     .ok_or_else(|| framing.invalid_call("invalid streamed function name"))?;
+                // Once argument data starts, the name is fixed by the
+                // accepted framing. A late fragment must not transform a
+                // provisionally displayed completion into another tool.
+                if !name.is_empty() && !self.arguments.is_empty() {
+                    return Err(
+                        framing.invalid_call("streamed function name changed after arguments")
+                    );
+                }
                 self.name.push_str(name);
             }
             if let Some(arguments) = function
@@ -389,6 +398,23 @@ mod tests {
         call["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("read_file");
         other.push(frame(call)).unwrap();
         assert_eq!(other.observe_completion(), None);
+    }
+
+    #[test]
+    fn late_name_fragment_cannot_change_a_streamed_completion() {
+        let mut stream = CompatibleStream::default();
+        stream
+            .push(frame(call_delta(
+                Some("call_fixture"),
+                json!(r#"{"result":"preview "#),
+            )))
+            .unwrap();
+        assert_eq!(stream.observe_completion().as_deref(), Some("preview "));
+        let mut late = call_delta(None, json!(r#"tail"}"#));
+        late["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("_other");
+        let error = stream.push(frame(late)).unwrap_err();
+        assert_eq!(failure_code(error), DecisionFailureCode::InvalidModelOutput);
+        assert!(stream.finish().is_err());
     }
 
     fn finish_delta() -> Value {

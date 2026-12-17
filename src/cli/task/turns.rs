@@ -298,7 +298,9 @@ pub(super) fn run_task_turns(
                                         let mut clean =
                                             super::answer_chars(&delta).take(remaining).peekable();
                                         // Keep even escaped JSON below the typed frame limit.
-                                        while clean.peek().is_some() {
+                                        while clean.peek().is_some()
+                                            && !task_cancellation_requested(cancellation)
+                                        {
                                             let text: String = clean.by_ref().take(1024).collect();
                                             remaining -= text.chars().count();
                                             let event = StreamEvent::AssistantTextDelta {
