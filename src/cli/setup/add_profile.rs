@@ -140,6 +140,15 @@ fn save(
     had_profiles: bool,
 ) -> Result<(), String> {
     let _lock = lock_provider_settings(paths).map_err(|e| e.to_string())?;
+    save_locked(paths, profile, epoch, had_profiles)
+}
+
+fn save_locked(
+    paths: &UserSettingsPaths,
+    profile: ProviderProfile,
+    epoch: Option<uuid::Uuid>,
+    had_profiles: bool,
+) -> Result<(), String> {
     let has_profiles = profiles_present(paths).map_err(|e| e.to_string())?;
     if provider_profile_epoch(paths).map_err(|e| e.to_string())? != epoch
         || has_profiles != had_profiles
@@ -176,6 +185,91 @@ fn save(
         advance_provider_profile_epoch(paths).map_err(|e| e.to_string())?;
     }
     add_profile(&paths.provider_profiles, profile)
+}
+
+/// A catalog-selected profile review. The frontend displays the exact
+/// destination before confirming; no credential is accepted or returned.
+#[cfg(feature = "tui")]
+pub struct PendingCatalogProfile {
+    paths: UserSettingsPaths,
+    profile: ProviderProfile,
+    epoch: Option<uuid::Uuid>,
+    had_profiles: bool,
+}
+
+#[cfg(feature = "tui")]
+impl PendingCatalogProfile {
+    /// Prepare a trusted preset or explicit cloud destination without writing
+    /// settings, accepting a secret, or contacting a provider.
+    pub fn prepare(
+        catalog_id: &str,
+        profile_id: &str,
+        endpoint: Option<&str>,
+    ) -> io::Result<Self> {
+        if !cfg!(unix) || !is_profile_id_candidate(profile_id) {
+            return Err(io::Error::other("Invalid profile ID or unsupported platform"));
+        }
+        let input = match (
+            catalog_endpoint(catalog_id),
+            cloud_endpoint_hint(catalog_id),
+            endpoint,
+        ) {
+            (Some(_), _, None) => format!("{profile_id}\n"),
+            (None, Some(_), Some(endpoint))
+                if !endpoint.is_empty() && !endpoint.chars().any(char::is_control) =>
+            {
+                format!("{profile_id}\n{endpoint}\n")
+            }
+            _ => return Err(io::Error::other("Unsupported catalog connection")),
+        };
+        let paths = super::user_settings_paths()
+            .ok_or_else(|| io::Error::other("User settings unavailable"))?;
+        let epoch = provider_profile_epoch(&paths)?;
+        let had_profiles = profiles_present(&paths)?;
+        let profile = prepare(&mut input.as_bytes(), &mut io::sink(), Some(catalog_id))
+            .map_err(io::Error::other)?;
+        Ok(Self {
+            paths,
+            profile,
+            epoch,
+            had_profiles,
+        })
+    }
+
+    /// Exact destination for the confirmation screen, never a secret.
+    pub fn endpoint(&self) -> &str {
+        &self.profile.endpoint
+    }
+
+    pub fn profile_id(&self) -> &str {
+        &self.profile.id
+    }
+
+    /// Name of the profile-specific environment credential, not its value.
+    pub fn credential_name(&self) -> String {
+        credential_name(&self.profile.id)
+    }
+
+    /// Reuse the CLI's locked save boundary. False means busy, no write.
+    /// No model default or credential is changed.
+    pub fn confirm(&self) -> io::Result<bool> {
+        if super::user_settings_paths().is_none_or(|paths| paths.model != self.paths.model) {
+            return Err(io::Error::other("User settings changed; reopen setup"));
+        }
+        let Some(_lock) = crate::cli::settings::try_lock_provider_settings(&self.paths)
+            .map_err(|_| io::Error::other("Profile settings unavailable"))?
+        else {
+            return Ok(false);
+        };
+        save_locked(
+            &self.paths,
+            self.profile.clone(),
+            self.epoch,
+            self.had_profiles,
+        )
+        .map_err(|_| io::Error::other("Profile save failed; inspect setup status"))?;
+        Ok(true)
+    }
 }
 
 pub(super) fn run(

@@ -23,6 +23,8 @@ mod settings;
 mod setup;
 #[cfg(feature = "tui")]
 pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
+#[cfg(feature = "tui")]
+pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
 mod task_args;
