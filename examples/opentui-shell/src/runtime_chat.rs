@@ -563,10 +563,9 @@ impl Chat {
             || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · {} · ",
+                    "{} · {} · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
-                    self.mode.snapshot().effective_permission().label(),
                 )
             },
         );
@@ -1572,29 +1571,24 @@ mod tests {
     }
 
     #[test]
-    fn route_footer_shows_effective_runtime_permissions() {
+    fn route_footer_does_not_duplicate_permissions_menu() {
         let (_, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
             provider: "ollama".into(),
             model: "qwen3:0.6b".into(),
         });
-        for (mode, label) in [
-            (rejentt::cli::TuiWorkMode::Plan, "Read-only"),
-            (rejentt::cli::TuiWorkMode::Build, "Ask"),
+        for mode in [
+            rejentt::cli::TuiWorkMode::Plan,
+            rejentt::cli::TuiWorkMode::Build,
         ] {
             chat.mode.select(mode, true).unwrap();
             chat.idle_footer();
             assert_eq!(
                 chat.shell.footer.text(),
-                format!("ollama · qwen3:0.6b · {label} · Ctrl+P commands")
+                "ollama · qwen3:0.6b · Ctrl+P commands"
             );
         }
-        chat.mode
-            .select_build_permission(rejentt::cli::TuiWorkspacePermission::ReadOnly, true)
-            .unwrap();
-        chat.idle_footer();
-        assert!(chat.shell.footer.text().contains(" · Read-only · "));
     }
 
     #[test]
