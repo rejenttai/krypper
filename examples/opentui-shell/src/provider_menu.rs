@@ -1,0 +1,1469 @@
+//! Shared native command palette and dialog browser. Account and request
+//! authority remain in the shared CLI host, not the presentation layer.
+
+use crate::Shell;
+use opentui::prelude::*;
+use rejentt::cli::configured_model_groups_for_current_user;
+use rejentt::frontend::{
+    configured_models::ConfiguredModelGroup,
+    provider_directory::{browse, ProviderDirectoryEntry},
+    session_model::SessionModelRoute,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+// Width classes and terminal-relative geometry follow the pinned dialog
+// reference. All current dialogs use Medium; wider pages can opt in later.
+const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
+const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
+const DIALOG_INSET: u16 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+struct DialogGeometry {
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    list_rows: u16,
+    tight: bool,
+}
+
+fn dialog_width(preferred: u16, cols: u16) -> u16 {
+    preferred.min(cols.saturating_sub(2)).max(1)
+}
+
+fn list_geometry(
+    cols: u16,
+    rows: u16,
+    preferred: u16,
+    content_rows: u16,
+    has_heading: bool,
+) -> DialogGeometry {
+    let width = dialog_width(preferred, cols);
+    // Prefer the normal quarter-screen gap. Raise the panel before dropping
+    // its vertical padding on short terminals.
+    let normal_chrome = 4 + u16::from(has_heading);
+    let limit = (rows / 2).saturating_sub(6).max(1);
+    let requested = content_rows.max(1).min(limit);
+    let tight = rows < normal_chrome.saturating_add(requested);
+    let chrome = if tight {
+        1 + u16::from(has_heading)
+    } else {
+        normal_chrome
+    };
+    let top = (rows / 4).min(rows.saturating_sub(chrome.saturating_add(requested)));
+    let available = rows.saturating_sub(top).max(1);
+    let list_rows = content_rows
+        .max(1)
+        .min(limit)
+        .min(available.saturating_sub(chrome));
+    DialogGeometry {
+        left: cols.saturating_sub(width) / 2,
+        top,
+        width,
+        height: chrome.saturating_add(list_rows).min(available),
+        list_rows,
+        tight,
+    }
+}
+
+fn layout_browse(
+    panel: &View,
+    heading: &Text,
+    list: &ScrollBox,
+    browser: &Browser,
+    cols: u16,
+    rows: u16,
+) {
+    let content_rows = browser.items.last().map_or(1, |item| {
+        u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
+    });
+    let geometry = list_geometry(
+        cols,
+        rows,
+        DIALOG_WIDTH,
+        content_rows,
+        heading.is_visible(),
+    );
+    panel
+        .position(Edge::Left, geometry.left)
+        .position(Edge::Top, geometry.top)
+        .width(geometry.width)
+        .height(geometry.height)
+        .padding_y(u16::from(!geometry.tight))
+        .padding_x(DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2));
+    list.height(geometry.list_rows)
+        .margin_edge(Edge::Top, u16::from(!geometry.tight))
+        .grow(0.0);
+}
+
+/// How Enter handles a follow-up while an invocation is active.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum FollowUpBehavior {
+    Steering,
+    #[default]
+    Queue,
+}
+
+impl FollowUpBehavior {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Steering => "Steering",
+            Self::Queue => "Queue",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FollowUpCapabilities {
+    pub(crate) steering: bool,
+    pub(crate) queue: bool,
+}
+
+impl FollowUpCapabilities {
+    fn supports(self, behavior: FollowUpBehavior) -> bool {
+        match behavior {
+            FollowUpBehavior::Steering => self.steering,
+            FollowUpBehavior::Queue => self.queue,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Command {
+    Connect,
+    Models,
+    Settings,
+}
+
+impl Command {
+    const ALL: [Self; 3] = [Self::Connect, Self::Models, Self::Settings];
+
+    fn slash(self) -> &'static str {
+        match self {
+            Self::Connect => "/connect",
+            Self::Models => "/models",
+            Self::Settings => "/settings",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Connect => "Connect provider",
+            Self::Models => "Switch model",
+            Self::Settings => "Open settings",
+        }
+    }
+
+    fn allowed(self, busy: bool) -> bool {
+        !busy || self == Self::Settings
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|command| command.slash() == text || (*command == Self::Models && text == "/model"))
+    }
+}
+
+fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
+    let order = if slash {
+        Command::ALL
+    } else {
+        [Command::Models, Command::Connect, Command::Settings]
+    };
+    order
+        .into_iter()
+        .filter(|command| command.allowed(busy))
+        .map(|command| Row {
+            label: if slash { command.slash() } else { command.title() }.into(),
+            description: if slash { command.title() } else { command.slash() }.into(),
+            category: if slash { "" } else { "Suggested" }.into(),
+            target: Target::Command(command),
+        })
+        .collect()
+}
+
+/// Only a whole, single slash token triggers completion, not paths or prose.
+pub(crate) fn slash_query(draft: &str) -> Option<&str> {
+    let query = draft.strip_prefix('/')?;
+    query
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        .then_some(query)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Target {
+    Provider(String),
+    Model(SessionModelRoute),
+    Connect,
+    Command(Command),
+    FollowUpSettings,
+    FollowUp(FollowUpBehavior),
+}
+
+#[derive(Clone)]
+struct Row {
+    label: String,
+    description: String,
+    category: String,
+    target: Target,
+}
+
+struct RowWidgets {
+    line: usize,
+    container: View,
+    marker: Text,
+    label: Text,
+    detail: Text,
+}
+
+type Activation = Rc<dyn Fn(&App)>;
+
+#[derive(Default)]
+struct Browser {
+    rows: Vec<Row>,
+    matches: Vec<usize>,
+    items: Vec<RowWidgets>,
+    selected_index: usize,
+    selected_target: Option<Target>,
+    query: String,
+    generation: u64,
+    on_activate: Option<Activation>,
+}
+
+impl Browser {
+    // Render real category headings separately from selectable rows. Use
+    // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
+    fn filter(
+        state: &Rc<RefCell<Self>>,
+        app: &App,
+        query: &str,
+        list: &ScrollBox,
+        content: &View,
+    ) {
+        let needle = query.trim().to_ascii_lowercase();
+        let mut browser = state.borrow_mut();
+        let previous = if browser.query == needle {
+            browser.selected_target.clone()
+        } else {
+            None
+        };
+        browser.query = needle.clone();
+        browser.generation = browser.generation.wrapping_add(1);
+        let generation = browser.generation;
+        let mut ranked: Vec<_> = browser
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
+            .collect();
+        if !needle.is_empty() {
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        browser.matches = ranked.into_iter().map(|(index, _)| index).collect();
+        let selected = previous
+            .and_then(|target| {
+                browser.matches.iter().position(|&index| browser.rows[index].target == target)
+            })
+            .unwrap_or(0);
+        browser.items.clear();
+        browser.selected_index = 0;
+        browser.selected_target = None;
+        content.clear();
+        let theme = app.theme();
+        let mut previous = String::new();
+        let mut line = 0;
+        let matches = browser.matches.clone();
+        for (index, row_index) in matches.into_iter().enumerate() {
+            let row = &browser.rows[row_index];
+            if needle.is_empty() && row.category != previous {
+                if !row.category.is_empty() {
+                    if line != 0 {
+                        content.add(&Text::new(app, "").height(1).shrink(0.0));
+                        line += 1;
+                    }
+                    content.add(
+                        &Text::new(app, row.category.clone())
+                            .fg(theme.muted)
+                            .bold()
+                            .height(1)
+                            .shrink(0.0)
+                            .truncate(true),
+                    );
+                    line += 1;
+                }
+                previous = row.category.clone();
+            }
+            let marker = Text::new(app, " ")
+                .width(1)
+                .shrink(0.0);
+            let label = Text::new(app, row.label.clone())
+                .min_width(0)
+                .grow(1.0)
+                .truncate(true);
+            let detail = Text::new(app, row.description.clone())
+                .fg(theme.muted)
+                .max_width(Length::percent(45.0))
+                .truncate(true);
+            let item = View::new(app)
+                .row()
+                .height(1)
+                .shrink(0.0)
+                .width(Length::percent(100.0))
+                .gap(1)
+                .child(&marker)
+                .child(&label)
+                .child(&detail);
+            let weak = Rc::downgrade(state);
+            let scroll = list.clone();
+            item.on_hover(move |cx, hovered| {
+                if hovered {
+                    if let Some(state) = weak.upgrade() {
+                        if let Ok(mut browser) = state.try_borrow_mut() {
+                            if browser.generation == generation {
+                                browser.select(cx.app(), &scroll, index);
+                            }
+                        }
+                    }
+                }
+            });
+            let weak = Rc::downgrade(state);
+            let scroll = list.clone();
+            item.on_click(move |cx, _event| {
+                cx.stop_propagation();
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let activation = {
+                    let mut browser = state.borrow_mut();
+                    if browser.generation != generation {
+                        return;
+                    }
+                    browser.select(cx.app(), &scroll, index);
+                    browser.on_activate.clone()
+                };
+                if let Some(activate) = activation {
+                    let weak = Rc::downgrade(&state);
+                    cx.app().defer(move |cx| {
+                        if weak.upgrade().is_some_and(|state| {
+                            let browser = state.borrow();
+                            browser.generation == generation && browser.selected_index == index
+                        }) {
+                            activate(cx.app());
+                        }
+                    });
+                }
+            });
+            content.add(&item);
+            browser.items.push(RowWidgets {
+                line,
+                container: item,
+                marker,
+                label,
+                detail,
+            });
+            line += 1;
+        }
+        if browser.items.is_empty() {
+            content.add(
+                &Text::new(app, "No results found")
+                    .fg(theme.muted)
+                    .height(1)
+                    .shrink(0.0),
+            );
+        }
+        list.scroll_to(0.0, 0.0);
+        browser.select(app, list, selected);
+    }
+
+    fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
+        let Some(selected) = self.items.get(index) else {
+            return;
+        };
+        let theme = app.theme();
+        self.selected_index = index;
+        self.selected_target = self.selected(index);
+        for (position, item) in self.items.iter().enumerate() {
+            let active = position == index;
+            let background = if active {
+                theme.highlight_bg
+            } else {
+                theme.surface
+            };
+            let foreground = if active {
+                theme.highlight_fg
+            } else {
+                theme.foreground
+            };
+            item.container.bg(background);
+            item.marker
+                .set_text(if active { "▏" } else { " " })
+                .fg(theme.accent)
+                .bg(background);
+            item.label.fg(foreground).bg(background);
+            item.detail
+                .fg(if active { foreground } else { theme.muted })
+                .bg(background);
+        }
+        let (_, offset) = list.scroll_position();
+        let height = f64::from(list.rect().height).max(1.0);
+        let line = selected.line as f64;
+        if line < offset {
+            list.scroll_to(0.0, line);
+        } else if line + 1.0 > offset + height {
+            list.scroll_to(0.0, (line + 1.0 - height).max(0.0));
+        }
+    }
+
+    fn selected(&self, index: usize) -> Option<Target> {
+        self.matches
+            .get(index)
+            .and_then(|&index| self.rows.get(index))
+            .map(|row| row.target.clone())
+    }
+}
+
+// Rank title matches twice as strongly as category and supplemental text.
+// This dependency-free scorer reproduces the ordering intent, not fuzzysort's
+// exact numerical scores.
+fn match_score(text: &str, needle: &str) -> Option<u32> {
+    let folded = text.to_ascii_lowercase();
+    if needle.is_empty() || folded == needle {
+        return Some(1000);
+    }
+    if folded.starts_with(needle) {
+        return Some(800);
+    }
+    if folded.contains(needle) {
+        return Some(600);
+    }
+    let mut chars = folded.chars().enumerate();
+    let mut previous = None;
+    let mut gaps = 0usize;
+    for wanted in needle.chars() {
+        let (index, _) = chars.find(|&(_, ch)| ch == wanted)?;
+        if let Some(previous) = previous {
+            gaps = gaps.saturating_add(index - previous - 1);
+        }
+        previous = Some(index);
+    }
+    Some(400u32.saturating_sub(gaps.min(399) as u32))
+}
+
+fn row_score(row: &Row, needle: &str) -> Option<u32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let query = needle.strip_prefix('/').unwrap_or(needle);
+    if let Target::Command(command) = &row.target {
+        if needle.starts_with('/') {
+            if let Some(score) = match_score(command.slash().trim_start_matches('/'), query) {
+                return Some(2000 + score);
+            }
+            return match_score(command.title(), query);
+        }
+    }
+    let title = match_score(&row.label, needle);
+    let category = match_score(&row.category, needle);
+    let detail = match_score(&row.description, needle);
+    if title.is_none() && category.is_none() && detail.is_none() {
+        return None;
+    }
+    Some(title.unwrap_or(0) * 2 + category.unwrap_or(0) + detail.unwrap_or(0))
+}
+
+#[cfg(test)]
+fn matches_query(text: &str, needle: &str) -> bool {
+    match_score(text, needle).is_some()
+}
+
+fn provider_priority(id: &str) -> usize {
+    match id {
+        "google-ai-plan" => 2,
+        "openai" => 3,
+        "anthropic" => 4,
+        "claude-agent" => 5,
+        "github-copilot" => 6,
+        "google" | "gemini" => 7,
+        _ => 99,
+    }
+}
+
+fn provider_category(id: &str) -> &'static str {
+    if provider_priority(id) < 99 {
+        "Popular"
+    } else {
+        "Services"
+    }
+}
+
+/// Composer-attached completion uses the same command registry and row renderer
+/// as the central palette; it never moves editor focus or sends a prompt.
+pub(crate) struct SlashMenu {
+    shell: Shell,
+    list: ScrollBox,
+    content: View,
+    browser: Rc<RefCell<Browser>>,
+    open: bool,
+}
+
+impl SlashMenu {
+    pub(crate) fn mount(app: &App, shell: &Shell) -> Self {
+        let content = View::new(app).column().width(Length::percent(100.0));
+        let list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(false)
+            .min_height(0)
+            .grow(1.0);
+        list.add(&content);
+        shell.slash_slot.child(&list);
+        Self {
+            shell: shell.clone(),
+            list,
+            content,
+            browser: Rc::new(RefCell::new(Browser::default())),
+            open: false,
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, app: &App, draft: &str, busy: bool) {
+        let Some(query) = slash_query(draft) else {
+            self.close(app);
+            return;
+        };
+        self.browser.borrow_mut().rows = command_rows(busy, true);
+        let query = format!("/{query}");
+        Browser::filter(&self.browser, app, &query, &self.list, &self.content);
+        let count = self.browser.borrow().matches.len().clamp(1, 10) as u16;
+        self.open = true;
+        self.shell.set_slash_rows(app, count);
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn close(&mut self, app: &App) {
+        if self.open {
+            self.open = false;
+            let mut browser = self.browser.borrow_mut();
+            browser.generation = browser.generation.wrapping_add(1);
+            browser.selected_target = None;
+            self.shell.set_slash_rows(app, 0);
+        }
+    }
+
+    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
+        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
+    }
+
+    pub(crate) fn move_selection(&self, app: &App, down: bool) {
+        move_browser_selection(&self.browser, app, &self.list, down);
+    }
+
+    pub(crate) fn selected(&self) -> Option<Command> {
+        let browser = self.browser.borrow();
+        match browser.selected(browser.selected_index) {
+            Some(Target::Command(command)) => Some(command),
+            _ => None,
+        }
+    }
+}
+
+fn move_browser_selection(
+    browser: &Rc<RefCell<Browser>>,
+    app: &App,
+    list: &ScrollBox,
+    down: bool,
+) {
+    let mut browser = browser.borrow_mut();
+    let count = browser.matches.len();
+    if count == 0 {
+        return;
+    }
+    let selected = browser.selected_index;
+    let next = if down {
+        (selected + 1) % count
+    } else {
+        (selected + count - 1) % count
+    };
+    browser.select(app, list, next);
+}
+
+enum Page {
+    Closed,
+    Browse,
+    Info,
+}
+
+pub(crate) enum MenuAction {
+    Stay,
+    Close,
+    Select(SessionModelRoute),
+    SetFollowUp(FollowUpBehavior),
+}
+
+struct BrowseSnapshot {
+    heading: String,
+    query: String,
+    rows: Vec<Row>,
+    selected: Option<Target>,
+    follow_up_submenu: bool,
+}
+
+pub(crate) struct ProviderMenu {
+    shell: Shell,
+    backdrop: View,
+    panel: View,
+    heading: Text,
+    escape: Text,
+    input: Input,
+    list: ScrollBox,
+    content: View,
+    details: Text,
+    browser: Rc<RefCell<Browser>>,
+    page: Page,
+    follow_up: FollowUpBehavior,
+    follow_up_capabilities: FollowUpCapabilities,
+    follow_up_submenu: bool,
+    history: Vec<BrowseSnapshot>,
+    busy: bool,
+}
+
+impl ProviderMenu {
+    pub(crate) fn mount(app: &App, shell: &Shell) -> Self {
+        let theme = app.theme();
+        let heading = Text::new(app, "").bold().height(1).shrink(0.0).truncate(true);
+        let input = Input::new(app)
+            .height(1)
+            .shrink(0.0)
+            .grow(1.0)
+            .min_width(0)
+            .max_length(2048)
+            .colors(theme.foreground, theme.surface)
+            .focused_colors(theme.foreground, theme.surface)
+            .placeholder_color(theme.muted);
+        let escape = Text::new(app, "esc")
+            .fg(theme.muted)
+            .width(3)
+            .shrink(0.0);
+        let search = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&input)
+            .child(&escape);
+        let content = View::new(app).column().width(Length::percent(100.0));
+        let list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(false)
+            .min_height(0)
+            .grow(1.0);
+        list.add(&content);
+        let details = Text::new(app, "")
+            .fg(theme.muted)
+            .wrap(WrapMode::Word)
+            .min_height(0)
+            .grow(1.0)
+            .visible(false);
+        let backdrop = View::new(app)
+            .absolute()
+            .position(Edge::Top, 0)
+            .position(Edge::Left, 0)
+            .z_index(2999)
+            .bg(Color::rgba(0, 0, 0, 150))
+            .visible(false);
+        let panel = View::new(app)
+            .column()
+            .absolute()
+            .z_index(3000)
+            .bg(theme.surface)
+            .padding_x(DIALOG_INSET)
+            .padding_y(1)
+            .min_height(0)
+            .child(&heading)
+            .child(&search)
+            .child(&list)
+            .child(&details)
+            .visible(false);
+        shell.root.child(&backdrop).child(&panel);
+        let browser = Rc::new(RefCell::new(Browser::default()));
+        let filter = browser.clone();
+        let results = list.clone();
+        let entries = content.clone();
+        let search_panel = panel.clone();
+        let search_heading = heading.clone();
+        input.on_change(move |cx, value| {
+            Browser::filter(&filter, cx.app(), value, &results, &entries);
+            if search_panel.is_visible() && results.is_visible() {
+                let (cols, rows) = cx.app().size();
+                layout_browse(
+                    &search_panel,
+                    &search_heading,
+                    &results,
+                    &filter.borrow(),
+                    cols,
+                    rows,
+                );
+            }
+        });
+        Self {
+            shell: shell.clone(),
+            backdrop,
+            panel,
+            heading,
+            escape,
+            input,
+            list,
+            content,
+            details,
+            browser,
+            page: Page::Closed,
+            follow_up: FollowUpBehavior::default(),
+            follow_up_capabilities: FollowUpCapabilities::default(),
+            follow_up_submenu: false,
+            history: Vec::new(),
+            busy: false,
+        }
+    }
+
+    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
+        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
+    }
+
+    pub(crate) fn on_dismiss(&self, callback: impl Fn(&App) + 'static) {
+        let callback: Activation = Rc::new(callback);
+        let dismiss = callback.clone();
+        self.backdrop.on_click(move |cx, _event| {
+            cx.stop_propagation();
+            let dismiss = dismiss.clone();
+            cx.app().defer(move |cx| dismiss(cx.app()));
+        });
+        self.escape.on_click(move |cx, _event| {
+            cx.stop_propagation();
+            let dismiss = callback.clone();
+            cx.app().defer(move |cx| dismiss(cx.app()));
+        });
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        !matches!(self.page, Page::Closed)
+    }
+
+    pub(crate) fn resize(&self, cols: u16, rows: u16) {
+        if !self.is_open() {
+            return;
+        }
+        self.backdrop.width(cols).height(rows);
+        if matches!(self.page, Page::Browse) {
+            layout_browse(
+                &self.panel,
+                &self.heading,
+                &self.list,
+                &self.browser.borrow(),
+                cols,
+                rows,
+            );
+            return;
+        }
+        let width = dialog_width(DIALOG_WIDTH, cols);
+        let top = rows / 4;
+        let height = rows.saturating_sub(top).max(1);
+        self.panel
+            .position(Edge::Left, cols.saturating_sub(width) / 2)
+            .position(Edge::Top, top)
+            .width(width)
+            .height(height)
+            .padding_y(1)
+            .padding_x(DIALOG_INSET.min(width.saturating_sub(1) / 2));
+    }
+
+    fn show(&mut self, app: &App) {
+        self.backdrop.visible(true);
+        self.panel.visible(true);
+        let (cols, rows) = app.size();
+        self.resize(cols, rows);
+        self.input.focus();
+    }
+
+    pub(crate) fn close(&mut self, app: &App) {
+        self.page = Page::Closed;
+        self.follow_up_submenu = false;
+        self.history.clear();
+        self.panel.visible(false);
+        self.backdrop.visible(false);
+        self.input.set_value("");
+        self.browser.borrow_mut().rows.clear();
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
+        let (cols, rows) = app.size();
+        self.shell.resize(cols, rows);
+        self.shell.draft.focus();
+    }
+
+    fn show_rows(&mut self, app: &App, title: &str, rows: Vec<Row>) {
+        self.page = Page::Browse;
+        self.follow_up_submenu = false;
+        self.heading.set_text(title).visible(!title.is_empty());
+        self.input.set_value("").placeholder("Search...");
+        self.list.visible(true).margin_edge(Edge::Top, 1);
+        self.details.visible(false);
+        {
+            let mut browser = self.browser.borrow_mut();
+            browser.rows = rows;
+            browser.selected_target = None;
+            browser.query.clear();
+        }
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
+        self.show(app);
+    }
+
+    fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
+        self.page = page;
+        self.follow_up_submenu = false;
+        self.heading.set_text(title).visible(true);
+        self.input.set_value("").placeholder(placeholder);
+        self.list.visible(false);
+        self.details.set_text(hint);
+        self.details.visible(true);
+        self.browser.borrow_mut().rows.clear();
+        Browser::filter(&self.browser, app, "", &self.list, &self.content);
+        self.show(app);
+    }
+
+    fn info(&mut self, app: &App, message: &str) {
+        self.show_form(
+            app,
+            Page::Info,
+            "Connection information",
+            message,
+            "Enter / Esc to close",
+        );
+    }
+
+    pub(crate) fn open_commands(
+        &mut self,
+        app: &App,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+        busy: bool,
+    ) {
+        self.follow_up = behavior;
+        self.follow_up_capabilities = capabilities;
+        self.busy = busy;
+        self.history.clear();
+        self.show_rows(app, "", command_rows(busy, false));
+        self.input.placeholder("Search commands");
+    }
+
+    pub(crate) fn open_command(
+        &mut self,
+        app: &App,
+        command: Command,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+        busy: bool,
+    ) -> bool {
+        if !command.allowed(busy) {
+            return false;
+        }
+        self.busy = busy;
+        match command {
+            Command::Connect => self.open_providers(app),
+            Command::Models => self.open_models(app, None),
+            Command::Settings => self.open_settings(app, behavior, capabilities),
+        }
+        true
+    }
+
+    pub(crate) fn open_settings(
+        &mut self,
+        app: &App,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+    ) {
+        self.follow_up = behavior;
+        self.follow_up_capabilities = capabilities;
+        self.show_rows(
+            app,
+            "Settings",
+            vec![Row {
+                label: "Follow-up behavior".into(),
+                description: String::new(),
+                category: String::new(),
+                target: Target::FollowUpSettings,
+            }],
+        );
+        self.input.placeholder("Search settings");
+    }
+
+    fn remember_browse(&mut self) {
+        let browser = self.browser.borrow();
+        // Keep only non-secret browse state. Endpoint input and confirmation
+        // are discarded on back, never replayed.
+        self.history.push(BrowseSnapshot {
+            heading: self.heading.text(),
+            query: self.input.value(),
+            rows: browser.rows.clone(),
+            selected: browser.selected_target.clone(),
+            follow_up_submenu: self.follow_up_submenu,
+        });
+    }
+
+    pub(crate) fn back(&mut self, app: &App) -> bool {
+        let Some(snapshot) = self.history.pop() else {
+            return false;
+        };
+        self.show_rows(app, &snapshot.heading, snapshot.rows);
+        self.follow_up_submenu = snapshot.follow_up_submenu;
+        if snapshot.heading.is_empty() {
+            self.input.placeholder("Search commands");
+        } else if snapshot.heading == "Settings" {
+            self.input.placeholder("Search settings");
+        }
+        self.input.set_value(&snapshot.query);
+        Browser::filter(
+            &self.browser,
+            app,
+            &snapshot.query,
+            &self.list,
+            &self.content,
+        );
+        let mut browser = self.browser.borrow_mut();
+        if let Some(target) = snapshot.selected {
+            if let Some(index) = browser.matches.iter().position(|&index| {
+                browser.rows[index].target == target
+            }) {
+                browser.select(app, &self.list, index);
+            }
+        }
+        drop(browser);
+        self.resize(app.size().0, app.size().1);
+        true
+    }
+
+    fn open_follow_up(&mut self, app: &App) {
+        let rows = [FollowUpBehavior::Steering, FollowUpBehavior::Queue]
+            .into_iter()
+            .map(|behavior| {
+                let available = self.follow_up_capabilities.supports(behavior);
+                let selected = available && self.follow_up == behavior;
+                let description = if !available {
+                    "Unavailable in this runtime"
+                } else {
+                    match behavior {
+                        FollowUpBehavior::Steering => "Redirect the current turn",
+                        FollowUpBehavior::Queue => "Send after the current turn",
+                    }
+                };
+                Row {
+                    label: if selected {
+                        format!("{} ✓", behavior.label())
+                    } else {
+                        behavior.label().to_owned()
+                    },
+                    description: description.into(),
+                    category: "Follow-up behavior".into(),
+                    target: Target::FollowUp(behavior),
+                }
+            })
+            .collect();
+        self.show_rows(app, "Follow-up behavior · < > select · Enter · Esc back", rows);
+        self.follow_up_submenu = true;
+    }
+
+    pub(crate) fn open_providers(&mut self, app: &App) {
+        let Ok(directory) = browse() else {
+            self.info(app, "Provider catalog unavailable.");
+            return;
+        };
+        let configured = configured_model_groups_for_current_user().ok();
+        let mut rows: Vec<_> = directory
+            .iter()
+            .filter(|entry| !excluded_provider(&entry.id))
+            .map(|entry| provider_row(entry, configured.as_deref()))
+            .collect();
+        rows.sort_by(|a, b| {
+            let priority = |row: &Row| match &row.target {
+                Target::Provider(id) => provider_priority(id),
+                _ => 99,
+            };
+            priority(a)
+                .cmp(&priority(b))
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        self.show_rows(
+            app,
+            "Connect provider · Enter to choose · Esc close",
+            rows,
+        );
+    }
+
+    pub(crate) fn open_models(&mut self, app: &App, provider: Option<&str>) {
+        let Ok(groups) = configured_model_groups_for_current_user() else {
+            self.info(
+                app,
+                "Could not read model settings. Check rejentt setup --status.",
+            );
+            return;
+        };
+        let mut rows = model_rows(&groups, provider);
+        rows.insert(
+            0,
+            Row {
+                label: "Connect a provider".into(),
+                description: "Browse connection methods".into(),
+                category: String::new(),
+                target: Target::Connect,
+            },
+        );
+        self.show_rows(app, "Select model · Enter to choose · Esc close", rows);
+    }
+
+    pub(crate) fn move_selection(&self, app: &App, down: bool) {
+        if matches!(self.page, Page::Browse) {
+            move_browser_selection(&self.browser, app, &self.list, down);
+        }
+    }
+
+    /// Horizontal selection is reserved for value-choice pages, not search
+    /// inputs or connection forms. Enter remains the commit boundary.
+    pub(crate) fn cycle_choice(&self, app: &App, forward: bool) -> bool {
+        if !self.follow_up_submenu {
+            return false;
+        }
+        let mut browser = self.browser.borrow_mut();
+        let count = browser.matches.len();
+        for step in 1..=count {
+            let index = if forward {
+                (browser.selected_index + step) % count
+            } else {
+                (browser.selected_index + count - step) % count
+            };
+            if matches!(
+                browser.selected(index),
+                Some(Target::FollowUp(behavior)) if self.follow_up_capabilities.supports(behavior)
+            ) {
+                browser.select(app, &self.list, index);
+                break;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn activate(&mut self, app: &App) -> MenuAction {
+        match &self.page {
+            Page::Closed => MenuAction::Close,
+            Page::Info => MenuAction::Close,
+            Page::Browse => {
+                let target = {
+                    let browser = self.browser.borrow();
+                    browser.selected(browser.selected_index)
+                };
+                match target {
+                    Some(Target::Connect) => {
+                        if !self.busy {
+                            self.remember_browse();
+                            self.open_providers(app);
+                        }
+                    }
+                    Some(Target::Command(command)) => {
+                        if command.allowed(self.busy) {
+                            self.remember_browse();
+                            self.open_command(
+                                app,
+                                command,
+                                self.follow_up,
+                                self.follow_up_capabilities,
+                                self.busy,
+                            );
+                        }
+                    }
+                    Some(Target::FollowUpSettings) => {
+                        self.remember_browse();
+                        self.open_follow_up(app);
+                    }
+                    Some(Target::FollowUp(behavior)) => {
+                        if self.follow_up_capabilities.supports(behavior) {
+                            return MenuAction::SetFollowUp(behavior);
+                        }
+                        self.heading.set_text("Unavailable in this runtime · Esc back");
+                    }
+                    Some(Target::Provider(id)) => {
+                        if !self.busy {
+                            self.remember_browse();
+                            self.select_provider(app, &id);
+                        }
+                    }
+                    Some(Target::Model(route)) => {
+                        if self.busy {
+                            return MenuAction::Stay;
+                        }
+                        // Recheck the exact configured route, not just its label.
+                        let groups =
+                            configured_model_groups_for_current_user().unwrap_or_default();
+                        if groups.iter().any(|group| {
+                            group.provider_id == route.provider
+                                && group.models.iter().any(|model| model.id == route.model)
+                        }) {
+                            return MenuAction::Select(route);
+                        }
+                        self.info(
+                            app,
+                            "Model configuration changed. Reopen the model menu.",
+                        );
+                    }
+                    None => {}
+                }
+                MenuAction::Stay
+            }
+        }
+    }
+
+    fn select_provider(&mut self, app: &App, id: &str) {
+        let configured = configured_model_groups_for_current_user().unwrap_or_default();
+        if configured.iter().any(|group| group_matches_provider(group, id)) {
+            self.open_models(app, Some(id));
+        } else if browse().ok().is_some_and(|entries| {
+            entries.iter().any(|entry| entry.id == id && entry.protocol.is_some())
+        }) {
+            self.info(
+                app,
+                &format!("Configure {id} with rejentt setup, then reopen the model menu. No connection tested."),
+            );
+        } else {
+            self.info(
+                app,
+                "Catalog entry only. This menu cannot create an authorized connection yet.",
+            );
+        }
+    }
+}
+
+// Product service exclusions for the standalone presentation. This is not a
+// provider authorization check; the host remains the route authority.
+fn excluded_provider(id: &str) -> bool {
+    matches!(id, "opencode" | "opencode-zen" | "opencode-go")
+}
+
+fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[ConfiguredModelGroup<'_>]>) -> Row {
+    let configured = groups.is_some_and(|groups| {
+        groups.iter().any(|group| group_matches_provider(group, &entry.id))
+    });
+    let method = if configured {
+        "Configured · access unverified".to_owned()
+    } else if entry.protocol.is_some() {
+        "Set up · CLI credential setup".into()
+    } else {
+        "Listed only · connection unavailable".into()
+    };
+    Row {
+        label: if entry.label == entry.id {
+            entry.id.clone()
+        } else {
+            format!("{} ({})", entry.label, entry.id)
+        },
+        description: format!("{method} · {} catalog models", entry.catalog_model_count),
+        category: provider_category(&entry.id).into(),
+        target: Target::Provider(entry.id.clone()),
+    }
+}
+
+fn group_matches_provider(group: &ConfiguredModelGroup<'_>, provider: &str) -> bool {
+    group.provider_id == provider
+}
+
+fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
+    groups
+        .iter()
+        .filter(|group| provider.is_none_or(|provider| group_matches_provider(group, provider)))
+        .flat_map(|group| {
+            group.models.iter().filter_map(move |model| {
+                if model.id.is_empty()
+                    || model.status.as_deref() == Some("deprecated")
+                    || model.id.chars().any(|ch| {
+                        ch.is_control()
+                            || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+                    })
+                {
+                    return None;
+                }
+                Some(Row {
+                    label: model.id.clone(),
+                    description: "access unverified".into(),
+                    category: group.label.to_owned(),
+                    target: Target::Model(SessionModelRoute {
+                        provider: group.provider_id.to_owned(),
+                        model: model.id.clone(),
+                    }),
+                })
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use opentui::testing::TestApp;
+    use std::path::Path;
+
+    #[test]
+    fn dialog_width_classes_depend_only_on_terminal_columns() {
+        for preferred in DIALOG_WIDTHS {
+            assert_eq!(dialog_width(preferred, 160), preferred);
+            assert_eq!(dialog_width(preferred, 48), 46);
+        }
+        let wide = list_geometry(120, 40, DIALOG_WIDTH, 3, false);
+        let wider = list_geometry(160, 40, DIALOG_WIDTH, 3, false);
+        assert_eq!(wide.width, 60);
+        assert_eq!(wider.width, wide.width);
+        assert_eq!(wide.left, 30);
+        assert_eq!(wider.left, 50);
+        assert_eq!(wide.top, 10);
+        assert_eq!(wide.height, 7);
+    }
+
+    #[test]
+    fn list_height_is_content_bounded_and_respects_terminal_limit() {
+        let few = list_geometry(80, 40, DIALOG_WIDTH, 2, true);
+        let many = list_geometry(80, 40, DIALOG_WIDTH, 100, true);
+        assert_eq!(few.list_rows, 2);
+        assert_eq!(few.height, 7);
+        assert_eq!(many.list_rows, 14);
+        assert_eq!(many.height, 19);
+        let tiny = list_geometry(12, 6, DIALOG_WIDTH, 100, true);
+        assert!(tiny.width <= 12);
+        assert!(tiny.top + tiny.height <= 6);
+        assert_eq!(tiny.list_rows, 1);
+        let compact = list_geometry(12, 4, DIALOG_WIDTH, 100, true);
+        assert!(compact.tight);
+        assert_eq!(compact.list_rows, 1);
+        assert!(compact.top + compact.height <= 4);
+    }
+
+    #[test]
+    fn search_filters_exact_rows_and_does_not_replace_the_chat_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("retained draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.show_rows(
+            &app,
+            "Connect provider",
+            vec![
+                Row {
+                    label: "Azure".into(),
+                    description: "cloud endpoint".into(),
+                    category: "Services".into(),
+                    target: Target::Provider("azure".into()),
+                },
+                Row {
+                    label: "OpenAI".into(),
+                    description: "API key".into(),
+                    category: "Popular".into(),
+                    target: Target::Provider("openai".into()),
+                },
+            ],
+        );
+        app.render();
+        assert!(shell.transcript.is_visible());
+        assert!(shell.composer.is_visible());
+        assert_eq!(menu.panel.rect().width, 60.0);
+        menu.move_selection(&app, true);
+        assert_eq!(menu.browser.borrow().selected_index, 1);
+        app.paste("az");
+        app.render();
+        assert_eq!(menu.browser.borrow().matches.len(), 1);
+        assert!(matches!(
+            menu.browser.borrow().selected(0),
+            Some(Target::Provider(id)) if id == "azure"
+        ));
+        menu.close(&app);
+        assert_eq!(shell.draft.text(), "retained draft");
+        assert!(shell.draft.is_focused());
+        assert!(!menu.is_open());
+    }
+
+    #[test]
+    fn follow_up_settings_reuse_dialog_and_require_runtime_support() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("retained draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_settings(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities {
+                steering: false,
+                queue: true,
+            },
+        );
+        {
+            let browser = menu.browser.borrow();
+            assert_eq!(browser.rows.len(), 1);
+            assert_eq!(browser.rows[0].label, "Follow-up behavior");
+            assert!(browser.rows[0].description.is_empty());
+        }
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows.len(), 1);
+        assert!(!menu.back(&app));
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        menu.move_selection(&app, true);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetFollowUp(FollowUpBehavior::Queue)
+        ));
+        menu.close(&app);
+        assert_eq!(shell.draft.text(), "retained draft");
+        assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn command_palette_opens_nested_settings_without_consuming_draft() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("retained draft");
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        assert!(menu.backdrop.is_visible());
+        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        menu.move_selection(&app, true);
+        menu.move_selection(&app, true);
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        assert_eq!(menu.browser.borrow().selected_index, 2);
+        menu.close(&app);
+        assert!(!menu.backdrop.is_visible());
+        assert_eq!(shell.draft.text(), "retained draft");
+    }
+
+    #[test]
+    fn slash_completion_shares_commands_and_keeps_editor_focus() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        assert!(slash.is_open());
+        assert_eq!(slash.selected(), Some(Command::Connect));
+        slash.move_selection(&app, true);
+        assert_eq!(slash.selected(), Some(Command::Models));
+        shell.draft.set_text("/set");
+        slash.refresh(&app, "/set", false);
+        assert_eq!(slash.selected(), Some(Command::Settings));
+        assert!(shell.draft.is_focused());
+        slash.refresh(&app, "/connect", true);
+        assert_eq!(slash.selected(), None);
+        slash.close(&app);
+        assert_eq!(shell.draft.text(), "/set");
+        assert_eq!(Command::parse("/model"), Some(Command::Models));
+        assert!(slash_query("/tmp/path").is_none());
+        assert!(slash_query("read /settings").is_none());
+    }
+
+    #[test]
+    fn slash_overlay_does_not_reflow_the_composer_or_transcript() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        app.render();
+        let before_composer = shell.composer.rect();
+        let before_transcript = shell.transcript.rect();
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        app.render();
+        shell.layout_slash();
+        app.render();
+        let anchor = shell.composer.rect();
+        let popup = shell.slash_slot.rect();
+        assert_eq!(anchor.screen_y, before_composer.screen_y);
+        assert_eq!(anchor.width, before_composer.width);
+        assert_eq!(shell.transcript.rect().height, before_transcript.height);
+        assert_eq!(popup.width, anchor.width);
+        assert_eq!(popup.screen_y + f64::from(popup.height), anchor.screen_y);
+        assert_eq!(popup.screen_x, anchor.screen_x);
+        assert!(popup.height <= 10.0);
+        slash.close(&app);
+        assert!(!shell.slash_slot.is_visible());
+    }
+
+    #[test]
+    fn same_query_preserves_target_when_rows_change() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        slash.refresh(&app, "/", false);
+        slash.move_selection(&app, true);
+        assert_eq!(slash.selected(), Some(Command::Models));
+        slash.browser.borrow_mut().rows.reverse();
+        Browser::filter(&slash.browser, &app, "/", &slash.list, &slash.content);
+        assert_eq!(slash.selected(), Some(Command::Models));
+    }
+
+    #[test]
+    fn model_picker_preserves_builtin_connection_identity() {
+        let index = rejentt::catalog_data::embedded_model_index().unwrap();
+        let models = index.for_catalog_provider("cloudflare-workers-ai").iter().collect();
+        let groups = [ConfiguredModelGroup {
+            provider_id: "cloudflare-ai-gateway",
+            label: "Cloudflare AI Gateway",
+            models,
+        }];
+        let rows = model_rows(&groups, Some("cloudflare-ai-gateway"));
+        assert!(!rows.is_empty());
+        assert!(rows.iter().all(|row| matches!(&row.target,
+            Target::Model(route) if route.provider == "cloudflare-ai-gateway"
+                && index.get("cloudflare-workers-ai", &route.model).is_some()
+        )));
+        assert!(model_rows(&groups, Some("cloudflare")).is_empty());
+    }
+
+    #[test]
+    fn weighted_search_prefers_titles_and_accepts_slash_aliases() {
+        let rows = command_rows(false, false);
+        assert!(row_score(&rows[0], "model").unwrap() > 0);
+        assert_eq!(Command::parse("/model"), Some(Command::Models));
+        assert!(row_score(&rows[0], "/model").is_some());
+        assert!(match_score("OpenRouter", "open").unwrap() > match_score("OpenRouter", "opr").unwrap());
+        let title = Row {
+            label: "Settings".into(),
+            category: String::new(),
+            description: String::new(),
+            target: Target::Command(Command::Settings),
+        };
+        let supplemental = Row {
+            label: "Other".into(),
+            category: "Settings".into(),
+            description: String::new(),
+            target: Target::Command(Command::Connect),
+        };
+        assert!(row_score(&title, "settings") > row_score(&supplemental, "settings"));
+    }
+
+    #[test]
+    fn provider_grouping_and_search_are_based_on_identity() {
+        assert_eq!(provider_category("gemini"), "Popular");
+        assert_eq!(provider_category("openai"), "Popular");
+        assert_eq!(provider_category("azure"), "Services");
+        assert!(matches_query("OpenRouter", "opr"));
+        assert!(!matches_query("Azure", "op"));
+    }
+}
