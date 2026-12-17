@@ -287,6 +287,146 @@ fn custom_profile_defaults_are_rejected_from_rejentt_config_overrides() {
         .is::<crate::cli::config::ConfigLoadError>());
 }
 
+#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn native_session_filters_image_models_and_runs_the_selected_text_route() {
+    use crate::cli::provider_profiles::catalog_profile_label;
+    use crate::cli::{run_tui_session_message_turn, LocalReadCancellation, LocalReadWorkspace};
+    use crate::frontend::session_model::SessionModelRoute;
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _key = RestoreEnvironmentVariable::set("REJENTT_PROVIDER_FIXTURE_API_KEY", "fixture-only");
+    let _trust = trust_loopback_fixture();
+    let (endpoint, server) = https_mock(vec![MockResponse {
+        status: 200,
+        body: profile_tool_response("complete_task", json!({"result":"offline answer"})),
+    }]);
+    let profile = ProviderProfile {
+        id: "fixture".into(),
+        label: catalog_profile_label("digitalocean"),
+        enabled: true,
+        protocol: ProfileProtocol::OpenAiCompatibleChat,
+        endpoint: format!("https://{endpoint}/v1/chat/completions"),
+        catalog_provider_id: Some("digitalocean".into()),
+        credential_ref: Some("profile:fixture:api-key".into()),
+    };
+    add_profile(&home.path().join("rejentt/provider-profiles.json"), profile).unwrap();
+    let groups = crate::cli::configured_session_model_groups_for_current_user().unwrap();
+    let group = groups
+        .iter()
+        .find(|group| group.provider_id == "fixture")
+        .unwrap();
+    assert!(!group.models.iter().any(|row| row.id == "fal-ai/fast-sdxl"));
+    let root = TempDir::new();
+    let workspace = LocalReadWorkspace::capture(root.path()).unwrap();
+    let run = |model: &str| {
+        run_tui_session_message_turn(
+            &workspace,
+            &SessionModelRoute {
+                provider: "fixture".into(),
+                model: model.into(),
+            },
+            "offline test",
+            &mut Vec::new(),
+            &LocalReadCancellation::default(),
+        )
+    };
+    assert!(
+        matches!(run("fal-ai/fast-sdxl"), Err(e) if e.kind() == std::io::ErrorKind::InvalidInput)
+    );
+    let text = &group.models.first().unwrap().id;
+    {
+        let _invalid =
+            RestoreEnvironmentVariable::set("REJENTT_PROVIDER_FIXTURE_API_KEY", "x".repeat(8193));
+        assert!(run(text).is_err());
+    }
+    let turn = run(text).unwrap();
+    assert_eq!(turn.exit_code, 0);
+    assert_eq!(turn.final_message.unwrap().text, "offline answer");
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        request_json(&requests[0])["model"].as_str(),
+        Some(text.as_str())
+    );
+}
+
+#[cfg(all(feature = "tui", unix))]
+#[test]
+fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
+    use crate::agent_loop::BoundedDecisionSource;
+    use crate::cli::model_selection::prepare_session_profile_source;
+    use crate::cli::provider_profiles::catalog_profile_label;
+    use crate::cli::settings::{lock_provider_settings, user_settings_paths};
+
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _key = RestoreEnvironmentVariable::set("REJENTT_PROVIDER_FIXTURE_API_KEY", "fixture-first");
+    let paths = user_settings_paths().unwrap();
+    let _trust = trust_loopback_fixture();
+    let (endpoint, server) = https_mock(vec![MockResponse {
+        status: 200,
+        body: profile_tool_response("complete_task", json!({"result":"complete"})),
+    }]);
+    let profile = ProviderProfile {
+        id: "fixture".into(),
+        label: catalog_profile_label("google-vertex"),
+        enabled: true,
+        protocol: ProfileProtocol::OpenAiCompatibleChat,
+        endpoint: format!("https://{endpoint}/v1/chat/completions"),
+        catalog_provider_id: Some("google-vertex".into()),
+        credential_ref: Some("profile:fixture:api-key".into()),
+    };
+    add_profile(&paths.provider_profiles, profile.clone()).unwrap();
+    let model = "gemini-3.5-flash";
+    let groups = crate::cli::configured_session_model_groups_for_current_user().unwrap();
+    let group = groups
+        .iter()
+        .find(|group| group.provider_id == "fixture")
+        .unwrap();
+    assert!(group.models.iter().any(|row| row.id == model));
+    assert!(!group
+        .models
+        .iter()
+        .any(|row| row.id == "gemini-2.5-flash-tts"));
+    assert!(prepare_session_profile_source("fixture", "gemini-2.5-flash-tts", 1).is_err());
+    assert!(prepare_session_profile_source("fixture", "not-in-catalog", 1).is_err());
+    {
+        let _busy = lock_provider_settings(&paths).unwrap();
+        assert!(
+            matches!(prepare_session_profile_source("fixture", model, 1), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        );
+    }
+    let mut source = prepare_session_profile_source("fixture", model, 1).unwrap();
+    let replacement = ProviderProfile {
+        endpoint: "https://replacement.invalid/v1/chat/completions".into(),
+        catalog_provider_id: None,
+        ..profile
+    };
+    replace_profile(&paths.provider_profiles, replacement).unwrap();
+    let _changed =
+        RestoreEnvironmentVariable::set("REJENTT_PROVIDER_FIXTURE_API_KEY", "fixture-next");
+    assert!(prepare_session_profile_source("fixture", model, 1).is_err());
+    assert_eq!(
+        source.choose_action("offline fixture", &[]),
+        WorkspaceAction::Complete {
+            result: "complete".into()
+        }
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        request_json(&requests[0])["model"],
+        "google/gemini-3.5-flash"
+    );
+    assert_eq!(
+        request_header(&requests[0], "Authorization").as_deref(),
+        Some("Bearer fixture-first")
+    );
+}
+
 #[test]
 fn replacing_a_profile_does_not_change_an_in_flight_source_snapshot() {
     use crate::agent_loop::BoundedDecisionSource;

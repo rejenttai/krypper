@@ -363,26 +363,18 @@ fn run_session_message_turn(
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
-    if let Some(provider) = ModelProvider::parse(&route.provider) {
+    validate_model_goal(goal)?;
+    let profile_source = if let Some(provider) = ModelProvider::parse(&route.provider) {
         crate::brain::validate_model_name_for_provider(&route.model, provider)
             .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        None
     } else {
-        // Only the exact configured profile/model pair can enter this pilot.
-        // The normal task host still loads and validates the trusted profile
-        // and its own credential before performing any request.
-        let groups = super::configured_session_model_groups_for_current_user()?;
-        if !groups.iter().any(|group| {
-            group.catalog_provider_id.is_some()
-                && group.provider_id == route.provider
-                && group.models.iter().any(|model| model.id == route.model)
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "expected a configured catalog profile and model",
-            ));
-        }
-    }
-    validate_model_goal(goal)?;
+        Some(super::model_selection::prepare_session_profile_source(
+            &route.provider,
+            &route.model,
+            SESSION_MAX_ACTIONS,
+        )?)
+    };
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
@@ -395,6 +387,7 @@ fn run_session_message_turn(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         report_usage,
+        profile_source,
     );
     complete_frontend_result(execution, answer.into_inner())
 }
@@ -422,6 +415,8 @@ fn complete_frontend_result(
     })
 }
 
+const SESSION_MAX_ACTIONS: usize = 4;
+
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
@@ -438,7 +433,7 @@ fn session_turn_arguments(
         "--goal",
         goal,
         "--max-actions",
-        "4",
+        &SESSION_MAX_ACTIONS.to_string(),
         "--json",
         "--task-start-event",
         "--task-history-events",

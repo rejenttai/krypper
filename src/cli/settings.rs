@@ -1665,6 +1665,10 @@ fn remove_noncredential_settings(
 fn remove_noncredential_files(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
     for (path, description) in [
         (paths.provider_profiles.as_path(), "provider profiles"),
+        (
+            &super::provider_profiles::catalog_links_path(&paths.provider_profiles),
+            "provider catalog links",
+        ),
         (&paths.model_evidence, "provider evidence"),
         (&paths.model_evidence_key, "provider evidence key"),
         (&paths.offline_process, "offline process settings"),

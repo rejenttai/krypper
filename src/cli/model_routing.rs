@@ -97,6 +97,38 @@ pub(crate) struct ModelRoutingService {
     paths: UserSettingsPaths,
 }
 
+/// Entries with missing descriptions stay advisory. An explicit mismatch
+/// cannot satisfy the text and function-tool contract of a session turn.
+#[cfg(feature = "tui")]
+pub(super) fn session_model_supported(model: &crate::catalog_data::ModelSpec) -> bool {
+    model.status.as_deref() != Some("deprecated")
+        && model.tool_calling != Some(false)
+        && ["input", "output"].iter().all(|kind| {
+            model
+                .modalities
+                .as_ref()
+                .and_then(|m| m.get(*kind))
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|values| values.iter().any(|value| value == "text"))
+        })
+}
+
+/// Resolve the same bounded key for picker readiness and native admission.
+/// The browse copy is wiped on drop and an invalid override never falls back.
+#[cfg(feature = "tui")]
+pub(super) fn session_profile_key(
+    name: &str,
+    store: &CredentialStore,
+) -> Option<zeroize::Zeroizing<String>> {
+    let EffectiveCredentialValue::Configured(value) =
+        effective_credential_value(std::env::var(name), store.get(name))
+    else {
+        return None;
+    };
+    let key = zeroize::Zeroizing::new(value);
+    valid_credential(&key).then_some(key)
+}
+
 impl ModelRoutingService {
     /// Opens the ordinary settings location for the current user.
     pub(crate) fn for_current_user() -> Option<Self> {
@@ -199,7 +231,6 @@ impl ModelRoutingService {
         &self,
     ) -> std::io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
         use crate::frontend::configured_models::SessionModelGroup;
-        use zeroize::Zeroize;
 
         let mut groups: Vec<_> = self
             .configured_model_groups()?
@@ -225,7 +256,7 @@ impl ModelRoutingService {
             let models: Vec<_> = index
                 .for_catalog_provider(catalog_id)
                 .iter()
-                .filter(|model| model.status.as_deref() != Some("deprecated"))
+                .filter(|model| session_model_supported(model))
                 .filter(|model| selected_profile(&profiles, &profile.id, model.id.as_str()).is_ok())
                 .collect();
             let Some(first) = models.first() else {
@@ -234,17 +265,9 @@ impl ModelRoutingService {
             let Ok(route) = selected_profile(&profiles, &profile.id, first.id.as_str()) else {
                 continue;
             };
-            let configured = route.credential_name().is_none_or(|name| {
-                match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
-                    EffectiveCredentialValue::Configured(mut value) => {
-                        let valid = valid_credential(&value);
-                        value.zeroize();
-                        valid
-                    }
-                    EffectiveCredentialValue::Missing
-                    | EffectiveCredentialValue::InvalidEnvironment => false,
-                }
-            });
+            let configured = route
+                .credential_name()
+                .is_none_or(|name| session_profile_key(&name, &credentials).is_some());
             if configured {
                 groups.push(SessionModelGroup {
                     provider_id: profile.id.clone(),
@@ -667,6 +690,25 @@ mod tests {
         assert_eq!(std::fs::read(&paths.model_evidence_key).unwrap(), marker);
         assert!(!paths.credentials.exists());
         assert!(!paths.model_evidence.exists());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn session_eligibility_excludes_known_non_text_and_incompatible_rows() {
+        let index = crate::catalog_data::embedded_model_index().unwrap();
+        let image = index.get("digitalocean", "fal-ai/fast-sdxl").unwrap();
+        assert!(!session_model_supported(image));
+        let mut sample = image.clone();
+        sample.tool_calling = Some(true);
+        assert!(!session_model_supported(&sample));
+        sample.modalities = Some(serde_json::json!({"input":["audio"],"output":["text"]}));
+        assert!(!session_model_supported(&sample));
+        sample.modalities = None;
+        sample.tool_calling = None;
+        assert!(session_model_supported(&sample));
+        sample.tool_calling = Some(false);
+        assert!(!session_model_supported(&sample));
+        assert_eq!(index.get("digitalocean", "fal-ai/fast-sdxl"), Some(image));
     }
 
     #[cfg(feature = "tui")]

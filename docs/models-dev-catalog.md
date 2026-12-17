@@ -100,12 +100,22 @@ Additional route references: [Azure v1 authentication](https://learn.microsoft.c
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
 
-Catalog-selected profiles retain advisory catalog identity in the existing
-version-1 label as `Catalog v1: ID`. The in-memory `catalog_provider_id`
-is derived from that label and is not serialized as an additional field.
-The existing 16-profile and 64 KiB limits remain, so older strict version-1
-readers can inspect and rewrite the same file without a destructive reset.
-The native session picker projects configured linked profiles from the same
-embedded model index. The link never overrides the saved endpoint, protocol,
-or credential reference. Live access is not established by catalog presence
-or saved configuration.
+Catalog setup keeps the strict version-1 profile file and its existing
+16-profile and 64 KiB limits. A display label such as `Catalog v1: ID` alone
+never links a manual profile. The private, adjacent
+`provider-profiles.catalog-links-v1.json` contains only fingerprints of
+confirmed profile bindings. Changing the endpoint, protocol, label, credential
+reference or ID invalidates the association; disabling and re-enabling the
+same binding retains it. Older readers can still use the original profile file.
+Missing or unreadable links leave manual selection available, but do not admit
+a native catalog route. If the links file is damaged, restore its matching
+private backup before saving changes, or move it aside with setup stopped and
+use fresh IDs to reconnect. Reset removes the links along with the profiles.
+
+The native picker and submission path reject catalog-linked models explicitly
+marked deprecated, without tool calling, or without text input or output.
+Unknown attributes are not verification. The task uses the admitted profile
+and credential snapshot, not another destination read later under the same ID.
+For Vertex Chat Completions, a Gemini catalog ID such as `gemini-3.5-flash`
+remains unchanged in the picker and becomes `google/gemini-3.5-flash` on the
+wire. This mapping does not apply to other connections.

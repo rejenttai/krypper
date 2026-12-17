@@ -2105,12 +2105,15 @@ fn reset_cleanup_retries_settings_sync_after_unlinks_are_visible() {
     let epoch = provider_profile_epoch(&paths).unwrap();
     fs::write(&paths.model, b"test defaults").unwrap();
     fs::write(&paths.provider_profiles, b"test profiles").unwrap();
+    let links = crate::cli::provider_profiles::catalog_links_path(&paths.provider_profiles);
+    fs::write(&links, b"test links").unwrap();
     let mut attempts = 0;
     for fail in [true, false] {
         let outcome = remove_noncredential_settings(&paths, |file| {
             attempts += 1;
             assert_eq!(file, paths.model);
             assert!(!paths.model.exists() && !paths.provider_profiles.exists());
+            assert!(!links.exists());
             assert_eq!(provider_profile_epoch(&paths).unwrap(), epoch);
             if fail {
                 return Err(io::Error::other(
