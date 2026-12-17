@@ -138,7 +138,7 @@ impl std::error::Error for FrontendDeliveryFailure {
 
 type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + 'a;
 type PrepareChatContext<'a> =
-    dyn Fn(&super::ChatSession, &ModelDecisionSource) -> io::Result<String> + 'a;
+    dyn Fn(&super::ChatSession, &mut ModelDecisionSource) -> io::Result<String> + 'a;
 
 struct RetainedChat<'a> {
     chat: &'a mut super::ChatSession,

@@ -5,6 +5,8 @@
 
 mod action;
 mod context;
+#[cfg(feature = "tui")]
+pub(crate) mod context_management;
 mod decision;
 mod dto;
 mod errors;

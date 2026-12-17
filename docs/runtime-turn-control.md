@@ -182,3 +182,25 @@ The trigger uses conservative estimated input budgets, not measured total
 request tokens. In-flight tool context, exact token accounting, remote native
 compaction, UI status, profile/stream integration and live model qualification
 remain outstanding. No new provider or dependency is introduced.
+
+## Shared context management and active turns
+
+The Brain context-management module now owns the provider-neutral model budget,
+semantic prefix projection and rolling-summary validation. The retained host
+uses that same policy for completed conversation exchanges and enables it on
+the existing ModelDecisionSource for active workspace observations. Before a
+subsequent model decision, the model-facing view can summarize older evidence
+and preserve a recent contiguous suffix. Original observations remain in the
+Harness; summaries do not replace lifecycle state, tool permissions, or evidence
+used by verification. Provider-reported prompt tokens, where available, inform
+later decisions together with a conservative estimate of newly added evidence.
+The known-window threshold is 90% of input capacity after reserving output;
+unknown windows retain the explicit conservative estimate. No cumulative cost
+or cached-token double counting is used. The existing correlated ContextCompacted
+phase is emitted when compaction has actually generated a summary.
+
+This is enabled for the experimental retained-chat route only. Other task modes
+and automatic fallback retain their current behavior. Exact full-request token
+counting, provider-native remote compaction, durable active-turn checkpointing,
+renderer-specific progress handling and live provider qualification remain
+separate acceptance gaps. No additional runtime, dependency or tool authority.

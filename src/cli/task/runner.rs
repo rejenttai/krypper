@@ -281,7 +281,7 @@ where
             return usage_error(error, Some("task"), "chat needs a goal");
         };
         let source = model_source
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
         #[cfg(feature = "tui")]
         chat.verify_connection(source)?;

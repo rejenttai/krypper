@@ -585,6 +585,10 @@ pub(crate) struct ModelDecisionSource {
     source: Box<dyn ProviderDecisionSource>,
     observation_context_budget_bytes: Option<usize>,
     last_observation_compaction: Option<ObservationCompactionReport>,
+    #[cfg(feature = "tui")]
+    active_context: Option<super::context_management::ActiveContext>,
+    #[cfg(feature = "tui")]
+    semantic_compacted: bool,
 }
 
 impl ModelDecisionSource {
@@ -640,6 +644,10 @@ impl ModelDecisionSource {
             source,
             observation_context_budget_bytes: None,
             last_observation_compaction: None,
+            #[cfg(feature = "tui")]
+            active_context: None,
+            #[cfg(feature = "tui")]
+            semantic_compacted: false,
         }
     }
 
@@ -661,10 +669,12 @@ impl ModelDecisionSource {
 
     fn choose_with_context(
         &mut self,
+        goal: &str,
         observations: &[WorkspaceObservation],
         cancellation: Option<&AtomicBool>,
         decide: impl FnOnce(
             &mut dyn ProviderDecisionSource,
+            &str,
             &[WorkspaceObservation],
         ) -> Result<DecisionSelection, ModelError>,
     ) -> DecisionSelection {
@@ -675,9 +685,28 @@ impl ModelDecisionSource {
                 tool_call_id: None,
             };
         }
+        #[cfg(feature = "tui")]
+        let semantic = match self.prepare_semantic_context(goal, observations, cancellation) {
+            Ok(value) => value,
+            Err(error) => {
+                self.clear_attempt_diagnostics();
+                return DecisionSelection {
+                    action: if task_cancellation_requested(cancellation) {
+                        WorkspaceAction::Cancel
+                    } else {
+                        action_from_error(error)
+                    },
+                    tool_call_id: None,
+                };
+            }
+        };
+        #[cfg(feature = "tui")]
+        let (goal, observations) = semantic.as_ref().map_or((goal, observations), |(goal, n)| {
+            (goal.as_str(), &observations[*n..])
+        });
         let selection = match self.model_observations(observations) {
-            Ok(Some(compacted)) => decide(self.source.as_mut(), &compacted),
-            Ok(None) => decide(self.source.as_mut(), observations),
+            Ok(Some(compacted)) => decide(self.source.as_mut(), goal, &compacted),
+            Ok(None) => decide(self.source.as_mut(), goal, observations),
             Err(error) => Err(error),
         };
         let selection = selection.unwrap_or_else(|error| DecisionSelection {
@@ -702,7 +731,7 @@ impl ModelDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_text: &mut dyn FnMut(String),
     ) -> DecisionSelection {
-        self.choose_with_context(observations, cancellation, |source, observations| {
+        self.choose_with_context(goal, observations, cancellation, |source, goal, observations| {
             source.choose_action_with_text_deltas(
                 goal,
                 observations,
@@ -711,6 +740,57 @@ impl ModelDecisionSource {
                 on_text,
             )
         })
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn enable_semantic_context(
+        &mut self,
+        budget: super::context_management::ContextBudget,
+        pre_turn_compacted: bool,
+    ) {
+        self.active_context = Some(super::context_management::ActiveContext::new(budget));
+        self.semantic_compacted = pre_turn_compacted;
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn take_semantic_compaction(&mut self) -> bool {
+        std::mem::take(&mut self.semantic_compacted)
+    }
+
+    #[cfg(feature = "tui")]
+    fn prepare_semantic_context(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<Option<(String, usize)>, ModelError> {
+        let Some(context) = self.active_context.as_mut() else {
+            return Ok(None);
+        };
+        let source = &self.source;
+        let mut generated = false;
+        let result = context
+            .prepare(goal, observations, |prompt, max_bytes| {
+                if task_cancellation_requested(cancellation) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let request = source
+                    .prepare_metadata(
+                        prompt,
+                        super::thread_title::MetadataKind::Compaction { max_bytes },
+                    )
+                    .map_err(|_| super::context_management::compaction_failed())?;
+                let summary = request()
+                    .map_err(|_| super::context_management::compaction_failed())?;
+                if task_cancellation_requested(cancellation) {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                generated = true;
+                Ok(summary)
+            })
+            .map_err(|_| ModelError::ObservationsTooLarge)?;
+        self.semantic_compacted |= generated;
+        Ok(result)
     }
 
     pub(crate) fn set_observation_context_budget(
@@ -767,7 +847,12 @@ impl ModelDecisionSource {
     }
 
     pub(crate) fn take_token_usage(&mut self) -> Option<ModelTokenUsage> {
-        self.source.take_token_usage()
+        let usage = self.source.take_token_usage();
+        #[cfg(feature = "tui")]
+        if let Some(context) = self.active_context.as_mut() {
+            context.record_prompt_usage(usage.and_then(|usage| usage.prompt_tokens));
+        }
+        usage
     }
 
     pub(crate) fn ollama_source_mut(&mut self) -> Option<&mut OllamaDecisionSource> {
@@ -852,7 +937,7 @@ impl BoundedDecisionSource for ModelDecisionSource {
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
     ) -> DecisionSelection {
-        self.choose_with_context(observations, cancellation, |source, observations| {
+        self.choose_with_context(goal, observations, cancellation, |source, goal, observations| {
             Ok(source.choose_action_with_metadata(goal, observations, guidance, cancellation))
         })
     }

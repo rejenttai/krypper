@@ -339,6 +339,29 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Cancel);
                             }
                             let action = selection.action.clone();
+                            #[cfg(feature = "tui")]
+                            if let TaskDecisionSource::Single { source, .. } = decision_source {
+                                if source.take_semantic_compaction()
+                                    && frontend_progress
+                                    && usage_turn_announced
+                                    && !usage_stream_damaged
+                                {
+                                    let event = StreamEvent::TaskPhaseChanged {
+                                        task_id: task_id.to_string(),
+                                        turn_id: turn_id.to_string(),
+                                        decision: decisions as u64,
+                                        phase: TaskPhase::ContextCompacted,
+                                    };
+                                    if let Err(cause) = write_stream_event(
+                                        writers,
+                                        &mut stream_event_sequence,
+                                        event,
+                                    ) {
+                                        usage_stream_damaged = true;
+                                        usage_delivery_error.get_or_insert(cause);
+                                    }
+                                }
+                            }
                             if let Some(report) = decision_source.take_observation_compaction() {
                                 if frontend_progress
                                     && usage_turn_announced
