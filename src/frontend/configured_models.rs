@@ -70,12 +70,16 @@ fn project<'a>(
 }
 
 /// Use the same first matching built-in catalog and eligibility as the picker.
-/// Exact IDs not described in the snapshot still follow ordinary host routing.
+/// Unknown IDs still follow ordinary host routing. This checks metadata only,
+/// not configuration, credentials, or authority to send a request.
 #[cfg(feature = "tui")]
-pub(crate) fn builtin_session_model_allowed(
-    provider: crate::brain::ModelProvider,
+pub fn builtin_session_model_allowed(
+    provider: &str,
     model: &str,
 ) -> Result<bool, serde_json::Error> {
+    let Some(provider) = crate::brain::ModelProvider::parse(provider) else {
+        return Ok(true);
+    };
     let Some(descriptor) = provider_descriptors()
         .iter()
         .find(|entry| entry.provider == provider)
@@ -119,14 +123,8 @@ mod tests {
             .get("google", audio)
             .is_some());
         assert!(!models.iter().any(|row| row.id == audio));
-        assert!(
-            !builtin_session_model_allowed(crate::brain::ModelProvider::Gemini, audio).unwrap()
-        );
-        assert!(builtin_session_model_allowed(
-            crate::brain::ModelProvider::Gemini,
-            "uncatalogued-model-for-fixture"
-        )
-        .unwrap());
+        assert!(!builtin_session_model_allowed("gemini", audio).unwrap());
+        assert!(builtin_session_model_allowed("gemini", "uncatalogued-model-for-fixture").unwrap());
         assert!(models.iter().any(|row| row.id == "gemini-2.5-flash"));
     }
 

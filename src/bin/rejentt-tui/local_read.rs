@@ -149,6 +149,18 @@ pub(super) struct ReadResult {
     pub(super) state: Option<TaskState>,
 }
 
+/// An exact catalog mismatch found before taking the draft or starting work.
+#[derive(Debug)]
+pub(super) struct IncompatibleSessionModel;
+
+impl std::fmt::Display for IncompatibleSessionModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selected model cannot run a text-and-tool session.")
+    }
+}
+
+impl std::error::Error for IncompatibleSessionModel {}
+
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
     SessionChat(LocalReadWorkspace, SessionModelSelection),
@@ -164,6 +176,14 @@ impl LocalTask {
                 let route = selection.active_route().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
                 })?;
+                if !rejentt::frontend::configured_models::builtin_session_model_allowed(
+                    &route.provider,
+                    &route.model,
+                )
+                .map_err(io::Error::other)?
+                {
+                    return Err(io::Error::other(IncompatibleSessionModel));
+                }
                 let workspace = workspace.clone();
                 let goal = draft.to_owned();
                 RunningRead::spawn(move |progress, cancellation| {

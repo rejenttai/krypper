@@ -371,8 +371,11 @@ fn run_session_message_turn(
     })?;
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    if !crate::frontend::configured_models::builtin_session_model_allowed(provider, &route.model)
-        .map_err(io::Error::other)?
+    if !crate::frontend::configured_models::builtin_session_model_allowed(
+        &route.provider,
+        &route.model,
+    )
+    .map_err(io::Error::other)?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
