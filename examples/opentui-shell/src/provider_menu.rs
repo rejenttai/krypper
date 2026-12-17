@@ -240,6 +240,7 @@ pub(crate) struct ProviderMenu {
     page: Page,
     follow_up: FollowUpBehavior,
     follow_up_capabilities: FollowUpCapabilities,
+    follow_up_submenu: bool,
 }
 
 impl ProviderMenu {
@@ -296,6 +297,7 @@ impl ProviderMenu {
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
             follow_up_capabilities: FollowUpCapabilities::default(),
+            follow_up_submenu: false,
         }
     }
 
@@ -336,6 +338,7 @@ impl ProviderMenu {
 
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
+        self.follow_up_submenu = false;
         self.panel.visible(false);
         self.input.set_value("");
         self.browser.borrow_mut().rows.clear();
@@ -347,6 +350,7 @@ impl ProviderMenu {
 
     fn show_rows(&mut self, app: &App, title: &str, rows: Vec<Row>) {
         self.page = Page::Browse;
+        self.follow_up_submenu = false;
         self.heading.set_text(title);
         self.input.set_value("").placeholder("Search...");
         self.list.visible(true);
@@ -358,6 +362,7 @@ impl ProviderMenu {
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
+        self.follow_up_submenu = false;
         self.heading.set_text(title);
         self.input.set_value("").placeholder(placeholder);
         self.list.visible(false);
@@ -386,21 +391,25 @@ impl ProviderMenu {
     ) {
         self.follow_up = behavior;
         self.follow_up_capabilities = capabilities;
-        let description = if capabilities.supports(behavior) {
-            format!("Current: {}", behavior.label())
-        } else {
-            "Pending runtime integration".to_owned()
-        };
         self.show_rows(
             app,
             "Settings · Enter to choose · Esc close",
             vec![Row {
                 label: "Follow-up behavior".into(),
-                description,
-                category: "Interaction".into(),
+                description: String::new(),
+                category: String::new(),
                 target: Target::FollowUpSettings,
             }],
         );
+    }
+
+    /// Return from the options to the parent settings menu without committing.
+    pub(crate) fn back(&mut self, app: &App) -> bool {
+        if !self.follow_up_submenu {
+            return false;
+        }
+        self.open_settings(app, self.follow_up, self.follow_up_capabilities);
+        true
     }
 
     fn open_follow_up(&mut self, app: &App) {
@@ -429,7 +438,8 @@ impl ProviderMenu {
                 }
             })
             .collect();
-        self.show_rows(app, "Follow-up behavior · Enter to choose · Esc close", rows);
+        self.show_rows(app, "Follow-up behavior · Enter to choose · Esc back", rows);
+        self.follow_up_submenu = true;
     }
 
     pub(crate) fn open_providers(&mut self, app: &App) {
@@ -508,7 +518,7 @@ impl ProviderMenu {
                         if self.follow_up_capabilities.supports(behavior) {
                             return MenuAction::SetFollowUp(behavior);
                         }
-                        self.heading.set_text("Unavailable in this runtime · Esc close");
+                        self.heading.set_text("Unavailable in this runtime · Esc back");
                     }
                     Some(Target::Provider(id)) => self.select_provider(app, &id),
                     Some(Target::Model(route)) => {
@@ -771,6 +781,17 @@ mod tests {
                 queue: true,
             },
         );
+        {
+            let browser = menu.browser.borrow();
+            assert_eq!(browser.rows.len(), 1);
+            assert_eq!(browser.rows[0].label, "Follow-up behavior");
+            assert!(browser.rows[0].description.is_empty());
+        }
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows.len(), 1);
+        assert!(!menu.back(&app));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         menu.move_selection(&app, true);

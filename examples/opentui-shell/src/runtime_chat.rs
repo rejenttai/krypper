@@ -217,7 +217,9 @@ impl Chat {
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.close_menu(cx.app());
+                    if !chat.menu.back(cx.app()) {
+                        chat.close_menu(cx.app());
+                    }
                 } else if key.matches("up") || key.matches("down") {
                     cx.prevent_default();
                     cx.stop_propagation();
