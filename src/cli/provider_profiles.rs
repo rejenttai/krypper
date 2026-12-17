@@ -242,11 +242,39 @@ fn binding_fingerprint(profile: &ProviderProfile) -> [u8; 32] {
 enum CatalogLink {
     // Keep the canonical UUID string on disk without relying on transitive
     // activation of uuid/serde on a particular target.
+    Mapped(([u8; 32], String, AzureDeployment)),
     Generated(([u8; 32], String)),
     Legacy([u8; 32]),
 }
 
-type CatalogLinks = BTreeMap<[u8; 32], Option<uuid::Uuid>>;
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AzureDeployment {
+    pub(super) catalog_model: String,
+    pub(super) name: String,
+}
+
+impl AzureDeployment {
+    pub(super) fn valid(&self) -> bool {
+        [self.catalog_model.as_str(), self.name.as_str()]
+            .into_iter()
+            .all(|value| {
+                !value.is_empty()
+                    && value.len() <= 128
+                    && value
+                        .bytes()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
+            })
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct CatalogBinding {
+    generation: Option<uuid::Uuid>,
+    deployment: Option<AzureDeployment>,
+}
+
+type CatalogLinks = BTreeMap<[u8; 32], CatalogBinding>;
 
 fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError> {
     let path = catalog_links_path(path);
@@ -261,26 +289,80 @@ fn catalog_links(path: &Path) -> Result<CatalogLinks, ProviderProfilesLoadError>
     links
         .into_iter()
         .map(|link| match link {
+            CatalogLink::Mapped((digest, generation, deployment)) if deployment.valid() => {
+                let generation = uuid::Uuid::parse_str(&generation)
+                    .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.clone()))?;
+                Ok((
+                    digest,
+                    CatalogBinding {
+                        generation: Some(generation),
+                        deployment: Some(deployment),
+                    },
+                ))
+            }
             CatalogLink::Generated((digest, generation)) => {
                 let generation = uuid::Uuid::parse_str(&generation)
                     .map_err(|_| ProviderProfilesLoadError::InvalidJson(path.clone()))?;
-                Ok((digest, Some(generation)))
+                Ok((
+                    digest,
+                    CatalogBinding {
+                        generation: Some(generation),
+                        deployment: None,
+                    },
+                ))
             }
-            CatalogLink::Legacy(digest) => Ok((digest, None)),
+            CatalogLink::Legacy(digest) => Ok((
+                digest,
+                CatalogBinding {
+                    generation: None,
+                    deployment: None,
+                },
+            )),
+            CatalogLink::Mapped(_) => Err(ProviderProfilesLoadError::InvalidProfile(path.clone())),
         })
         .collect()
 }
 
 #[cfg(feature = "tui")]
+pub(super) fn session_connection(
+    path: &Path,
+    profile: &ProviderProfile,
+) -> Option<(
+    crate::frontend::session_model::SessionConnectionBinding,
+    Option<AzureDeployment>,
+)> {
+    let digest = binding_fingerprint(profile);
+    let mut links = catalog_links(path).ok()?;
+    let binding = links.remove(&digest)?;
+    let session_digest = if let Some(deployment) = &binding.deployment {
+        if profile.catalog_provider_id.as_deref() != Some("azure")
+            || profile.protocol != ProfileProtocol::OpenAiCompatibleChat
+        {
+            return None;
+        }
+        let bytes = serde_json::to_vec(&(digest, deployment)).ok()?;
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .try_into()
+            .ok()?
+    } else {
+        digest
+    };
+    Some((
+        crate::frontend::session_model::SessionConnectionBinding(
+            session_digest,
+            binding.generation,
+        ),
+        binding.deployment,
+    ))
+}
+
+#[cfg(all(test, feature = "tui"))]
 pub(super) fn session_connection_binding(
     path: &Path,
     profile: &ProviderProfile,
 ) -> Option<crate::frontend::session_model::SessionConnectionBinding> {
-    let digest = binding_fingerprint(profile);
-    let generation = catalog_links(path).ok()?.get(&digest).copied()?;
-    Some(crate::frontend::session_model::SessionConnectionBinding(
-        digest, generation,
-    ))
+    session_connection(path, profile).map(|(binding, _)| binding)
 }
 
 pub(super) fn load_provider_profiles(
@@ -343,7 +425,7 @@ enum ProfileSave {
     Update,
     Revoke,
     Manual,
-    Add([u8; 32]),
+    Add([u8; 32], Option<AzureDeployment>),
 }
 
 fn save_profiles_with_link_policy(
@@ -396,25 +478,43 @@ fn save_profiles_with_link_policy(
         .map(|digest| {
             // A re-created profile must not adopt an orphan's generation
             // from an incomplete removal, even with the same exact fields.
-            if matches!(operation, ProfileSave::Add(fresh) if fresh == digest) {
-                return (digest, Some(uuid::Uuid::new_v4()));
+            if let ProfileSave::Add(fresh, deployment) = &operation {
+                if *fresh == digest {
+                    return (
+                        digest,
+                        CatalogBinding {
+                            generation: Some(uuid::Uuid::new_v4()),
+                            deployment: deployment.clone(),
+                        },
+                    );
+                }
             }
             (
                 digest,
                 previous
                     .get(&digest)
-                    .copied()
-                    .unwrap_or_else(|| Some(uuid::Uuid::new_v4())),
+                    .cloned()
+                    .unwrap_or_else(|| CatalogBinding {
+                        generation: Some(uuid::Uuid::new_v4()),
+                        deployment: None,
+                    }),
             )
         })
         .collect();
     if links != previous {
         let records: Vec<_> = links
             .into_iter()
-            .map(|(digest, generation)| match generation {
-                Some(generation) => CatalogLink::Generated((digest, generation.to_string())),
-                None => CatalogLink::Legacy(digest),
-            })
+            .map(
+                |(digest, binding)| match (binding.generation, binding.deployment) {
+                    (Some(generation), Some(deployment)) => {
+                        CatalogLink::Mapped((digest, generation.to_string(), deployment))
+                    }
+                    (Some(generation), None) => {
+                        CatalogLink::Generated((digest, generation.to_string()))
+                    }
+                    (None, _) => CatalogLink::Legacy(digest),
+                },
+            )
             .collect();
         let bytes = serde_json::to_vec(&records).map_err(|_| "cannot serialize catalog links")?;
         persist_private_file(&catalog_links_path(path), &bytes, "provider catalog links")
@@ -423,7 +523,23 @@ fn save_profiles_with_link_policy(
     persist_private_file(path, &bytes, "provider profiles").map_err(|error| error.to_string())
 }
 
+#[cfg(test)]
 pub(super) fn add_profile(path: &Path, profile: ProviderProfile) -> Result<(), String> {
+    add_profile_with_deployment(path, profile, None)
+}
+
+pub(super) fn add_profile_with_deployment(
+    path: &Path,
+    profile: ProviderProfile,
+    deployment: Option<AzureDeployment>,
+) -> Result<(), String> {
+    if deployment.as_ref().is_some_and(|mapping| {
+        !mapping.valid()
+            || profile.catalog_provider_id.as_deref() != Some("azure")
+            || profile.protocol != ProfileProtocol::OpenAiCompatibleChat
+    }) {
+        return Err("invalid Azure deployment mapping".into());
+    }
     validate_profile(&profile).map_err(str::to_owned)?;
     let mut profiles = load_provider_profiles(path).map_err(|error| error.to_string())?;
     if profiles.len() >= MAX_PROVIDER_PROFILES {
@@ -437,7 +553,7 @@ pub(super) fn add_profile(path: &Path, profile: ProviderProfile) -> Result<(), S
     let operation = if catalog_id_from_label(&profile.label).is_none() {
         ProfileSave::Manual
     } else {
-        ProfileSave::Add(binding_fingerprint(&profile))
+        ProfileSave::Add(binding_fingerprint(&profile), deployment)
     };
     profiles.push(profile);
     save_profiles_with_link_policy(path, &profiles, operation)
@@ -508,6 +624,13 @@ impl SelectedProfile<'_> {
 
     pub(super) fn protocol(&self) -> DecisionProtocol {
         self.profile.protocol.decision_protocol()
+    }
+
+    #[cfg(feature = "tui")]
+    pub(super) fn with_wire_model(mut self, name: String) -> Result<Self, &'static str> {
+        self.profile.protocol.validate_model(&name)?;
+        self.model = name;
+        Ok(self)
     }
 
     pub(super) fn into_target(self) -> (DecisionProtocol, String, String) {
@@ -738,7 +861,9 @@ mod tests {
         let links_path = catalog_links_path(&path);
         let mut document: serde_json::Value =
             serde_json::from_slice(&fs::read(&links_path).unwrap()).unwrap();
-        let generation = catalog_links(&path).unwrap()[&binding_fingerprint(&profile)].unwrap();
+        let generation = catalog_links(&path).unwrap()[&binding_fingerprint(&profile)]
+            .generation
+            .unwrap();
         assert_eq!(document[0][1], generation.to_string());
         document[0][1] = "not-a-uuid".into();
         fs::write(links_path, serde_json::to_vec(&document).unwrap()).unwrap();

@@ -122,6 +122,13 @@ If that connection changes, reselect the model before sending another turn.
 Refreshing a key on the same connection does not require reselection. An
 explicit environment key takes precedence over the saved store; a keyless
 route does not need access to that store.
+For Azure native connections, setup optionally maps one exact catalog
+model to the resource's deployment name as entered. The picker uses the
+catalog model's capabilities; the authorized request sends the deployment name.
+The exact pair is reviewed with the endpoint before saving. Leaving it empty
+retains catalog-name behavior. A changed mapping invalidates an open selection;
+standalone CLI requests still accept the wire name explicitly. Deployment
+discovery and cloud-management permissions are not used.
 For Vertex Chat Completions, a Gemini catalog ID such as `gemini-3.5-flash`
 remains unchanged in the picker and becomes `google/gemini-3.5-flash` on the
 wire. This mapping does not apply to other connections.

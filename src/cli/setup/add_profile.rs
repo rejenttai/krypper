@@ -4,8 +4,8 @@ use super::{
     usage_error, UserSettingsPaths,
 };
 use crate::cli::provider_profiles::{
-    add_profile, catalog_profile_label, credential_name, is_profile_id_candidate, validate_profile,
-    ProfileProtocol, ProviderProfile,
+    add_profile_with_deployment, catalog_profile_label, credential_name, is_profile_id_candidate,
+    validate_profile, AzureDeployment, ProfileProtocol, ProviderProfile,
 };
 use crate::cli::settings::{
     advance_provider_profile_epoch, load_credentials_for_browse, provider_profile_epoch,
@@ -134,7 +134,7 @@ fn save(
     had_profiles: bool,
 ) -> Result<(), String> {
     let _lock = lock_provider_settings(paths).map_err(|e| e.to_string())?;
-    save_locked(paths, profile, epoch, had_profiles)
+    save_locked(paths, profile, epoch, had_profiles, None)
 }
 
 fn save_locked(
@@ -142,6 +142,7 @@ fn save_locked(
     profile: ProviderProfile,
     epoch: Option<uuid::Uuid>,
     had_profiles: bool,
+    deployment: Option<AzureDeployment>,
 ) -> Result<(), String> {
     let has_profiles = profiles_present(paths).map_err(|e| e.to_string())?;
     if provider_profile_epoch(paths).map_err(|e| e.to_string())? != epoch
@@ -178,13 +179,14 @@ fn save_locked(
     if !has_profiles {
         advance_provider_profile_epoch(paths).map_err(|e| e.to_string())?;
     }
-    add_profile(&paths.provider_profiles, profile)
+    add_profile_with_deployment(&paths.provider_profiles, profile, deployment)
 }
 
 /// A catalog-selected profile review. The frontend displays the exact
 /// destination before confirming; no credential is accepted or returned.
 #[cfg(feature = "tui")]
 pub struct PendingCatalogProfile {
+    deployment: Option<AzureDeployment>,
     paths: UserSettingsPaths,
     profile: ProviderProfile,
     epoch: Option<uuid::Uuid>,
@@ -221,6 +223,7 @@ impl PendingCatalogProfile {
         let profile = prepare(&mut input.as_bytes(), &mut io::sink(), Some(catalog_id))
             .map_err(io::Error::other)?;
         Ok(Self {
+            deployment: None,
             paths,
             profile,
             epoch,
@@ -235,6 +238,40 @@ impl PendingCatalogProfile {
         let random = uuid::Uuid::new_v4().simple().to_string();
         let id = format!("p-{}", &random[..30]);
         Self::prepare(catalog_id, &id, endpoint)
+    }
+
+    /// Bind one explicit Azure deployment to one known catalog model.
+    /// An unconfigured mapping keeps the catalog-name behavior.
+    pub fn with_azure_deployment(
+        mut self,
+        catalog_model: &str,
+        deployment: &str,
+    ) -> io::Result<Self> {
+        let mapping = AzureDeployment {
+            catalog_model: catalog_model.to_owned(),
+            name: deployment.to_owned(),
+        };
+        if self.profile.catalog_provider_id.as_deref() != Some("azure")
+            || !mapping.valid()
+            || !crate::catalog_data::embedded_model_index()
+                .map_err(io::Error::other)?
+                .get("azure", catalog_model)
+                .is_some_and(crate::cli::model_routing::session_model_supported)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an Azure catalog model and deployment name",
+            ));
+        }
+        self.deployment = Some(mapping);
+        Ok(self)
+    }
+
+    /// Explicit catalog and wire names shown before saving.
+    pub fn azure_deployment(&self) -> Option<(&str, &str)> {
+        self.deployment
+            .as_ref()
+            .map(|mapping| (mapping.catalog_model.as_str(), mapping.name.as_str()))
     }
 
     /// Exact destination for the confirmation screen, never a secret.
@@ -267,6 +304,7 @@ impl PendingCatalogProfile {
             self.profile.clone(),
             self.epoch,
             self.had_profiles,
+            self.deployment.clone(),
         )
         .map_err(|_| io::Error::other("Profile save failed; inspect setup status"))?;
         Ok(true)

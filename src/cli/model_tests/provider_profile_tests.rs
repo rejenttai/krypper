@@ -507,6 +507,62 @@ fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
     );
 }
 
+#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn azure_deployment_confirmed_in_setup_is_pinned_and_used_on_wire() {
+    use crate::agent_loop::BoundedDecisionSource;
+    use crate::cli::settings::user_settings_paths;
+    use crate::cli::{model_selection::prepare_session_profile_source, PendingCatalogProfile};
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _trust = trust_loopback_fixture();
+    let (endpoint, server) = https_mock(vec![MockResponse {
+        status: 200,
+        body: profile_tool_response("complete_task", json!({"result":"complete"})),
+    }]);
+    let endpoint = format!("https://{endpoint}/openai/v1/chat/completions");
+    let pending = PendingCatalogProfile::prepare_fresh("azure", Some(&endpoint))
+        .unwrap()
+        .with_azure_deployment("gpt-5-mini", "Production_Custom-01")
+        .unwrap();
+    assert_eq!(
+        pending.azure_deployment(),
+        Some(("gpt-5-mini", "Production_Custom-01"))
+    );
+    let profile = pending.profile_id().to_owned();
+    assert!(pending.confirm().unwrap());
+    let mut credentials = CredentialStore::empty();
+    credentials.insert(&pending.credential_name(), "offline-fixture".to_owned());
+    let paths = user_settings_paths().unwrap();
+    save_credentials(&paths.credentials, &mut credentials).unwrap();
+    let groups = crate::cli::configured_session_model_groups_for_current_user().unwrap();
+    let group = groups
+        .iter()
+        .find(|group| group.provider_id == profile)
+        .unwrap();
+    let models: Vec<_> = group.models.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(models, ["gpt-5-mini"]);
+    let binding = group.connection_binding;
+    assert!(prepare_session_profile_source(&profile, "gpt-5", 1, binding).is_err());
+    let mut source = prepare_session_profile_source(&profile, "gpt-5-mini", 1, binding).unwrap();
+    let path = user_settings_paths().unwrap().provider_profiles;
+    let links = crate::cli::provider_profiles::catalog_links_path(&path);
+    let mut record: Value = serde_json::from_slice(&fs::read(&links).unwrap()).unwrap();
+    record[0][2]["name"] = "Other-Deployment".into();
+    fs::write(&links, serde_json::to_vec(&record).unwrap()).unwrap();
+    assert!(prepare_session_profile_source(&profile, "gpt-5-mini", 1, binding).is_err());
+    assert_eq!(
+        source.choose_action("offline fixture", &[]),
+        WorkspaceAction::Complete {
+            result: "complete".into()
+        }
+    );
+    let requests = server.join().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(request_json(&requests[0])["model"], "Production_Custom-01");
+}
+
 #[test]
 fn replacing_a_profile_does_not_change_an_in_flight_source_snapshot() {
     use crate::agent_loop::BoundedDecisionSource;

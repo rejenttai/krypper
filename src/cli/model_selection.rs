@@ -290,13 +290,19 @@ pub(super) fn prepare_session_profile_source(
     let profiles = load_provider_profiles(&paths.provider_profiles).map_err(Error::other)?;
     let profile = profiles.iter().find(|p| p.id == id).ok_or_else(invalid)?;
     let catalog_id = profile.catalog_provider_id.as_deref().ok_or_else(invalid)?;
-    let current =
-        super::provider_profiles::session_connection_binding(&paths.provider_profiles, profile);
-    if binding.is_none() || binding != current {
-        return Err(Error::new(
+    let changed = || {
+        Error::new(
             ErrorKind::InvalidInput,
             crate::frontend::session_model::SessionConnectionChanged,
-        ));
+        )
+    };
+    let Some((current, deployment)) =
+        super::provider_profiles::session_connection(&paths.provider_profiles, profile)
+    else {
+        return Err(changed());
+    };
+    if binding != Some(current) {
+        return Err(changed());
     }
     if !crate::catalog_data::embedded_model_index()
         .map_err(Error::other)?
@@ -307,6 +313,13 @@ pub(super) fn prepare_session_profile_source(
     }
     let selected = super::provider_profiles::selected_session_profile(&profiles, id, model)
         .map_err(|_| invalid())?;
+    let selected = match deployment {
+        Some(mapping) if mapping.catalog_model == model => selected
+            .with_wire_model(mapping.name)
+            .map_err(|_| invalid())?,
+        Some(_) => return Err(invalid()),
+        None => selected,
+    };
     // As in the picker, do not recover credential transactions or consult
     // another store. Capture the credential in this same settings snapshot.
     let credentials = match selected.credential_name() {

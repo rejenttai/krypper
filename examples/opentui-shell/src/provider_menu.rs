@@ -601,6 +601,7 @@ enum Page {
     Closed,
     Browse,
     Endpoint(String),
+    AzureMapping(String),
     Review(PendingCatalogProfile),
     Info,
 }
@@ -1131,7 +1132,50 @@ impl ProviderMenu {
             Page::Endpoint(catalog) => {
                 let catalog = catalog.clone();
                 let endpoint = self.input.value();
-                self.prepare_profile(app, &catalog, Some(&endpoint));
+                if catalog == "azure" {
+                    self.show_form(
+                        app,
+                        Page::AzureMapping(endpoint),
+                        "Azure deployment mapping",
+                        "Enter catalog-model deployment-name, or leave blank for catalog names.",
+                        "e.g. gpt-5-mini production-gpt",
+                    );
+                } else {
+                    self.prepare_profile(app, &catalog, Some(&endpoint));
+                }
+                MenuAction::Stay
+            }
+            Page::AzureMapping(endpoint) => {
+                let endpoint = endpoint.clone();
+                let value = self.input.value();
+                let mut fields = value.split_whitespace();
+                let pending = PendingCatalogProfile::prepare_fresh("azure", Some(&endpoint))
+                    .and_then(
+                        |pending| match (fields.next(), fields.next(), fields.next()) {
+                            (None, None, None) => Ok(pending),
+                            (Some(model), Some(deployment), None) => {
+                                pending.with_azure_deployment(model, deployment)
+                            }
+                            _ => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "expected model and deployment",
+                            )),
+                        },
+                    );
+                match pending {
+                    Ok(pending) => self.show_form(
+                        app,
+                        Page::Review(pending),
+                        "Trust this destination?",
+                        "",
+                        "Type YES and Enter to save",
+                    ),
+                    Err(_) => {
+                        self.heading.set_text(
+                            "Invalid Azure endpoint, catalog model or deployment · Esc back",
+                        );
+                    }
+                }
                 MenuAction::Stay
             }
             Page::Review(pending) => {
@@ -1288,8 +1332,13 @@ fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<R
 
 fn review_lines(pending: &PendingCatalogProfile, cols: u16) -> String {
     let width = usize::from(DIALOG_WIDTH.min(cols.saturating_sub(2)).saturating_sub(8)).max(1);
+    let mapping = pending
+        .azure_deployment()
+        .map_or_else(String::new, |(catalog, name)| {
+            format!("\nAzure catalog model: {catalog}\nAzure deployment: {name}")
+        });
     let text = format!(
-        "Profile: {}\nHTTPS destination:\n{}\nCredential environment variable:\n{}\nNo test or credential write.",
+        "Profile: {}\nHTTPS destination:\n{}\nCredential environment variable:\n{}{mapping}\nNo test or credential write.",
         pending.profile_id(),
         pending.endpoint(),
         pending.credential_name()

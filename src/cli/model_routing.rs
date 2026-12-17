@@ -278,10 +278,21 @@ impl ModelRoutingService {
             {
                 continue;
             }
+            let Some((binding, deployment)) = super::provider_profiles::session_connection(
+                &self.paths.provider_profiles,
+                profile,
+            ) else {
+                continue;
+            };
             let models: Vec<_> = index
                 .for_catalog_provider(catalog_id)
                 .iter()
                 .filter(|model| session_model_supported(model))
+                .filter(|model| {
+                    deployment
+                        .as_ref()
+                        .is_none_or(|mapping| mapping.catalog_model == model.id)
+                })
                 .filter(|model| {
                     super::provider_profiles::selected_session_profile(
                         &profiles,
@@ -315,11 +326,7 @@ impl ModelRoutingService {
                 })
                 .is_some()
             });
-            let binding = super::provider_profiles::session_connection_binding(
-                &self.paths.provider_profiles,
-                profile,
-            );
-            if let (true, Some(binding)) = (configured, binding) {
+            if configured {
                 groups.push(SessionModelGroup {
                     provider_id: profile.id.clone(),
                     label: profile.label.clone(),
