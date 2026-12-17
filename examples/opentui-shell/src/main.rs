@@ -4,6 +4,9 @@
 // Do not mount fixture messages or imply a connected runtime.
 #[allow(dead_code)]
 mod streaming_presentation;
+// Mounted but inactive until the authoritative runtime adapter starts a turn.
+#[allow(dead_code)]
+mod working_status;
 
 use opentui::prelude::*;
 use std::io::{self, IsTerminal};
@@ -19,6 +22,7 @@ struct Shell {
     root: View,
     workspace: Text,
     transcript: ScrollBox,
+    status: working_status::WorkingStatus,
     prompt: Text,
     draft: Textarea,
     composer: View,
@@ -37,6 +41,7 @@ impl Shell {
             .sticky(true)
             .min_height(0)
             .grow(1.0);
+        let status = working_status::WorkingStatus::new(app);
         let (composer, prompt, draft) = mount_composer(app);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
@@ -48,6 +53,7 @@ impl Shell {
         root.column()
             .child(&workspace)
             .child(&transcript)
+            .child(status.widget())
             .child(&composer)
             .child(&footer);
 
@@ -55,6 +61,7 @@ impl Shell {
             root,
             workspace,
             transcript,
+            status,
             prompt,
             draft,
             composer,
@@ -92,7 +99,11 @@ impl Shell {
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
         self.prompt.visible(content_cols >= 3);
 
-        let reserved = u16::from(chrome) * 2 + u16::from(border) * 2 + gap * 2;
+        self.status.set_room(rows >= 8 && cols >= 12);
+        let reserved = u16::from(chrome) * 2
+            + u16::from(border) * 2
+            + gap * 2
+            + u16::from(self.status.widget().is_visible());
         let available = rows.saturating_sub(reserved);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
@@ -226,7 +237,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let workspace = std::env::current_dir()?;
-    let app = App::new(AppOptions::default())?;
+    // Read terminal colors for the activity pulse and heading shimmer.
+    let app = App::new(AppOptions {
+        palette_size: 1,
+        ..AppOptions::default()
+    })?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     app.on_resize(move |_cx, cols, rows| shell.resize(cols, rows));
