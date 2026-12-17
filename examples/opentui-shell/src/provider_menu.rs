@@ -186,7 +186,7 @@ pub(crate) fn slash_query(draft: &str) -> Option<&str> {
         .then_some(query)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum Target {
     Provider(String),
     Model(SessionModelRoute),
@@ -212,12 +212,18 @@ struct RowWidgets {
     detail: Text,
 }
 
+type Activation = Rc<dyn Fn(&App)>;
+
 #[derive(Default)]
 struct Browser {
     rows: Vec<Row>,
     matches: Vec<usize>,
     items: Vec<RowWidgets>,
     selected_index: usize,
+    selected_target: Option<Target>,
+    query: String,
+    generation: u64,
+    on_activate: Option<Activation>,
 }
 
 impl Browser {
@@ -232,25 +238,32 @@ impl Browser {
     ) {
         let needle = query.trim().to_ascii_lowercase();
         let mut browser = state.borrow_mut();
-        browser.matches = browser
+        let previous = if browser.query == needle {
+            browser.selected_target.clone()
+        } else {
+            None
+        };
+        browser.query = needle.clone();
+        browser.generation = browser.generation.wrapping_add(1);
+        let generation = browser.generation;
+        let mut ranked: Vec<_> = browser
             .rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| {
-                if let Some(prefix) = needle.strip_prefix('/') {
-                    row.label
-                        .strip_prefix('/')
-                        .is_some_and(|label| label.starts_with(prefix))
-                } else {
-                    matches_query(&row.label, &needle)
-                        || matches_query(&row.category, &needle)
-                        || matches_query(&row.description, &needle)
-                }
-            })
-            .map(|(index, _)| index)
+            .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
             .collect();
+        if !needle.is_empty() {
+            ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        browser.matches = ranked.into_iter().map(|(index, _)| index).collect();
+        let selected = previous
+            .and_then(|target| {
+                browser.matches.iter().position(|&index| browser.rows[index].target == target)
+            })
+            .unwrap_or(0);
         browser.items.clear();
         browser.selected_index = 0;
+        browser.selected_target = None;
         content.clear();
         let theme = app.theme();
         let mut previous = String::new();
@@ -258,7 +271,7 @@ impl Browser {
         let matches = browser.matches.clone();
         for (index, row_index) in matches.into_iter().enumerate() {
             let row = &browser.rows[row_index];
-            if row.category != previous {
+            if needle.is_empty() && row.category != previous {
                 if !row.category.is_empty() {
                     if line != 0 {
                         content.add(&Text::new(app, "").height(1).shrink(0.0));
@@ -298,9 +311,42 @@ impl Browser {
                 .child(&detail);
             let weak = Rc::downgrade(state);
             let scroll = list.clone();
+            item.on_hover(move |cx, hovered| {
+                if hovered {
+                    if let Some(state) = weak.upgrade() {
+                        if let Ok(mut browser) = state.try_borrow_mut() {
+                            if browser.generation == generation {
+                                browser.select(cx.app(), &scroll, index);
+                            }
+                        }
+                    }
+                }
+            });
+            let weak = Rc::downgrade(state);
+            let scroll = list.clone();
             item.on_click(move |cx, _event| {
-                if let Some(state) = weak.upgrade() {
-                    state.borrow_mut().select(cx.app(), &scroll, index);
+                cx.stop_propagation();
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let activation = {
+                    let mut browser = state.borrow_mut();
+                    if browser.generation != generation {
+                        return;
+                    }
+                    browser.select(cx.app(), &scroll, index);
+                    browser.on_activate.clone()
+                };
+                if let Some(activate) = activation {
+                    let weak = Rc::downgrade(&state);
+                    cx.app().defer(move |cx| {
+                        if weak.upgrade().is_some_and(|state| {
+                            let browser = state.borrow();
+                            browser.generation == generation && browser.selected_index == index
+                        }) {
+                            activate(cx.app());
+                        }
+                    });
                 }
             });
             content.add(&item);
@@ -322,7 +368,7 @@ impl Browser {
             );
         }
         list.scroll_to(0.0, 0.0);
-        browser.select(app, list, 0);
+        browser.select(app, list, selected);
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
@@ -331,6 +377,7 @@ impl Browser {
         };
         let theme = app.theme();
         self.selected_index = index;
+        self.selected_target = self.selected(index);
         for (position, item) in self.items.iter().enumerate() {
             let active = position == index;
             let background = if active {
@@ -371,12 +418,58 @@ impl Browser {
     }
 }
 
-// Case-insensitive subsequence matching with exact substring matches included.
-// The selection identity is the actual row, never its visible label.
-fn matches_query(text: &str, needle: &str) -> bool {
+// Rank title matches twice as strongly as category and supplemental text.
+// This dependency-free scorer reproduces the ordering intent, not fuzzysort's
+// exact numerical scores.
+fn match_score(text: &str, needle: &str) -> Option<u32> {
     let folded = text.to_ascii_lowercase();
-    let mut chars = folded.chars();
-    needle.chars().all(|wanted| chars.any(|ch| ch == wanted))
+    if needle.is_empty() || folded == needle {
+        return Some(1000);
+    }
+    if folded.starts_with(needle) {
+        return Some(800);
+    }
+    if folded.contains(needle) {
+        return Some(600);
+    }
+    let mut chars = folded.chars().enumerate();
+    let mut previous = None;
+    let mut gaps = 0usize;
+    for wanted in needle.chars() {
+        let (index, _) = chars.find(|&(_, ch)| ch == wanted)?;
+        if let Some(previous) = previous {
+            gaps = gaps.saturating_add(index - previous - 1);
+        }
+        previous = Some(index);
+    }
+    Some(400u32.saturating_sub(gaps.min(399) as u32))
+}
+
+fn row_score(row: &Row, needle: &str) -> Option<u32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let query = needle.strip_prefix('/').unwrap_or(needle);
+    if let Target::Command(command) = &row.target {
+        if needle.starts_with('/') {
+            if let Some(score) = match_score(command.slash().trim_start_matches('/'), query) {
+                return Some(2000 + score);
+            }
+            return match_score(command.title(), query);
+        }
+    }
+    let title = match_score(&row.label, needle);
+    let category = match_score(&row.category, needle);
+    let detail = match_score(&row.description, needle);
+    if title.is_none() && category.is_none() && detail.is_none() {
+        return None;
+    }
+    Some(title.unwrap_or(0) * 2 + category.unwrap_or(0) + detail.unwrap_or(0))
+}
+
+#[cfg(test)]
+fn matches_query(text: &str, needle: &str) -> bool {
+    match_score(text, needle).is_some()
 }
 
 fn provider_priority(id: &str) -> usize {
@@ -448,8 +541,15 @@ impl SlashMenu {
     pub(crate) fn close(&mut self, app: &App) {
         if self.open {
             self.open = false;
+            let mut browser = self.browser.borrow_mut();
+            browser.generation = browser.generation.wrapping_add(1);
+            browser.selected_target = None;
             self.shell.set_slash_rows(app, 0);
         }
+    }
+
+    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
+        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
     }
 
     pub(crate) fn move_selection(&self, app: &App, down: bool) {
@@ -500,11 +600,20 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
 }
 
+struct BrowseSnapshot {
+    heading: String,
+    query: String,
+    rows: Vec<Row>,
+    selected: Option<Target>,
+    follow_up_submenu: bool,
+}
+
 pub(crate) struct ProviderMenu {
     shell: Shell,
     backdrop: View,
     panel: View,
     heading: Text,
+    escape: Text,
     input: Input,
     list: ScrollBox,
     content: View,
@@ -514,6 +623,8 @@ pub(crate) struct ProviderMenu {
     follow_up: FollowUpBehavior,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
+    history: Vec<BrowseSnapshot>,
+    busy: bool,
 }
 
 impl ProviderMenu {
@@ -599,6 +710,7 @@ impl ProviderMenu {
             backdrop,
             panel,
             heading,
+            escape,
             input,
             list,
             content,
@@ -608,7 +720,28 @@ impl ProviderMenu {
             follow_up: FollowUpBehavior::default(),
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
+            history: Vec::new(),
+            busy: false,
         }
+    }
+
+    pub(crate) fn on_activate(&self, callback: impl Fn(&App) + 'static) {
+        self.browser.borrow_mut().on_activate = Some(Rc::new(callback));
+    }
+
+    pub(crate) fn on_dismiss(&self, callback: impl Fn(&App) + 'static) {
+        let callback: Activation = Rc::new(callback);
+        let dismiss = callback.clone();
+        self.backdrop.on_click(move |cx, _event| {
+            cx.stop_propagation();
+            let dismiss = dismiss.clone();
+            cx.app().defer(move |cx| dismiss(cx.app()));
+        });
+        self.escape.on_click(move |cx, _event| {
+            cx.stop_propagation();
+            let dismiss = callback.clone();
+            cx.app().defer(move |cx| dismiss(cx.app()));
+        });
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -656,6 +789,7 @@ impl ProviderMenu {
     pub(crate) fn close(&mut self, app: &App) {
         self.page = Page::Closed;
         self.follow_up_submenu = false;
+        self.history.clear();
         self.panel.visible(false);
         self.backdrop.visible(false);
         self.input.set_value("");
@@ -673,7 +807,12 @@ impl ProviderMenu {
         self.input.set_value("").placeholder("Search...");
         self.list.visible(true).margin_edge(Edge::Top, 1);
         self.details.visible(false);
-        self.browser.borrow_mut().rows = rows;
+        {
+            let mut browser = self.browser.borrow_mut();
+            browser.rows = rows;
+            browser.selected_target = None;
+            browser.query.clear();
+        }
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
         self.show(app);
     }
@@ -710,6 +849,8 @@ impl ProviderMenu {
     ) {
         self.follow_up = behavior;
         self.follow_up_capabilities = capabilities;
+        self.busy = busy;
+        self.history.clear();
         self.show_rows(app, "", command_rows(busy, false));
         self.input.placeholder("Search commands");
     }
@@ -725,6 +866,7 @@ impl ProviderMenu {
         if !command.allowed(busy) {
             return false;
         }
+        self.busy = busy;
         match command {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
@@ -743,7 +885,7 @@ impl ProviderMenu {
         self.follow_up_capabilities = capabilities;
         self.show_rows(
             app,
-            "Settings · Enter to choose · Esc close",
+            "Settings",
             vec![Row {
                 label: "Follow-up behavior".into(),
                 description: String::new(),
@@ -751,14 +893,51 @@ impl ProviderMenu {
                 target: Target::FollowUpSettings,
             }],
         );
+        self.input.placeholder("Search settings");
     }
 
-    /// Return from the options to the parent settings menu without committing.
+    fn remember_browse(&mut self) {
+        let browser = self.browser.borrow();
+        // Keep only non-secret browse state. Endpoint input and confirmation
+        // are discarded on back, never replayed.
+        self.history.push(BrowseSnapshot {
+            heading: self.heading.text(),
+            query: self.input.value(),
+            rows: browser.rows.clone(),
+            selected: browser.selected_target.clone(),
+            follow_up_submenu: self.follow_up_submenu,
+        });
+    }
+
     pub(crate) fn back(&mut self, app: &App) -> bool {
-        if !self.follow_up_submenu {
+        let Some(snapshot) = self.history.pop() else {
             return false;
+        };
+        self.show_rows(app, &snapshot.heading, snapshot.rows);
+        self.follow_up_submenu = snapshot.follow_up_submenu;
+        if snapshot.heading.is_empty() {
+            self.input.placeholder("Search commands");
+        } else if snapshot.heading == "Settings" {
+            self.input.placeholder("Search settings");
         }
-        self.open_settings(app, self.follow_up, self.follow_up_capabilities);
+        self.input.set_value(&snapshot.query);
+        Browser::filter(
+            &self.browser,
+            app,
+            &snapshot.query,
+            &self.list,
+            &self.content,
+        );
+        let mut browser = self.browser.borrow_mut();
+        if let Some(target) = snapshot.selected {
+            if let Some(index) = browser.matches.iter().position(|&index| {
+                browser.rows[index].target == target
+            }) {
+                browser.select(app, &self.list, index);
+            }
+        }
+        drop(browser);
+        self.resize(app.size().0, app.size().1);
         true
     }
 
@@ -851,7 +1030,22 @@ impl ProviderMenu {
         if !self.follow_up_submenu {
             return false;
         }
-        self.move_selection(app, forward);
+        let mut browser = self.browser.borrow_mut();
+        let count = browser.matches.len();
+        for step in 1..=count {
+            let index = if forward {
+                (browser.selected_index + step) % count
+            } else {
+                (browser.selected_index + count - step) % count
+            };
+            if matches!(
+                browser.selected(index),
+                Some(Target::FollowUp(behavior)) if self.follow_up_capabilities.supports(behavior)
+            ) {
+                browser.select(app, &self.list, index);
+                break;
+            }
+        }
         true
     }
 
@@ -865,27 +1059,44 @@ impl ProviderMenu {
                     browser.selected(browser.selected_index)
                 };
                 match target {
-                    Some(Target::Connect) => self.open_providers(app),
-                    Some(Target::Command(command)) => {
-                        // Palette rows were admitted against the busy state
-                        // at open time; opening a menu cannot start a task.
-                        self.open_command(
-                            app,
-                            command,
-                            self.follow_up,
-                            self.follow_up_capabilities,
-                            false,
-                        );
+                    Some(Target::Connect) => {
+                        if !self.busy {
+                            self.remember_browse();
+                            self.open_providers(app);
+                        }
                     }
-                    Some(Target::FollowUpSettings) => self.open_follow_up(app),
+                    Some(Target::Command(command)) => {
+                        if command.allowed(self.busy) {
+                            self.remember_browse();
+                            self.open_command(
+                                app,
+                                command,
+                                self.follow_up,
+                                self.follow_up_capabilities,
+                                self.busy,
+                            );
+                        }
+                    }
+                    Some(Target::FollowUpSettings) => {
+                        self.remember_browse();
+                        self.open_follow_up(app);
+                    }
                     Some(Target::FollowUp(behavior)) => {
                         if self.follow_up_capabilities.supports(behavior) {
                             return MenuAction::SetFollowUp(behavior);
                         }
                         self.heading.set_text("Unavailable in this runtime · Esc back");
                     }
-                    Some(Target::Provider(id)) => self.select_provider(app, &id),
+                    Some(Target::Provider(id)) => {
+                        if !self.busy {
+                            self.remember_browse();
+                            self.select_provider(app, &id);
+                        }
+                    }
                     Some(Target::Model(route)) => {
+                        if self.busy {
+                            return MenuAction::Stay;
+                        }
                         // Recheck the exact configured route, not just its label.
                         let groups = configured_session_model_groups_for_current_user().unwrap_or_default();
                         if groups.iter().any(|group| {
@@ -1219,6 +1430,11 @@ mod tests {
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert_eq!(menu.browser.borrow().rows.len(), 2);
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
+        assert!(menu.back(&app));
+        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
         assert_eq!(shell.draft.text(), "retained draft");
@@ -1266,6 +1482,28 @@ mod tests {
                 && index.get("cerebras", &route.model).is_some()
         )));
         assert!(model_rows(&groups, Some("openai")).is_empty());
+    }
+
+    #[test]
+    fn weighted_search_prefers_titles_and_accepts_slash_aliases() {
+        let rows = command_rows(false, false);
+        assert!(row_score(&rows[0], "model").unwrap() > 0);
+        assert_eq!(Command::parse("/model"), Some(Command::Models));
+        assert!(row_score(&rows[0], "/model").is_some());
+        assert!(match_score("OpenRouter", "open").unwrap() > match_score("OpenRouter", "opr").unwrap());
+        let title = Row {
+            label: "Settings".into(),
+            category: String::new(),
+            description: String::new(),
+            target: Target::Command(Command::Settings),
+        };
+        let supplemental = Row {
+            label: "Other".into(),
+            category: "Settings".into(),
+            description: String::new(),
+            target: Target::Command(Command::Connect),
+        };
+        assert!(row_score(&title, "settings") > row_score(&supplemental, "settings"));
     }
 
     #[test]

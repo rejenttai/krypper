@@ -213,6 +213,43 @@ impl Chat {
             invocations: 0,
         }));
         state.borrow().idle_footer();
+        let weak = Rc::downgrade(&state);
+        state.borrow().menu.on_activate(move |app| {
+            if let Some(state) = weak.upgrade() {
+                let mut chat = state.borrow_mut();
+                if chat.menu.is_open() {
+                    chat.activate_menu(app);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        state.borrow().menu.on_dismiss(move |app| {
+            if let Some(state) = weak.upgrade() {
+                let mut chat = state.borrow_mut();
+                if chat.menu.is_open() {
+                    chat.close_menu(app);
+                }
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        state.borrow().slash.on_activate(move |app| {
+            if let Some(state) = weak.upgrade() {
+                let mut chat = state.borrow_mut();
+                if chat.slash.is_open() && !chat.menu.is_open() {
+                    if let Some(command) = chat.slash.selected() {
+                        chat.open_command(app, command);
+                    }
+                }
+            }
+        });
+        let weak = Rc::downgrade(&state);
+        app.on_layout_changed(move |_cx, _width, _height| {
+            if let Some(state) = weak.upgrade() {
+                if let Ok(chat) = state.try_borrow() {
+                    chat.shell.layout_slash();
+                }
+            }
+        });
         let edits = Rc::downgrade(&state);
         draft.on_change(move |cx, text| {
             if let Some(state) = edits.upgrade() {
@@ -250,18 +287,7 @@ impl Chat {
                 } else if key.matches("enter") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    match chat.menu.activate(cx.app()) {
-                        MenuAction::Stay => {}
-                        MenuAction::Close => chat.close_menu(cx.app()),
-                        MenuAction::Select(route) => {
-                            chat.host.route = Some(route);
-                            chat.close_menu(cx.app());
-                        }
-                        MenuAction::SetFollowUp(behavior) => {
-                            chat.follow_up = behavior;
-                            chat.close_menu(cx.app());
-                        }
-                    }
+                    chat.activate_menu(cx.app());
                 }
                 return;
             }
@@ -293,7 +319,7 @@ impl Chat {
                     keys.borrow_mut().slash.close(cx.app());
                     return;
                 }
-                if key.matches("enter") {
+                if key.matches("enter") || key.matches("tab") {
                     cx.prevent_default();
                     cx.stop_propagation();
                     let mut chat = keys.borrow_mut();
@@ -329,6 +355,23 @@ impl Chat {
 
     pub(crate) fn resize_menu(&self, cols: u16, rows: u16) {
         self.menu.resize(cols, rows);
+    }
+
+    fn activate_menu(&mut self, app: &App) {
+        match self.menu.activate(app) {
+            MenuAction::Stay => {}
+            MenuAction::Close => self.close_menu(app),
+            MenuAction::Select(route) => {
+                if self.running.is_none() {
+                    self.host.route = Some(route);
+                    self.close_menu(app);
+                }
+            }
+            MenuAction::SetFollowUp(behavior) => {
+                self.follow_up = behavior;
+                self.close_menu(app);
+            }
+        }
     }
 
     fn close_menu(&mut self, app: &App) {

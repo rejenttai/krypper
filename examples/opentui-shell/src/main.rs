@@ -14,9 +14,9 @@ mod runtime_chat;
 
 use opentui::prelude::*;
 use std::cell::Cell;
-use std::rc::Rc;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 const COMPACT_MAX_ROWS: u16 = 20;
 const OUTER_HORIZONTAL: u16 = 2;
@@ -35,6 +35,7 @@ struct Shell {
     composer: View,
     slash_slot: View,
     slash_rows: Rc<Cell<u16>>,
+    slash_geometry: Rc<Cell<Option<(u16, u16, u16, u16)>>>,
     footer: Text,
 }
 
@@ -54,6 +55,8 @@ impl Shell {
         let (composer, prompt, draft) = mount_composer(app);
         let slash_slot = View::new(app)
             .column()
+            .absolute()
+            .z_index(2000)
             .bg(app.theme().surface)
             .min_height(0)
             .shrink(0.0)
@@ -83,6 +86,7 @@ impl Shell {
             composer,
             slash_slot,
             slash_rows: Rc::new(Cell::new(0)),
+            slash_geometry: Rc::new(Cell::new(None)),
             footer,
         };
         let (cols, rows) = app.size();
@@ -94,7 +98,35 @@ impl Shell {
     #[cfg(feature = "runtime-host")]
     fn set_slash_rows(&self, app: &App, rows: u16) {
         self.slash_rows.set(rows);
-        self.resize(app.size().0, app.size().1);
+        self.layout_slash();
+        if rows > 0 {
+            let shell = self.clone();
+            app.defer(move |_cx| shell.layout_slash());
+        }
+    }
+
+    fn layout_slash(&self) {
+        let anchor = self.composer.rect();
+        let parent = self.root.rect();
+        let left = (anchor.x - parent.x).max(0.0) as u16;
+        let bottom = (anchor.y - parent.y).max(0.0) as u16;
+        let width = anchor.width.max(0.0) as u16;
+        let height = self.slash_rows.get().min(10).min(bottom);
+        let geometry = (height > 0 && width > 0)
+            .then_some((left, bottom.saturating_sub(height), width, height));
+        if self.slash_geometry.replace(geometry) == geometry {
+            return;
+        }
+        if let Some((left, top, width, height)) = geometry {
+            self.slash_slot
+                .position(Edge::Left, left)
+                .position(Edge::Top, top)
+                .width(width)
+                .height(height)
+                .visible(true);
+        } else {
+            self.slash_slot.visible(false);
+        }
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -129,13 +161,6 @@ impl Shell {
             + gap * 2
             + u16::from(self.status.widget().is_visible());
         let available = rows.saturating_sub(reserved);
-        let slash_rows = self
-            .slash_rows
-            .get()
-            .min(available.saturating_sub(2))
-            .min(rows / 2);
-        self.slash_slot.height(slash_rows).visible(slash_rows > 0);
-        let available = available.saturating_sub(slash_rows);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
         self.draft
