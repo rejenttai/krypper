@@ -108,3 +108,19 @@ Connection bindings from the catalog branch, manual rename fencing, cancellation
 of pending metadata jobs, provider-specific structured-output support, live
 provider tests, and exact-head verification remain outstanding. There is no
 extra runtime dependency or hard-coded provider/model preference.
+
+## Review corrections: retained-host recovery and replay budget
+
+A retained read-only invocation that fails after admission finalizes only its
+own incomplete Core task and turns, then saves the quiescent state. Already
+terminal outcomes and recorded activity remain unchanged; no action is
+replayed. Failure before admission does not mutate an existing unfinished
+task. Recovery errors are distinguished from the original execution failure.
+
+The first message is now checked against the estimated replay budget before
+admission, including JSON encoding and reserve for a later reply. If a
+provider returns a protected exchange that exceeds the budget, the full
+saved history remains intact and the host reports that a larger-context
+model is needed. This is a conservative recovery path, not semantic
+compaction. Focused tests cover rejection, larger-budget recovery and
+resuming after a failed admission.

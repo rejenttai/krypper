@@ -324,6 +324,7 @@ pub fn run_chat_session_message_events(
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     validate_model_goal(goal)?;
     let first_submission = !chat.has_first_submission();
+    let previous_count = chat.session().list_tasks().len();
     let context = super::chat_context::prepare(chat.session(), route, goal)?;
     let args = session_turn_arguments(route, goal);
     let mut sink = FrontendFrameSink::new(deliver);
@@ -338,8 +339,24 @@ pub fn run_chat_session_message_events(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
     );
-    let turn = complete_frontend_result(execution, answer.into_inner())?;
-    let save_error = chat.save().err();
+    let turn = match complete_frontend_result(execution, answer.into_inner()) {
+        Ok(turn) => turn,
+        Err(cause) => {
+            if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission) {
+                return Err(io::Error::new(
+                    cause.kind(),
+                    format!("{cause}; chat recovery failed: {}", recovery.kind()),
+                ));
+            }
+            return Err(cause);
+        }
+    };
+    let save_error = if turn.exit_code != 0 {
+        chat.finalize_failed_submission(previous_count, first_submission)
+            .err()
+    } else {
+        chat.save().err()
+    };
     let (title_job, title_error) = if first_submission
         && chat.has_first_submission()
         && save_error.is_none()

@@ -82,6 +82,13 @@ pub(super) fn prepare(
 
 fn project(exchanges: &[String], goal: &str, budget: usize) -> io::Result<(String, usize)> {
     if exchanges.is_empty() {
+        // Reserve at least half the history budget for the first reply,
+        // future user message and framing. Measure JSON, not raw input bytes.
+        // A provider may still return an oversized answer; retain it intact
+        // and require a larger-context route until summary compaction exists.
+        if json!(goal).to_string().len().saturating_add(256) > budget / 2 {
+            return Err(context_too_large());
+        }
         return Ok((goal.to_owned(), 0));
     }
 
@@ -132,13 +139,25 @@ fn project(exchanges: &[String], goal: &str, budget: usize) -> io::Result<(Strin
 fn context_too_large() -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        "chat context exceeds the estimated budget; semantic compaction is not available",
+        "chat exceeds the estimated context budget; select a model with a larger budget. Original history is retained",
     )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_message_reserves_replay_space_and_larger_route_allows_recovery() {
+        let goal = "x".repeat(4096);
+        assert!(project(&[], &goal, 4096).is_err());
+        assert!(project(&[], "short first message", 4096).is_ok());
+        let history = [json!({"user": "hello", "assistant": goal}).to_string()];
+        assert!(project(&history, "continue", 4096).is_err());
+        let (prompt, omitted) = project(&history, "continue", 16384).unwrap();
+        assert_eq!(omitted, 0);
+        assert!(prompt.contains(&"x".repeat(4096)));
+    }
 
     #[test]
     fn ordinary_messages_replay_prior_exchanges() {

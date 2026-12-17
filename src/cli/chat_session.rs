@@ -156,6 +156,60 @@ impl ChatSession {
         Ok((task_id, turn_id))
     }
 
+    // The read-only retained runner is synchronous. Recover only the task
+    // admitted by that invocation, not earlier unfinished work. Keep any
+    // recorded terminal outcomes and activity; never retry an action.
+    #[cfg(feature = "tui")]
+    pub(super) fn finalize_failed_submission(
+        &mut self,
+        previous_count: usize,
+        first_submission: bool,
+    ) -> io::Result<()> {
+        let tasks = self.session.list_tasks();
+        let newly_admitted = tasks.len() == previous_count.saturating_add(1)
+            || (first_submission
+                && tasks.len() == previous_count
+                && tasks.len() == 1
+                && tasks[0].state() != TaskState::Pending);
+        if !newly_admitted {
+            return Ok(());
+        }
+        let task = tasks
+            .last()
+            .ok_or_else(|| io::Error::other("missing chat task"))?;
+        let task_id = task.id();
+        let active_turns: Vec<_> = task
+            .turns()
+            .iter()
+            .filter(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+            .map(|turn| (turn.id(), turn.state()))
+            .collect();
+        let task = self
+            .session
+            .get_task_mut(task_id)
+            .ok_or_else(|| io::Error::other("missing chat task"))?;
+        if task.state() == TaskState::Pending {
+            task.cancel().map_err(io::Error::other)?;
+        } else if task.state() == TaskState::Running {
+            for (turn_id, state) in active_turns {
+                if state == TurnState::Running {
+                    task.complete_turn(
+                        turn_id,
+                        crate::task_lifecycle::TurnOutcome::Failure {
+                            detail: "Chat host stopped before turn completion".into(),
+                        },
+                    )
+                    .map_err(io::Error::other)?;
+                } else {
+                    task.transition_turn(turn_id, TurnState::Cancelled)
+                        .map_err(io::Error::other)?;
+                }
+            }
+            task.transition(TaskState::Failed).map_err(io::Error::other)?;
+        }
+        self.save()
+    }
+
     fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
         let mut session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
         session.create_task(NEW_CHAT);
@@ -401,6 +455,31 @@ mod tests {
             .sessions
             .iter()
             .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn failed_admission_recovers_without_replaying_or_touching_other_work() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("Read a file").unwrap();
+        chat.finalize_failed_submission(1, false).unwrap();
+        assert_eq!(
+            chat.session().get_task(task).unwrap().state(),
+            TaskState::Running
+        );
+        chat.finalize_failed_submission(1, true).unwrap();
+        let failed = chat.session().get_task(task).unwrap();
+        assert_eq!(failed.state(), TaskState::Failed);
+        assert_eq!(failed.get_turn(turn).unwrap().state(), TurnState::Failed);
+        drop(chat);
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        let (next, _) = chat.begin_submission("Try another read").unwrap();
+        assert_ne!(next, task);
+        assert_eq!(chat.thread_id(), id);
     }
 
     #[test]
