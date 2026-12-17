@@ -280,35 +280,35 @@ pub(super) fn run_task_turns(
                             }
                             let decision_goal =
                                 conversation_goal.as_deref().unwrap_or(decision_goal);
-                            let semantic = if let (
-                                Some(context),
-                                TaskDecisionSource::Single { source, .. },
-                            ) = (active_context.as_mut(), &mut *decision_source)
-                            {
-                                match context.prepare_with_model(
-                                    decision_goal,
-                                    observations,
-                                    source,
-                                    cancellation,
-                                ) {
-                                    Ok((projection, generated)) => {
-                                        semantic_compacted |= generated;
-                                        projection
-                                    }
-                                    Err(_) => {
-                                        let action = if task_cancellation_requested(cancellation) {
-                                            WorkspaceAction::Cancel
-                                        } else {
-                                            crate::brain::action_from_error(
+                            let semantic =
+                                if let (Some(context), TaskDecisionSource::Single { source, .. }) =
+                                    (active_context.as_mut(), &mut *decision_source)
+                                {
+                                    match context.prepare_with_model(
+                                        decision_goal,
+                                        observations,
+                                        source,
+                                        cancellation,
+                                    ) {
+                                        Ok((projection, generated)) => {
+                                            semantic_compacted |= generated;
+                                            projection
+                                        }
+                                        Err(_) => {
+                                            let action =
+                                                if task_cancellation_requested(cancellation) {
+                                                    WorkspaceAction::Cancel
+                                                } else {
+                                                    crate::brain::action_from_error(
                                                 crate::brain::ModelError::ObservationsTooLarge,
                                             )
-                                        };
-                                        return selection_without_id(action);
+                                                };
+                                            return selection_without_id(action);
+                                        }
                                     }
-                                }
-                            } else {
-                                None
-                            };
+                                } else {
+                                    None
+                                };
                             let (decision_goal, model_observations) = semantic
                                 .as_ref()
                                 .map_or((decision_goal, observations), |(goal, covered)| {
@@ -416,11 +416,9 @@ pub(super) fn run_task_turns(
                                     decision: decisions as u64,
                                     phase: TaskPhase::ContextCompacted,
                                 };
-                                if let Err(cause) = write_stream_event(
-                                    writers,
-                                    &mut stream_event_sequence,
-                                    event,
-                                ) {
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
                                     usage_stream_damaged = true;
                                     usage_delivery_error.get_or_insert(cause);
                                 }
