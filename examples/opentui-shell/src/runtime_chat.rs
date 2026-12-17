@@ -15,9 +15,7 @@ use rejentt::cli::{
     LocalReadWorkspace, TuiMessageTurn,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
-use rejentt::streaming::{
-    StreamEnvelope, StreamEvent, TaskActivityKind, TaskInvocationOutcome, TaskPhase,
-};
+use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
@@ -60,7 +58,6 @@ struct Running {
     rx: Receiver<Update>,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
-    activity: Text,
     prompt: View,
     prompt_time: Option<Text>,
     submitted: Option<String>,
@@ -75,8 +72,6 @@ struct Projection {
     last_decision: Option<u64>,
     progress: Option<(u64, u8)>,
     usage: Option<String>,
-    activity_count: u64,
-    last_activity: &'static str,
 }
 
 impl Projection {
@@ -117,11 +112,9 @@ impl Projection {
                 self.progress = Some(next);
                 true
             }
-            StreamEvent::TaskActivityRecorded { task_id, kind, .. }
+            StreamEvent::TaskActivityRecorded { task_id, .. }
                 if self.task.as_ref() == Some(task_id) =>
             {
-                self.activity_count = self.activity_count.saturating_add(1);
-                self.last_activity = activity_label(kind.clone());
                 true
             }
             StreamEvent::TaskOutcome {
@@ -177,17 +170,6 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
             "cancel" => "Cancellation selected",
             _ => "Checking action",
         },
-    }
-}
-
-fn activity_label(kind: TaskActivityKind) -> &'static str {
-    match kind {
-        TaskActivityKind::FileRead | TaskActivityKind::FileRangeRead => "File read",
-        TaskActivityKind::DirectoryListed => "Directory listed",
-        TaskActivityKind::TextSearched | TaskActivityKind::TreeTextSearched => "Text search",
-        TaskActivityKind::ActionFailed => "Action failed",
-        TaskActivityKind::BudgetExhausted => "Action budget exhausted",
-        _ => "Activity recorded",
     }
 }
 
@@ -509,21 +491,12 @@ impl Chat {
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
-        let activity = Text::new(app, "")
-            .fg(app.theme().muted)
-            .height(1)
-            .truncate(true)
-            .shrink(0.0)
-            .visible(false);
-        crate::transcript_layout::align_message(app, &activity);
-        chat.shell.transcript.add(&activity);
         chat.shell.draft.set_text("");
         chat.shell.footer.set_text("Starting task…");
         chat.running = Some(Running {
             rx,
             cancellation,
             worker,
-            activity,
             prompt,
             prompt_time: time,
             submitted: Some(goal),
@@ -571,16 +544,9 @@ impl Chat {
                                 self.shell.status.update(app, phase_label(&phase), true);
                             }
                         }
-                        StreamEvent::TaskActivityRecorded { .. } => {
-                            running
-                                .activity
-                                .set_text(format!(
-                                    "• {} activities · {}",
-                                    running.projection.activity_count,
-                                    running.projection.last_activity
-                                ))
-                                .visible(true);
-                        }
+                        // The history event remains authoritative, but only
+                        // phase/outcome signals drive live presentation.
+                        StreamEvent::TaskActivityRecorded { .. } => {}
                         StreamEvent::TaskOutcome { .. } => {
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
@@ -650,7 +616,10 @@ impl Chat {
                     }) {
                         let time = self.shell.message_clock.capture(app);
                         let mut message = AssistantMessage::mount_timed(
-                            app, &self.shell.transcript, MAX_REPLY_BYTES, time.as_ref(),
+                            app,
+                            &self.shell.transcript,
+                            MAX_REPLY_BYTES,
+                            time.as_ref(),
                         );
                         label = if message.complete(&reply.text).is_ok() {
                             if reply.truncated {
@@ -674,7 +643,6 @@ impl Chat {
         if rejected_before_start {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
-                running.activity.detach();
                 if let Some(time) = running.prompt_time {
                     time.detach();
                 }
@@ -818,7 +786,6 @@ mod tests {
             rx,
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
-            activity: Text::new(app, ""),
             prompt: crate::RejenttDark::submitted_prompt(app, "", None),
             prompt_time: None,
             submitted: None,
@@ -919,7 +886,11 @@ mod tests {
             );
             let chat = chat.borrow();
             let echo = chat.last_unstarted_prompt.as_ref().unwrap();
-            assert_eq!(echo.children().len(), 1, "unadmitted draft echo has no time");
+            assert_eq!(
+                echo.children().len(),
+                1,
+                "unadmitted draft echo has no time"
+            );
         }
     }
 
@@ -1097,6 +1068,71 @@ mod tests {
         assert!(!app.text().contains("Switch model"));
         chat.borrow_mut().finish(&app, None);
         assert!(app.text().contains("Switch model"));
+    }
+
+    #[test]
+    fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(StreamEnvelope {
+                version: 1,
+                sequence,
+                event,
+            }))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskPhaseChanged {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                decision: 1,
+                phase: TaskPhase::ContextCompacted,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::Completed,
+                tool_call_id: None,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        let frame = app.render().text();
+        assert!(frame.contains("Observation context compacted"), "{frame}");
+        assert!(!frame.contains("activities") && !frame.contains("Activity recorded"));
+        chat.cancel(&app);
+        assert!(app.render().text().contains("Cancelling"));
+        send(
+            4,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Cancelled,
+            },
+        );
+        chat.drain(&app);
+        assert!(!app.render().text().contains("Cancelling"));
+        drop(tx);
+        chat.drain(&app);
+        assert!(chat.running.is_none());
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
     }
 
     #[test]
