@@ -531,17 +531,23 @@ where
         }
     }
 
-    if let Some(cause) = usage_delivery_error {
-        // Report the actual task state or saved pause before surfacing the
-        // optional usage stream's delivery error.
-        return Err(cause);
-    }
-
-    Ok(if succeeded || paused_checkpoint.is_some() {
+    let exit_code = if succeeded || paused_checkpoint.is_some() {
         0
     } else if cancelled {
         130
     } else {
         1
-    })
+    };
+    if let Some(cause) = usage_delivery_error {
+        // The task has already finished or saved its pause. Preserve its
+        // outcome for the opt-in frontend; do not hide legacy CLI I/O errors.
+        if host.frontend_usage {
+            return Err(io::Error::new(
+                cause.kind(),
+                super::FrontendDeliveryFailure { exit_code, cause },
+            ));
+        }
+        return Err(cause);
+    }
+    Ok(exit_code)
 }

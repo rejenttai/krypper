@@ -232,6 +232,9 @@ pub struct TuiFinalMessage {
 pub struct TuiMessageTurn {
     pub exit_code: i32,
     pub final_message: Option<TuiFinalMessage>,
+    /// An incomplete presentation stream does not invalidate this host result.
+    /// Never replay task effects to recover an undelivered notification.
+    pub event_delivery_error: Option<io::Error>,
 }
 
 /// Run one normal composer submission with an explicit session route and
@@ -256,6 +259,9 @@ pub fn run_tui_session_turn(
 /// final answer identity for a renderer to reconcile with the actual turn.
 /// The JSONL sink stays metadata-only, with final usage when supported.
 /// No raw provider deltas are forwarded. Unsupported usage remains unknown.
+/// This explicitly opted-in stream includes phase events: consumers must use
+/// the matching frontend contract, not forward it to older version-1 readers.
+/// The legacy session API retains its original event vocabulary.
 pub fn run_tui_session_message_turn(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -367,7 +373,7 @@ fn run_session_message_turn(
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
-    let exit_code = super::task::run_pinned_frontend_task(
+    let execution = super::task::run_pinned_frontend_task(
         &args,
         events,
         session,
@@ -376,10 +382,23 @@ fn run_session_message_turn(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         report_usage,
-    )?;
+    );
+    let (exit_code, event_delivery_error) = match execution {
+        Ok(code) => (code, None),
+        Err(cause) => {
+            let Some(failure) = cause
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<super::task::FrontendDeliveryFailure>())
+            else {
+                return Err(cause);
+            };
+            (failure.exit_code, Some(cause))
+        }
+    };
     Ok(TuiMessageTurn {
         exit_code,
         final_message: answer.into_inner(),
+        event_delivery_error,
     })
 }
 
