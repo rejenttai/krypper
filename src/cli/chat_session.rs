@@ -32,8 +32,6 @@ pub struct ChatSessionList {
 pub struct ChatSession {
     session: TaskSession,
     path: PathBuf,
-    #[cfg(feature = "tui")]
-    workspace: PathBuf,
     // One writer for the entire open/resume lifetime; never share a live chat
     // across independent host processes.
     _lock: CredentialFileLock,
@@ -241,8 +239,6 @@ impl ChatSession {
         let chat = Self {
             session,
             path,
-            #[cfg(feature = "tui")]
-            workspace: workspace.to_owned(),
             _lock: lock,
         };
         chat.save()?;
@@ -256,8 +252,6 @@ impl ChatSession {
         Ok(Self {
             session,
             path,
-            #[cfg(feature = "tui")]
-            workspace: workspace.to_owned(),
             _lock: lock,
         })
     }
@@ -292,15 +286,14 @@ impl ChatSession {
     }
 
     #[cfg(feature = "tui")]
-    pub(super) fn before_admission(&self) -> io::Result<TaskSession> {
-        let bytes = self.session.export_checkpoint().map_err(io::Error::other)?;
-        TaskSession::restore_checkpoint_in_workspace(&bytes, &self.workspace)
+    pub(super) fn restore_unadmitted(
+        &mut self,
+        previous_count: usize,
+        first_submission: bool,
+    ) -> io::Result<()> {
+        self.session
+            .rollback_unadmitted_chat(previous_count, first_submission, NEW_CHAT)
             .map_err(io::Error::other)
-    }
-
-    #[cfg(feature = "tui")]
-    pub(super) fn restore_unadmitted(&mut self, before: TaskSession) {
-        self.session = before;
     }
 
     fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
@@ -652,6 +645,47 @@ mod tests {
             chat.session().list_tasks()[0].description(),
             "Original history"
         );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn rejected_follow_up_preserves_live_history_even_above_checkpoint_limit() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let (task_id, turn_id) = chat.begin_submission("First").unwrap();
+        chat.session_mut()
+            .complete_turn(
+                task_id,
+                turn_id,
+                TurnOutcome::Success {
+                    result: "x".repeat(MAX_TASK_SESSION_CHECKPOINT_BYTES),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        assert!(chat.save().is_err());
+        let epoch = chat.session().history_epoch();
+        let (rejected, _) = chat.begin_submission("Refused follow-up").unwrap();
+        chat.restore_unadmitted(1, false).unwrap();
+        assert_eq!(chat.session().history_epoch(), epoch);
+        assert!(chat.session().get_task(rejected).is_none());
+        assert_eq!(chat.session().list_tasks()[0].id(), task_id);
+        assert!(matches!(
+            chat.session()
+                .get_task(task_id)
+                .unwrap()
+                .get_turn(turn_id)
+                .unwrap()
+                .outcome(),
+            Some(TurnOutcome::Success { result }) if result.len() == MAX_TASK_SESSION_CHECKPOINT_BYTES
+        ));
+        assert!(chat.begin_submission("Continue").is_ok());
     }
 
     #[cfg(feature = "tui")]

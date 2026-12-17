@@ -327,7 +327,6 @@ pub fn run_chat_session_message_events(
     let previous_count = chat.session().list_tasks().len();
     let context = super::chat_context::prepare(chat.session(), route, goal)?;
     let args = session_turn_arguments(route, goal);
-    let before_admission = chat.before_admission()?;
     let admitted = std::cell::Cell::new(false);
     let prepared = std::cell::RefCell::new(None);
     let title = std::cell::RefCell::new(None);
@@ -373,8 +372,8 @@ pub fn run_chat_session_message_events(
     );
     if !admitted.get() {
         // No decision or title request can run before the initial delivery
-        // succeeds. Restore the retained draft-independent Core state.
-        chat.restore_unadmitted(before_admission);
+        // succeeds. Roll back only the new, unexecuted task.
+        chat.restore_unadmitted(previous_count, first_submission)?;
     }
     let turn = match complete_frontend_result(execution, answer.into_inner()) {
         Ok(turn) => turn,

@@ -77,8 +77,9 @@ not exact provider token accounting.
 
 When necessary it keeps the first exchange and newest contiguous suffix and
 reports the number omitted from model input. No persisted history is removed.
-It rejects input that cannot retain the protected exchanges. This is bounded
-history projection, not semantic summary compaction: preservation of all
+Oversized protected exchanges use explicitly marked excerpts within the same
+budget; complete source history remains unchanged. This is bounded history
+projection, not semantic summary compaction: preservation of all
 important middle-turn information, provider-native role messages, and
 measured token-aware compaction still require integration.
 
@@ -122,10 +123,18 @@ task. Recovery errors are distinguished from the original execution failure.
 The first message is now checked against the estimated replay budget before
 admission, including JSON encoding and reserve for a later reply. If a
 provider returns a protected exchange that exceeds the budget, the full
-saved history remains intact and the host reports that a larger-context
-model is needed. This is a conservative recovery path, not semantic
-compaction. Focused tests cover rejection, larger-budget recovery and
-resuming after a failed admission.
+history remains intact and the projector can continue with explicitly
+incomplete excerpts. A current message that itself cannot fit is rejected.
+This is a conservative recovery path, not semantic compaction. Focused
+tests cover rejection, bounded replay and resuming after a failed admission.
+
+A refused initial event now rolls back only the newly admitted, unexecuted
+task in memory. It neither restores a checkpoint nor reopens workspace
+descriptors for earlier tasks, and preserves the live history epoch. The
+1 MiB durable checkpoint limit still applies, with a distinct save error;
+it no longer prevents a later live submission solely for rollback. Durable
+history beyond that limit still needs storage integration. Connection
+continuity remains enforced, including model-specific router bindings.
 
 ## Admission-bound title requests
 
