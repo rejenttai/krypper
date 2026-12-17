@@ -232,6 +232,8 @@ struct RowWidgets {
     marker: Text,
     label: Text,
     detail: Text,
+    label_is_key: bool,
+    detail_is_key: bool,
 }
 
 type Activation = Rc<dyn Fn(&App)>;
@@ -318,10 +320,12 @@ impl Browser {
                 .fg(crate::RejenttDark::SECONDARY)
                 .max_width(Length::percent(45.0))
                 .truncate(true);
-            if command && row.label.starts_with('/') {
+            let label_is_key = command && row.label.starts_with('/');
+            let detail_is_key = command && row.description.starts_with('/');
+            if label_is_key {
                 label.bold();
             }
-            if command && row.description.starts_with('/') {
+            if detail_is_key {
                 detail.bold();
             }
             let item = View::new(app)
@@ -380,6 +384,8 @@ impl Browser {
                 marker,
                 label,
                 detail,
+                label_is_key,
+                detail_is_key,
             });
             line += 1;
         }
@@ -419,10 +425,18 @@ impl Browser {
                 .set_text(if active { "▏" } else { " " })
                 .fg(theme.accent)
                 .bg(background);
-            item.label.fg(foreground).bg(background);
+            item.label
+                .fg(if !active && item.label_is_key {
+                    crate::RejenttDark::SHORTCUT_KEY
+                } else {
+                    foreground
+                })
+                .bg(background);
             item.detail
                 .fg(if active {
                     foreground
+                } else if item.detail_is_key {
+                    crate::RejenttDark::SHORTCUT_KEY
                 } else {
                     crate::RejenttDark::SECONDARY
                 })
@@ -694,7 +708,7 @@ impl ProviderMenu {
             .focused_colors(theme.foreground, theme.surface)
             .placeholder_color(crate::RejenttDark::SECONDARY);
         let escape = Text::new(app, "esc")
-            .fg(crate::RejenttDark::SECONDARY)
+            .fg(crate::RejenttDark::SHORTCUT_KEY)
             .bold()
             .width(3)
             .shrink(0.0);

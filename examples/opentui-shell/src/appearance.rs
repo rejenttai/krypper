@@ -5,7 +5,8 @@ use opentui::prelude::*;
 pub(super) struct RejenttDark;
 
 impl RejenttDark {
-    pub(super) const SECONDARY: Color = Color::hex(0x8c8c8c);
+    pub(super) const SHORTCUT_KEY: Color = Color::hex(0xc8c8c8);
+    pub(super) const SECONDARY: Color = Color::hex(0x6c6c6c);
     pub(super) const COMPOSER_BORDER: Color = Color::hex(0x404048);
     pub(super) const COMPOSER_FOCUSED_BORDER: Color = Color::hex(0x505058);
 
@@ -21,7 +22,7 @@ impl RejenttDark {
     ) -> Vec<Span<'static>> {
         vec![
             Span::raw(prefix.into()),
-            Span::styled(key, Style::new().fg(Self::theme().foreground).bold()),
+            Span::styled(key, Style::new().fg(Self::SHORTCUT_KEY).bold()),
             Span::styled(description, Style::new().fg(Self::SECONDARY)),
         ]
     }
@@ -104,7 +105,7 @@ mod tests {
         let key = frame.cell(0, 0).unwrap();
         let description = frame.cell(7, 0).unwrap();
         assert_eq!(key.symbol, "C");
-        assert_eq!(key.fg, app.theme().foreground);
+        assert_eq!(key.fg, RejenttDark::SHORTCUT_KEY);
         assert!(key.attributes.contains(Attributes::BOLD));
         assert_eq!(description.symbol, "c");
         assert_eq!(description.fg, RejenttDark::SECONDARY);
