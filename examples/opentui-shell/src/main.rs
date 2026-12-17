@@ -51,10 +51,6 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode_label: Text,
     #[cfg(feature = "runtime-host")]
-    reasoning: Rc<Cell<Option<&'static str>>>,
-    #[cfg(feature = "runtime-host")]
-    reasoning_room: Rc<Cell<bool>>,
-    #[cfg(feature = "runtime-host")]
     mode_room: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
     slash_slot: View,
@@ -149,10 +145,6 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             work_mode_label,
             #[cfg(feature = "runtime-host")]
-            reasoning: Rc::new(Cell::new(None)),
-            #[cfg(feature = "runtime-host")]
-            reasoning_room: Rc::new(Cell::new(false)),
-            #[cfg(feature = "runtime-host")]
             mode_room: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
             slash_slot,
@@ -225,20 +217,9 @@ impl Shell {
     }
 
     #[cfg(feature = "runtime-host")]
-    fn set_reasoning(&self, label: Option<&'static str>) {
-        self.reasoning.set(label);
-        self.layout_work_mode();
-    }
-
-    #[cfg(feature = "runtime-host")]
     fn layout_work_mode(&self) {
         let mode = self.work_mode.get().filter(|_| self.mode_room.get());
-        let reasoning = self.reasoning.get().filter(|_| self.reasoning_room.get());
-        let title = match (mode, reasoning) {
-            (Some(mode), Some(reasoning)) => format!(" {mode} · {reasoning} "),
-            (Some(mode), None) => format!(" {mode} "),
-            (None, _) => String::new(),
-        };
+        let title = mode.map_or_else(String::new, |mode| format!(" {mode} "));
         if !title.is_empty() && self.work_mode_label.text() != title {
             // The label vocabulary is ASCII plus the single-cell middle dot.
             self.work_mode_label.width(title.chars().count() as u16);
@@ -276,7 +257,6 @@ impl Shell {
         #[cfg(feature = "runtime-host")]
         {
             self.mode_room.set(border && cols >= 11);
-            self.reasoning_room.set(border && cols >= 25);
             // Horizontal padding and the corner stay outside the label. Its
             // bottom offset tracks the fixed footer, not the draft height.
             self.work_mode_label
@@ -558,30 +538,6 @@ mod tests {
         assert_eq!(shell.draft.text(), "Keep this draft");
         shell.set_work_mode(None);
         assert!(!app.render().row(row).contains("Plan"));
-    }
-
-    #[cfg(feature = "runtime-host")]
-    #[test]
-    fn reasoning_suffix_hides_before_the_mode_on_narrow_terminals() {
-        let app = TestApp::new(80, 24);
-        let shell = Shell::mount(&app, Path::new("/workspace"), None);
-        let bottom = || {
-            let frame = app.render();
-            let area = shell.composer.rect();
-            frame.row((area.screen_y + f64::from(area.height) - 1.0) as u32)
-        };
-        shell.set_work_mode(Some("Build"));
-        shell.set_reasoning(Some("Thinking"));
-        assert!(bottom().contains("Build · Thinking"));
-        app.resize(21, 16);
-        shell.resize(21, 16);
-        assert!(bottom().contains("Build"));
-        assert!(!bottom().contains("Thinking"));
-        app.resize(80, 24);
-        shell.resize(80, 24);
-        assert!(bottom().contains("Build · Thinking"));
-        shell.set_reasoning(None);
-        assert!(!bottom().contains("Thinking"));
     }
 
     #[test]

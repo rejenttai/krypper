@@ -279,6 +279,7 @@ pub(crate) struct Chat {
     follow_up: FollowUpBehavior,
     mode: TuiWorkModeState,
     reasoning: TuiReasoningState,
+    shown_reasoning: Option<TuiReasoning>,
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
@@ -301,6 +302,7 @@ impl Chat {
             follow_up: FollowUpBehavior::default(),
             mode: TuiWorkModeState::new(),
             reasoning: TuiReasoningState::default(),
+            shown_reasoning: None,
             reasoning_pending: None,
             weak_self: Weak::new(),
             approval: None,
@@ -495,7 +497,7 @@ impl Chat {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
                         self.reasoning.clear();
-                        self.shell.set_reasoning(None);
+                        self.shown_reasoning = None;
                     }
                     self.host.route = Some(route);
                     self.shell.set_tokens(None);
@@ -569,21 +571,37 @@ impl Chat {
     }
 
     fn idle_footer(&self) {
-        let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · ".to_owned(),
-            |route| {
+        let mut footer = Vec::new();
+        if let Some(route) = &self.host.route {
+            footer.push(Span::raw(format!(
+                "{} · {} · ",
+                safe_text(&route.provider),
+                safe_text(&route.model),
+            )));
+            if let Some(reasoning) = self.shown_reasoning {
+                footer.push(Span::styled(
+                    reasoning.label(),
+                    Style::new().fg(crate::RejenttDark::WORK_MODE_LABEL).bold(),
+                ));
+                footer.push(Span::raw(" · "));
+            }
+            footer.extend(crate::RejenttDark::shortcut(
                 format!(
-                    "{} · {} · {} · {} · ",
-                    safe_text(&route.provider),
-                    safe_text(&route.model),
+                    "{} · {} · ",
                     self.mode.build_approval().label(),
                     self.mode.snapshot().effective_sandbox().label(),
-                )
-            },
-        );
-        self.shell
-            .footer
-            .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
+                ),
+                "Ctrl+P",
+                " commands",
+            ));
+        } else {
+            footer.extend(crate::RejenttDark::shortcut(
+                "Manual model required · ",
+                "Ctrl+P",
+                " commands",
+            ));
+        }
+        self.shell.footer.set_text(footer);
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -672,14 +690,16 @@ impl Chat {
                         .any(|choice| *choice != TuiReasoning::Default)
                 {
                     self.reasoning.clear();
-                    self.shell.set_reasoning(None);
+                    self.shown_reasoning = None;
+                    self.idle_footer();
                 }
                 self.menu
                     .show_reasoning(app, options, self.reasoning.selected(&pending.route));
             }
             Some(ReasoningReply::Selected(Ok((reasoning, confirmed)))) => {
                 self.reasoning = reasoning;
-                self.shell.set_reasoning(Some(confirmed.label()));
+                self.shown_reasoning = Some(confirmed);
+                self.idle_footer();
                 self.close_menu(app);
             }
             _ => self
@@ -1592,7 +1612,7 @@ mod tests {
             model: "qwen3:0.6b".into(),
         });
         chat.shell.set_work_mode(Some("Build"));
-        chat.shell.set_reasoning(Some("Thinking"));
+        chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
         for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
             chat.mode.select_build_approval(choice, true).unwrap();
@@ -1600,11 +1620,13 @@ mod tests {
             assert_eq!(
                 chat.shell.footer.text(),
                 format!(
-                    "ollama · qwen3:0.6b · {} · Workspace · Ctrl+P commands",
+                    "ollama · qwen3:0.6b · Thinking · {} · Workspace · Ctrl+P commands",
                     choice.label()
                 )
             );
-            assert!(app.render().text().contains("Build · Thinking"));
+            let frame = app.render();
+            assert!(!frame.text().contains("Build · Thinking"));
+            assert!(frame.text().contains("qwen3:0.6b · Thinking"));
         }
         chat.mode.select_build_sandbox(TuiSandboxScope::ReadOnly);
         chat.idle_footer();
