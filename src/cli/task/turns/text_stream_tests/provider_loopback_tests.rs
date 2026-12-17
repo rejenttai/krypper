@@ -1349,7 +1349,6 @@ impl Write for FrontendTranscript {
     }
 }
 
-
 #[test]
 fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() {
     // Exercise the actual native opt-in without mutating parallel tests' environment.
@@ -1517,14 +1516,18 @@ fn frontend_compatible_answer_precedes_terminal_event_without_reasoning_leakage(
                 format!("data: {value}\n\n")
             };
             let before = chunk(json!({"reasoning_content":"fixture-private-reasoning"}))
-                + &chunk(json!({"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"complete_task","arguments":r#"{"result":"สวัสดี"#}}]}));
-            let mut terminal = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                + &chunk(
+                    json!({"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"complete_task","arguments":r#"{"result":"สวัสดี"#}}]}),
+                );
+            let mut terminal =
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
             if provider == OpenAiCompatibleProvider::DeepSeek {
                 terminal["usage"] =
                     json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10});
             }
-            let after = chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":r#"\nworld"}"#}}]}))
-                + &format!("data: {terminal}\n\ndata: [DONE]\n\n");
+            let after =
+                chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":r#"\nworld"}"#}}]}))
+                    + &format!("data: {terminal}\n\ndata: [DONE]\n\n");
             write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len() + after.len()).unwrap();
             seen.recv_timeout(WAIT)
                 .expect("first answer fragment delivered before terminal marker");
@@ -1537,7 +1540,8 @@ fn frontend_compatible_answer_precedes_terminal_event_without_reasoning_leakage(
             1,
             endpoint,
         );
-        let source = ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, source);
+        let source =
+            ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, source);
         let mut output = FrontendTranscript {
             bytes: Vec::new(),
             observed: Some(observed),
