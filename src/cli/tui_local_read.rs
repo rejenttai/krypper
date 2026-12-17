@@ -584,6 +584,7 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn native_session_rejects_known_audio_only_model_before_worker_binding() {
         let root = crate::test_support::TempDir::with_prefix("rejentt-tui-audio-only-");

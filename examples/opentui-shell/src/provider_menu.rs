@@ -67,6 +67,13 @@ fn list_geometry(
     }
 }
 
+fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> DialogGeometry {
+    let content_rows = browser.items.last().map_or(1, |item| {
+        u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
+    });
+    list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible())
+}
+
 fn layout_browse(
     panel: &View,
     heading: &Text,
@@ -75,10 +82,7 @@ fn layout_browse(
     cols: u16,
     rows: u16,
 ) {
-    let content_rows = browser.items.last().map_or(1, |item| {
-        u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
-    });
-    let geometry = list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible());
+    let geometry = browse_geometry(heading, browser, cols, rows);
     panel
         .position(Edge::Left, geometry.left)
         .position(Edge::Top, geometry.top)
@@ -1085,8 +1089,13 @@ impl ProviderMenu {
         self.show_rows(app, "Select model · Enter to choose · Esc close", rows);
     }
 
+    fn browse_has_row_space(&self, app: &App) -> bool {
+        let (cols, rows) = app.size();
+        cols > 0 && browse_geometry(&self.heading, &self.browser.borrow(), cols, rows).list_rows > 0
+    }
+
     pub(crate) fn move_selection(&self, app: &App, down: bool) {
-        if matches!(self.page, Page::Browse) {
+        if matches!(self.page, Page::Browse) && self.browse_has_row_space(app) {
             move_browser_selection(&self.browser, app, &self.list, down);
         }
     }
@@ -1096,6 +1105,9 @@ impl ProviderMenu {
     pub(crate) fn cycle_choice(&self, app: &App, forward: bool) -> bool {
         if !self.follow_up_submenu {
             return false;
+        }
+        if !self.browse_has_row_space(app) {
+            return true;
         }
         let mut browser = self.browser.borrow_mut();
         let count = browser.matches.len();
@@ -1121,6 +1133,9 @@ impl ProviderMenu {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
             Page::Browse => {
+                if !self.browse_has_row_space(app) {
+                    return MenuAction::Stay;
+                }
                 let target = {
                     let browser = self.browser.borrow();
                     browser.selected(browser.selected_index)

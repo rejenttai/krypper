@@ -284,12 +284,7 @@ impl Chat {
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    if chat.running.is_some() {
-                        chat.close_menu(cx.app());
-                        chat.cancel(cx.app());
-                    } else {
-                        chat.back_or_close_menu(cx.app());
-                    }
+                    chat.back_or_close_menu(cx.app());
                 } else if key.matches("tab") || key.matches("shift+tab") || key.matches("backtab") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -834,6 +829,47 @@ mod tests {
         app.press("ctrl+p");
         app.press("ctrl+c");
         assert!(cancel_on_quit.requested());
+    }
+
+    #[test]
+    fn busy_modal_escape_backs_out_without_interrupting_until_the_composer() {
+        let (app, chat) = test_chat(24);
+        let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("retained draft");
+        app.press("ctrl+p");
+        app.press("enter");
+        app.press("enter");
+        app.press("esc");
+        assert!(chat.borrow().menu.is_open());
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(chat.borrow().menu.is_open());
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+        assert_eq!(chat.borrow().shell.draft.text(), "retained draft");
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(cancellation.requested());
+    }
+
+    #[test]
+    fn zero_option_rows_do_not_move_or_activate_retained_selection() {
+        let (app, chat) = test_chat(24);
+        app.press("ctrl+p");
+        app.press("down");
+        app.press("down");
+        app.resize(80, 1);
+        app.render();
+        app.press("down");
+        app.press("enter");
+        app.resize(80, 24);
+        app.render();
+        assert!(app.text().contains("Open settings"));
+        app.press("enter");
+        assert!(app.text().contains("Follow-up behavior"));
+        assert!(chat.borrow().menu.is_open());
     }
 
     #[test]
