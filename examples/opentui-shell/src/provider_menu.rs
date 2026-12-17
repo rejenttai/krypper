@@ -16,8 +16,78 @@ use rejentt::frontend::{
 use std::cell::RefCell;
 use std::rc::Rc;
 
-const DIALOG_WIDTH: u16 = 60;
+// Width classes and terminal-relative geometry follow the pinned dialog
+// reference. All current dialogs use Medium; wider pages can opt in later.
+const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
+const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
+
+#[derive(Debug, PartialEq, Eq)]
+struct DialogGeometry {
+    left: u16,
+    top: u16,
+    width: u16,
+    height: u16,
+    list_rows: u16,
+}
+
+fn dialog_width(preferred: u16, cols: u16) -> u16 {
+    preferred.min(cols.saturating_sub(2)).max(1)
+}
+
+fn list_geometry(
+    cols: u16,
+    rows: u16,
+    preferred: u16,
+    content_rows: u16,
+    has_heading: bool,
+) -> DialogGeometry {
+    let width = dialog_width(preferred, cols);
+    let top = rows / 4;
+    let available = rows.saturating_sub(top).max(1);
+    // One row of vertical padding at each edge, the search row, a
+    // separating blank row, and an optional heading.
+    let chrome = 4 + u16::from(has_heading);
+    let limit = (rows / 2).saturating_sub(6).max(1);
+    let list_rows = content_rows
+        .max(1)
+        .min(limit)
+        .min(available.saturating_sub(chrome));
+    DialogGeometry {
+        left: cols.saturating_sub(width) / 2,
+        top,
+        width,
+        height: chrome.saturating_add(list_rows).min(available),
+        list_rows,
+    }
+}
+
+fn layout_browse(
+    panel: &View,
+    heading: &Text,
+    list: &ScrollBox,
+    browser: &Browser,
+    cols: u16,
+    rows: u16,
+) {
+    let content_rows = browser.items.last().map_or(1, |item| {
+        u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
+    });
+    let geometry = list_geometry(
+        cols,
+        rows,
+        DIALOG_WIDTH,
+        content_rows,
+        heading.is_visible(),
+    );
+    panel
+        .position(Edge::Left, geometry.left)
+        .position(Edge::Top, geometry.top)
+        .width(geometry.width)
+        .height(geometry.height)
+        .padding_x(DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2));
+    list.height(geometry.list_rows).grow(0.0);
+}
 
 /// How Enter handles a follow-up while an invocation is active.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -508,8 +578,21 @@ impl ProviderMenu {
         let filter = browser.clone();
         let results = list.clone();
         let entries = content.clone();
+        let search_panel = panel.clone();
+        let search_heading = heading.clone();
         input.on_change(move |cx, value| {
             Browser::filter(&filter, cx.app(), value, &results, &entries);
+            if search_panel.is_visible() && results.is_visible() {
+                let (cols, rows) = cx.app().size();
+                layout_browse(
+                    &search_panel,
+                    &search_heading,
+                    &results,
+                    &filter.borrow(),
+                    cols,
+                    rows,
+                );
+            }
         });
         Self {
             shell: shell.clone(),
@@ -537,15 +620,20 @@ impl ProviderMenu {
             return;
         }
         self.backdrop.width(cols).height(rows);
-        let width = DIALOG_WIDTH.min(cols.saturating_sub(2)).max(1);
-        let top = rows / 4;
-        let available = rows.saturating_sub(top).max(1);
-        let height = if matches!(self.page, Page::Browse) {
-            (rows / 2).saturating_sub(6).max(1).saturating_add(4)
-        } else {
-            available
+        if matches!(self.page, Page::Browse) {
+            layout_browse(
+                &self.panel,
+                &self.heading,
+                &self.list,
+                &self.browser.borrow(),
+                cols,
+                rows,
+            );
+            return;
         }
-        .min(available);
+        let width = dialog_width(DIALOG_WIDTH, cols);
+        let top = rows / 4;
+        let height = rows.saturating_sub(top).max(1);
         self.panel
             .position(Edge::Left, cols.saturating_sub(width) / 2)
             .position(Edge::Top, top)
@@ -583,7 +671,7 @@ impl ProviderMenu {
         self.follow_up_submenu = false;
         self.heading.set_text(title).visible(!title.is_empty());
         self.input.set_value("").placeholder("Search...");
-        self.list.visible(true);
+        self.list.visible(true).margin_edge(Edge::Top, 1);
         self.details.visible(false);
         self.browser.borrow_mut().rows = rows;
         Browser::filter(&self.browser, app, "", &self.list, &self.content);
@@ -999,6 +1087,35 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn dialog_width_classes_depend_only_on_terminal_columns() {
+        for preferred in DIALOG_WIDTHS {
+            assert_eq!(dialog_width(preferred, 160), preferred);
+            assert_eq!(dialog_width(preferred, 48), 46);
+        }
+        let wide = list_geometry(120, 40, DIALOG_WIDTH, 3, false);
+        let wider = list_geometry(160, 40, DIALOG_WIDTH, 3, false);
+        assert_eq!(wide.width, 60);
+        assert_eq!(wider.width, wide.width);
+        assert_eq!(wide.left, 30);
+        assert_eq!(wider.left, 50);
+        assert_eq!(wide.top, 10);
+        assert_eq!(wide.height, 7);
+    }
+
+    #[test]
+    fn list_height_is_content_bounded_and_respects_terminal_limit() {
+        let few = list_geometry(80, 40, DIALOG_WIDTH, 2, true);
+        let many = list_geometry(80, 40, DIALOG_WIDTH, 100, true);
+        assert_eq!(few.list_rows, 2);
+        assert_eq!(few.height, 7);
+        assert_eq!(many.list_rows, 14);
+        assert_eq!(many.height, 19);
+        let tiny = list_geometry(12, 6, DIALOG_WIDTH, 100, true);
+        assert!(tiny.width <= 12);
+        assert!(tiny.top + tiny.height <= 6);
+    }
 
     #[test]
     fn search_filters_exact_rows_and_does_not_replace_the_chat_draft() {
