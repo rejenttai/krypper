@@ -321,39 +321,32 @@ impl EventCapture {
                     }
                 }
             }
-            StreamEvent::TaskModelUsageFinal {
-                task_id,
-                turn_id,
-                decision,
-                attempt,
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-                ..
-            } => {
-                bind_task(&mut self.task, &task_id)?;
+            ref event @ StreamEvent::TaskModelUsageFinal { .. } => {
+                let usage = event
+                    .final_model_usage()
+                    .ok_or_else(|| invalid("expected final model usage"))?;
+                bind_task(&mut self.task, usage.task_id)?;
                 // The live pipe can start mid-turn. Do not label a report
                 // current without a matching start, or replace it with replay.
                 let fresh_live_report = self.is_live
                     && self
                         .active_usage_turn
-                        .is_some_and(|active| Uuid::parse_str(&turn_id).ok() == Some(active))
-                    && attempt == 1
-                    && self.last_usage_decision.is_none_or(|last| decision > last);
+                        .is_some_and(|active| Uuid::parse_str(usage.turn_id).ok() == Some(active))
+                    && usage.attempt == 1
+                    && self
+                        .last_usage_decision
+                        .is_none_or(|last| usage.decision > last);
                 if fresh_live_report {
-                    self.last_usage_decision = Some(decision);
+                    self.last_usage_decision = Some(usage.decision);
                 }
                 if !self.is_live || fresh_live_report {
                     // Replace the entire report. Never fill missing counts from
                     // an earlier turn, infer a total or add cached subsets.
-                    self.token_report = [prompt_tokens, completion_tokens, total_tokens]
-                        .iter()
-                        .any(Option::is_some)
-                        .then_some(TokenReport {
-                            input: prompt_tokens,
-                            output: completion_tokens,
-                            total: total_tokens,
-                        });
+                    self.token_report = usage.has_aggregate_counts().then_some(TokenReport {
+                        input: usage.prompt_tokens,
+                        output: usage.completion_tokens,
+                        total: usage.total_tokens,
+                    });
                 }
             }
             StreamEvent::TurnCompleted { task_id, .. }
