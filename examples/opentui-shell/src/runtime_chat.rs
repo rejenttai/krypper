@@ -552,13 +552,9 @@ impl Chat {
             || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · {} · ",
+                    "{} · {} · Permissions · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
-                    match self.mode.selected() {
-                        rejentt::cli::TuiWorkMode::Plan => "Ask / read-only",
-                        rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes",
-                    },
                 )
             },
         );
@@ -1561,6 +1557,27 @@ mod tests {
             prompt.chars().position(|ch| ch == '❯')
         );
         assert!(!compact.contains("95 tokens"));
+    }
+
+    #[test]
+    fn route_footer_keeps_permissions_label_separate_from_work_mode() {
+        let (_, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        chat.host.route = Some(SessionModelRoute {
+            provider: "ollama".into(),
+            model: "qwen3:0.6b".into(),
+        });
+        for mode in [
+            rejentt::cli::TuiWorkMode::Plan,
+            rejentt::cli::TuiWorkMode::Build,
+        ] {
+            chat.mode.select(mode, true).unwrap();
+            chat.idle_footer();
+            assert_eq!(
+                chat.shell.footer.text(),
+                "ollama · qwen3:0.6b · Permissions · Ctrl+P commands"
+            );
+        }
     }
 
     #[test]
