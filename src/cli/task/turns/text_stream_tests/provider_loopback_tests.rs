@@ -1571,3 +1571,108 @@ fn frontend_compatible_answer_precedes_terminal_event_without_reasoning_leakage(
         );
     }
 }
+
+#[test]
+fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
+    if std::env::var_os("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK", "1")
+            .env("REJENTT_RESPONSES_STREAM", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (observed, seen) = mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_request(&mut stream)["stream"], true);
+        let event = |kind: &str, mut data: Value| {
+            data["type"] = json!(kind);
+            frame(kind, data)
+        };
+        let part = |text: &str| {
+            event(
+                "response.function_call_arguments.delta",
+                json!({"output_index":1,"delta":text}),
+            )
+        };
+        let before = text_frame("private-preamble")
+            + &event(
+                "response.output_item.added",
+                json!({"output_index":1,"item":{
+                    "type":"function_call","call_id":"call_fixture",
+                    "name":"complete_task","arguments":""
+                }}),
+            )
+            + &part(r#"{"result":"สวัสดี"#);
+        let after = part(r#"\nworld"}"#)
+            + &event(
+                "response.function_call_arguments.done",
+                json!({"output_index":1}),
+            )
+            + &event(
+                "response.output_item.done",
+                json!({"output_index":1,"item":{
+                    "type":"function_call","call_id":"call_fixture",
+                    "name":"complete_task"
+                }}),
+            )
+            + &event(
+                "response.completed",
+                json!({"response":{"status":"completed","usage":null}}),
+            );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len() + after.len()).unwrap();
+        seen.recv_timeout(WAIT)
+            .expect("first decoded response fragment before terminal event");
+        stream.write_all(after.as_bytes()).unwrap();
+    });
+    let model = ResponsesDecisionSource::with_endpoint(
+        "fixture-model",
+        ResponsesProvider::OpenAi,
+        "synthetic-key",
+        1,
+        endpoint,
+    );
+    let source = ModelDecisionSource::from_source_for_test(AdapterId::RESPONSES, model);
+    let mut output = FrontendTranscript {
+        bytes: Vec::new(),
+        observed: Some(observed),
+    };
+    let (run, _, task_id, _) = drive_text_source_to_outputs(
+        source,
+        false,
+        None,
+        false,
+        true,
+        TestTaskOutput {
+            frontend_progress: true,
+            stdout: &mut output,
+            stderr: &mut Vec::new(),
+            usage_route: None,
+            model_usage_jsonl: false,
+            task_start_event: true,
+            cancellation: None,
+        },
+    );
+    server.join().unwrap();
+    let run = run.unwrap();
+    let turn = run.turn_results.last().unwrap();
+    assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+    assert!(
+        matches!(turn.outcome(), Some(crate::task_lifecycle::TurnOutcome::Success { result }) if result == "สวัสดี\nworld")
+    );
+}

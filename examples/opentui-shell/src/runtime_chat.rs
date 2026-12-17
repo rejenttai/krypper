@@ -73,6 +73,7 @@ struct Projection {
     progress: Option<(u64, u8)>,
     usage: Option<String>,
     activity_count: u64,
+    last_activity_position: Option<u64>,
     last_activity: &'static str,
 }
 
@@ -127,9 +128,19 @@ impl Projection {
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
             }
-            StreamEvent::TaskActivityRecorded { task_id, kind, .. }
-                if self.task.as_ref() == Some(task_id) =>
+            StreamEvent::TaskActivityRecorded {
+                task_id,
+                turn_id,
+                activity_position,
+                kind,
+                ..
+            } if self.task.as_ref() == Some(task_id)
+                && self.turn.as_ref() == Some(turn_id)
+                && self
+                    .last_activity_position
+                    .is_none_or(|prior| *activity_position > prior) =>
             {
+                self.last_activity_position = Some(*activity_position);
                 self.activity_count = self.activity_count.saturating_add(1);
                 self.last_activity = activity_label(kind.clone());
                 true
@@ -370,6 +381,7 @@ impl Chat {
                                 let _ = prior.interrupt();
                             }
                             running.activity = None;
+                            running.projection.activity_count = 0;
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
@@ -396,6 +408,7 @@ impl Chat {
                                     let _ = prior.interrupt();
                                 }
                                 running.activity = None;
+                                running.projection.activity_count = 0;
                                 running.assistant_decision = None;
                                 running.assistant_visible = false;
                                 running.assistant_blocked = false;
@@ -426,6 +439,7 @@ impl Chat {
                                 // Freeze the preceding activity group before
                                 // mounting the next chronological answer.
                                 running.activity = None;
+                                running.projection.activity_count = 0;
                             }
                             let message = running.assistant.get_or_insert_with(|| {
                                 AssistantMessage::mount(
@@ -711,6 +725,32 @@ mod tests {
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!p.accept(&delta("turn", 1, "late")));
+    }
+
+    #[test]
+    fn activity_projection_rejects_replayed_and_foreign_turn_results() {
+        let mut projection = Projection::default();
+        let activity = |turn: &str, position| StreamEvent::TaskActivityRecorded {
+            task_id: "task".into(),
+            turn_id: turn.into(),
+            activity_position: position,
+            kind: TaskActivityKind::FileRead,
+            tool_call_id: None,
+        };
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "first".into(),
+        }));
+        assert!(projection.accept(&activity("first", 1)));
+        assert!(!projection.accept(&activity("first", 1)));
+        assert!(!projection.accept(&activity("foreign", 2)));
+        assert_eq!(projection.activity_count, 1);
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "next".into(),
+        }));
+        assert!(!projection.accept(&activity("first", 2)));
+        assert!(projection.accept(&activity("next", 2)));
     }
 
     #[test]
