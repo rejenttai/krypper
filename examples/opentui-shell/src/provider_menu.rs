@@ -51,13 +51,77 @@ impl FollowUpCapabilities {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Command {
+    Connect,
+    Models,
+    Settings,
+}
+
+impl Command {
+    const ALL: [Self; 3] = [Self::Connect, Self::Models, Self::Settings];
+
+    fn slash(self) -> &'static str {
+        match self {
+            Self::Connect => "/connect",
+            Self::Models => "/models",
+            Self::Settings => "/settings",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Connect => "Connect provider",
+            Self::Models => "Switch model",
+            Self::Settings => "Open settings",
+        }
+    }
+
+    fn allowed(self, busy: bool) -> bool {
+        !busy || self == Self::Settings
+    }
+
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        Self::ALL
+            .into_iter()
+            .find(|command| command.slash() == text || (*command == Self::Models && text == "/model"))
+    }
+}
+
+fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
+    let order = if slash {
+        Command::ALL
+    } else {
+        [Command::Models, Command::Connect, Command::Settings]
+    };
+    order
+        .into_iter()
+        .filter(|command| command.allowed(busy))
+        .map(|command| Row {
+            label: if slash { command.slash() } else { command.title() }.into(),
+            description: if slash { command.title() } else { command.slash() }.into(),
+            category: if slash { "" } else { "Suggested" }.into(),
+            target: Target::Command(command),
+        })
+        .collect()
+}
+
+/// Only a whole, single slash token triggers completion, not paths or prose.
+pub(crate) fn slash_query(draft: &str) -> Option<&str> {
+    let query = draft.strip_prefix('/')?;
+    query
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        .then_some(query)
+}
+
 #[derive(Clone)]
 enum Target {
     Provider(String),
     Model(SessionModelRoute),
     Connect,
-    OpenModels,
-    OpenSettings,
+    Command(Command),
     FollowUpSettings,
     FollowUp(FollowUpBehavior),
 }
@@ -103,9 +167,15 @@ impl Browser {
             .iter()
             .enumerate()
             .filter(|(_, row)| {
-                matches_query(&row.label, &needle)
-                    || matches_query(&row.category, &needle)
-                    || matches_query(&row.description, &needle)
+                if let Some(prefix) = needle.strip_prefix('/') {
+                    row.label
+                        .strip_prefix('/')
+                        .is_some_and(|label| label.starts_with(prefix))
+                } else {
+                    matches_query(&row.label, &needle)
+                        || matches_query(&row.category, &needle)
+                        || matches_query(&row.description, &needle)
+                }
             })
             .map(|(index, _)| index)
             .collect();
@@ -257,6 +327,92 @@ fn provider_category(id: &str) -> &'static str {
     } else {
         "Services"
     }
+}
+
+/// Composer-attached completion uses the same command registry and row renderer
+/// as the central palette; it never moves editor focus or sends a prompt.
+pub(crate) struct SlashMenu {
+    shell: Shell,
+    list: ScrollBox,
+    content: View,
+    browser: Rc<RefCell<Browser>>,
+    open: bool,
+}
+
+impl SlashMenu {
+    pub(crate) fn mount(app: &App, shell: &Shell) -> Self {
+        let content = View::new(app).column().width(Length::percent(100.0));
+        let list = ScrollBox::new(app)
+            .axes(false, true)
+            .scrollbars(false)
+            .min_height(0)
+            .grow(1.0);
+        list.add(&content);
+        shell.slash_slot.child(&list);
+        Self {
+            shell: shell.clone(),
+            list,
+            content,
+            browser: Rc::new(RefCell::new(Browser::default())),
+            open: false,
+        }
+    }
+
+    pub(crate) fn refresh(&mut self, app: &App, draft: &str, busy: bool) {
+        let Some(query) = slash_query(draft) else {
+            self.close(app);
+            return;
+        };
+        self.browser.borrow_mut().rows = command_rows(busy, true);
+        let query = format!("/{query}");
+        Browser::filter(&self.browser, app, &query, &self.list, &self.content);
+        let count = self.browser.borrow().matches.len().clamp(1, 10) as u16;
+        self.open = true;
+        self.shell.set_slash_rows(app, count);
+    }
+
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub(crate) fn close(&mut self, app: &App) {
+        if self.open {
+            self.open = false;
+            self.shell.set_slash_rows(app, 0);
+        }
+    }
+
+    pub(crate) fn move_selection(&self, app: &App, down: bool) {
+        move_browser_selection(&self.browser, app, &self.list, down);
+    }
+
+    pub(crate) fn selected(&self) -> Option<Command> {
+        let browser = self.browser.borrow();
+        match browser.selected(browser.selected_index) {
+            Some(Target::Command(command)) => Some(command),
+            _ => None,
+        }
+    }
+}
+
+fn move_browser_selection(
+    browser: &Rc<RefCell<Browser>>,
+    app: &App,
+    list: &ScrollBox,
+    down: bool,
+) {
+    let mut browser = browser.borrow_mut();
+    let count = browser.matches.len();
+    if count == 0 {
+        return;
+    }
+    let selected = browser.selected_index;
+    let next = if down {
+        (selected + 1) % count
+    } else {
+        (selected + count - 1) % count
+    };
+    browser.select(app, list, next);
 }
 
 enum Page {
@@ -466,30 +622,27 @@ impl ProviderMenu {
     ) {
         self.follow_up = behavior;
         self.follow_up_capabilities = capabilities;
-        let mut rows = Vec::new();
-        // Model and provider changes are not admitted during an active turn.
-        if !busy {
-            rows.push(Row {
-                label: "Switch model".into(),
-                description: "/models".into(),
-                category: "Suggested".into(),
-                target: Target::OpenModels,
-            });
-            rows.push(Row {
-                label: "Connect provider".into(),
-                description: "/connect".into(),
-                category: "Suggested".into(),
-                target: Target::Connect,
-            });
-        }
-        rows.push(Row {
-            label: "Open settings".into(),
-            description: "/settings".into(),
-            category: "Suggested".into(),
-            target: Target::OpenSettings,
-        });
-        self.show_rows(app, "", rows);
+        self.show_rows(app, "", command_rows(busy, false));
         self.input.placeholder("Search commands");
+    }
+
+    pub(crate) fn open_command(
+        &mut self,
+        app: &App,
+        command: Command,
+        behavior: FollowUpBehavior,
+        capabilities: FollowUpCapabilities,
+        busy: bool,
+    ) -> bool {
+        if !command.allowed(busy) {
+            return false;
+        }
+        match command {
+            Command::Connect => self.open_providers(app),
+            Command::Models => self.open_models(app, None),
+            Command::Settings => self.open_settings(app, behavior, capabilities),
+        }
+        true
     }
 
     pub(crate) fn open_settings(
@@ -547,7 +700,7 @@ impl ProviderMenu {
                 }
             })
             .collect();
-        self.show_rows(app, "Follow-up behavior · Enter to choose · Esc back", rows);
+        self.show_rows(app, "Follow-up behavior · < > select · Enter · Esc back", rows);
         self.follow_up_submenu = true;
     }
 
@@ -600,15 +753,18 @@ impl ProviderMenu {
 
     pub(crate) fn move_selection(&self, app: &App, down: bool) {
         if matches!(self.page, Page::Browse) {
-            let mut browser = self.browser.borrow_mut();
-            let selected = browser.selected_index;
-            let next = if down {
-                (selected + 1).min(browser.matches.len().saturating_sub(1))
-            } else {
-                selected.saturating_sub(1)
-            };
-            browser.select(app, &self.list, next);
+            move_browser_selection(&self.browser, app, &self.list, down);
         }
+    }
+
+    /// Horizontal selection is reserved for value-choice pages, not search
+    /// inputs or connection forms. Enter remains the commit boundary.
+    pub(crate) fn cycle_choice(&self, app: &App, forward: bool) -> bool {
+        if !self.follow_up_submenu {
+            return false;
+        }
+        self.move_selection(app, forward);
+        true
     }
 
     pub(crate) fn activate(&mut self, app: &App) -> MenuAction {
@@ -622,9 +778,16 @@ impl ProviderMenu {
                 };
                 match target {
                     Some(Target::Connect) => self.open_providers(app),
-                    Some(Target::OpenModels) => self.open_models(app, None),
-                    Some(Target::OpenSettings) => {
-                        self.open_settings(app, self.follow_up, self.follow_up_capabilities);
+                    Some(Target::Command(command)) => {
+                        // Palette rows were admitted against the busy state
+                        // at open time; opening a menu cannot start a task.
+                        self.open_command(
+                            app,
+                            command,
+                            self.follow_up,
+                            self.follow_up_capabilities,
+                            false,
+                        );
                     }
                     Some(Target::FollowUpSettings) => self.open_follow_up(app),
                     Some(Target::FollowUp(behavior)) => {
@@ -940,6 +1103,30 @@ mod tests {
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
         assert_eq!(shell.draft.text(), "retained draft");
+    }
+
+    #[test]
+    fn slash_completion_shares_commands_and_keeps_editor_focus() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        assert!(slash.is_open());
+        assert_eq!(slash.selected(), Some(Command::Connect));
+        slash.move_selection(&app, true);
+        assert_eq!(slash.selected(), Some(Command::Models));
+        shell.draft.set_text("/set");
+        slash.refresh(&app, "/set", false);
+        assert_eq!(slash.selected(), Some(Command::Settings));
+        assert!(shell.draft.is_focused());
+        slash.refresh(&app, "/connect", true);
+        assert_eq!(slash.selected(), None);
+        slash.close(&app);
+        assert_eq!(shell.draft.text(), "/set");
+        assert_eq!(Command::parse("/model"), Some(Command::Models));
+        assert!(slash_query("/tmp/path").is_none());
+        assert!(slash_query("read /settings").is_none());
     }
 
     #[test]

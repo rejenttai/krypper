@@ -3,7 +3,10 @@
 //! This is not multi-turn model memory, raw provider preview or a second loop.
 
 use crate::{
-    provider_menu::{FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu},
+    provider_menu::{
+        slash_query, Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu,
+        SlashMenu,
+    },
     streaming_presentation::AssistantMessage,
     Shell,
 };
@@ -187,6 +190,7 @@ pub(crate) struct Chat {
     shell: Shell,
     host: Host,
     menu: ProviderMenu,
+    slash: SlashMenu,
     follow_up: FollowUpBehavior,
     running: Option<Running>,
     timer: Option<TimerId>,
@@ -196,16 +200,30 @@ pub(crate) struct Chat {
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
         let menu = ProviderMenu::mount(app, &shell);
+        let slash = SlashMenu::mount(app, &shell);
+        let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
             shell,
             host,
             menu,
+            slash,
             follow_up: FollowUpBehavior::default(),
             running: None,
             timer: None,
             invocations: 0,
         }));
         state.borrow().idle_footer();
+        let edits = Rc::downgrade(&state);
+        draft.on_change(move |cx, text| {
+            if let Some(state) = edits.upgrade() {
+                if let Ok(mut chat) = state.try_borrow_mut() {
+                    if !chat.menu.is_open() && chat.shell.draft.is_focused() {
+                        let busy = chat.running.is_some();
+                        chat.slash.refresh(cx.app(), text, busy);
+                    }
+                }
+            }
+        });
         let keys = state.clone();
         app.on_key_capture(move |cx, key| {
             if keys.borrow().menu.is_open() {
@@ -224,6 +242,11 @@ impl Chat {
                     cx.prevent_default();
                     cx.stop_propagation();
                     chat.menu.move_selection(cx.app(), key.matches("down"));
+                } else if (key.matches("left") || key.matches("right"))
+                    && chat.menu.cycle_choice(cx.app(), key.matches("right"))
+                {
+                    cx.prevent_default();
+                    cx.stop_propagation();
                 } else if key.matches("enter") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -246,6 +269,7 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 let mut chat = keys.borrow_mut();
+                chat.slash.close(cx.app());
                 let behavior = chat.follow_up;
                 let busy = chat.running.is_some();
                 chat.menu.open_commands(
@@ -255,6 +279,31 @@ impl Chat {
                     busy,
                 );
                 return;
+            }
+            if keys.borrow().slash.is_open() && keys.borrow().shell.draft.is_focused() {
+                if key.matches("up") || key.matches("down") {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                    keys.borrow().slash.move_selection(cx.app(), key.matches("down"));
+                    return;
+                }
+                if key.matches("esc") {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                    keys.borrow_mut().slash.close(cx.app());
+                    return;
+                }
+                if key.matches("enter") {
+                    cx.prevent_default();
+                    cx.stop_propagation();
+                    let mut chat = keys.borrow_mut();
+                    if let Some(command) = chat.slash.selected() {
+                        chat.open_command(cx.app(), command);
+                    } else {
+                        chat.shell.footer.set_text("No matching command");
+                    }
+                    return;
+                }
             }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
                 cx.prevent_default();
@@ -303,8 +352,32 @@ impl Chat {
         self.shell.footer.set_text(label);
     }
 
+    fn open_command(&mut self, app: &App, command: Command) {
+        if self.menu.open_command(
+            app,
+            command,
+            self.follow_up,
+            FollowUpCapabilities::default(),
+            self.running.is_some(),
+        ) {
+            self.slash.close(app);
+            self.shell.draft.set_text("");
+        } else {
+            self.shell.footer.set_text("Command unavailable while working");
+        }
+    }
+
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
         let mut chat = state.borrow_mut();
+        let goal = chat.shell.draft.text();
+        if let Some(command) = Command::parse(&goal) {
+            chat.open_command(app, command);
+            return;
+        }
+        if slash_query(&goal).is_some() {
+            chat.shell.footer.set_text("No matching command");
+            return;
+        }
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
@@ -314,31 +387,6 @@ impl Chat {
         if chat.invocations >= MAX_INVOCATIONS {
             chat.shell.footer.set_text("Pilot history limit · restart to continue");
             return;
-        }
-        let goal = chat.shell.draft.text();
-        match goal.trim() {
-            "/connect" => {
-                chat.shell.draft.set_text("");
-                chat.menu.open_providers(app);
-                return;
-            }
-            "/settings" => {
-                chat.shell.draft.set_text("");
-                let behavior = chat.follow_up;
-                // Enable each option only when the merged host implements it.
-                chat.menu.open_settings(
-                    app,
-                    behavior,
-                    FollowUpCapabilities::default(),
-                );
-                return;
-            }
-            "/model" | "/models" => {
-                chat.shell.draft.set_text("");
-                chat.menu.open_models(app, None);
-                return;
-            }
-            _ => {}
         }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();

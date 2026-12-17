@@ -13,6 +13,8 @@ mod provider_menu;
 mod runtime_chat;
 
 use opentui::prelude::*;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
 
@@ -31,6 +33,8 @@ struct Shell {
     prompt: Text,
     draft: Textarea,
     composer: View,
+    slash_slot: View,
+    slash_rows: Rc<Cell<u16>>,
     footer: Text,
 }
 
@@ -48,6 +52,12 @@ impl Shell {
             .grow(1.0);
         let status = working_status::WorkingStatus::new(app);
         let (composer, prompt, draft) = mount_composer(app);
+        let slash_slot = View::new(app)
+            .column()
+            .bg(app.theme().surface)
+            .min_height(0)
+            .shrink(0.0)
+            .visible(false);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
             .truncate(true)
@@ -59,6 +69,7 @@ impl Shell {
             .child(&workspace)
             .child(&transcript)
             .child(status.widget())
+            .child(&slash_slot)
             .child(&composer)
             .child(&footer);
 
@@ -70,12 +81,20 @@ impl Shell {
             prompt,
             draft,
             composer,
+            slash_slot,
+            slash_rows: Rc::new(Cell::new(0)),
             footer,
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
         shell.draft.focus();
         shell
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn set_slash_rows(&self, app: &App, rows: u16) {
+        self.slash_rows.set(rows);
+        self.resize(app.size().0, app.size().1);
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -110,6 +129,13 @@ impl Shell {
             + gap * 2
             + u16::from(self.status.widget().is_visible());
         let available = rows.saturating_sub(reserved);
+        let slash_rows = self
+            .slash_rows
+            .get()
+            .min(available.saturating_sub(2))
+            .min(rows / 2);
+        self.slash_slot.height(slash_rows).visible(slash_rows > 0);
+        let available = available.saturating_sub(slash_rows);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
         self.draft
