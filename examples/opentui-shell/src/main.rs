@@ -229,8 +229,8 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .row()
         .bg(theme.background)
         .border(BorderStyle::Rounded)
-        .border_color(theme.muted)
-        .focus_border_color(theme.focus)
+        .border_color(RejenttDark::COMPOSER_BORDER)
+        .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
         .child(&prompt)
         .child(&draft);
@@ -435,19 +435,19 @@ mod tests {
         let area = shell.composer.rect();
         let x = area.screen_x as u32 + 1;
         let y = area.screen_y as u32;
-        assert_eq!(focused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert_eq!(focused.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_FOCUSED_BORDER);
         assert!(shell.draft.is_focused());
 
         app.blur();
         let blurred = app.render();
-        assert_eq!(blurred.cell(x, y).unwrap().fg, app.theme().muted);
+        assert_eq!(blurred.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_BORDER);
         assert!(!shell.draft.is_focused());
         assert_eq!(shell.draft.text(), "retained draft");
         assert_eq!(shell.draft.cursor_offset(), offset);
 
         shell.draft.focus();
         let refocused = app.render();
-        assert_eq!(refocused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert_eq!(refocused.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_FOCUSED_BORDER);
         assert!(shell.draft.is_focused());
         assert_eq!(shell.draft.text(), "retained draft");
         assert_eq!(shell.draft.cursor_offset(), offset);

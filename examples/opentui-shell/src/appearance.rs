@@ -5,6 +5,9 @@ use opentui::prelude::*;
 pub(super) struct RejenttDark;
 
 impl RejenttDark {
+    pub(super) const COMPOSER_BORDER: Color = Color::hex(0x404048);
+    pub(super) const COMPOSER_FOCUSED_BORDER: Color = Color::hex(0x505058);
+
     #[cfg(feature = "runtime-host")]
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
     #[cfg(feature = "runtime-host")]
