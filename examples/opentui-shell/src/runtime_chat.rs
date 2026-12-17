@@ -18,13 +18,14 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
 const TICK: Duration = Duration::from_millis(32);
 const MAX_INVOCATIONS: usize = 32;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 
 pub(crate) struct Host {
     workspace: LocalReadWorkspace,
@@ -54,6 +55,7 @@ struct Running {
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
     activity: Text,
+    submitted: Option<String>,
     projection: Projection,
 }
 
@@ -79,13 +81,14 @@ impl Projection {
                 if self.task.as_ref().is_some_and(|task| task != task_id) {
                     return false;
                 }
-                self.task = Some(task_id.clone());
-                if self.turn.as_ref() != Some(turn_id) {
-                    self.turn = Some(turn_id.clone());
-                    self.last_decision = None;
-                    self.progress = None;
-                    self.usage = None;
+                if self.turn.as_ref() == Some(turn_id) {
+                    return false;
                 }
+                self.task = Some(task_id.clone());
+                self.turn = Some(turn_id.clone());
+                self.last_decision = None;
+                self.progress = None;
+                self.usage = None;
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -135,7 +138,8 @@ impl Projection {
                 self.usage = usage.has_aggregate_counts().then(|| {
                     let count = |n: Option<u64>| n.map_or_else(|| "?".into(), |v| v.to_string());
                     format!(
-                        "Last decision: in {} · out {} · total {}",
+                        "Reported decision {}: in {} · out {} · total {}",
+                        usage.decision,
                         count(usage.prompt_tokens),
                         count(usage.completion_tokens),
                         count(usage.total_tokens),
@@ -204,7 +208,14 @@ impl Chat {
             {
                 cx.prevent_default();
                 cx.stop_propagation();
-                keys.borrow_mut().cancel(cx.app());
+                let mut chat = keys.borrow_mut();
+                if key.matches("ctrl+c") {
+                    // Explicit exit is independent of a blocked provider wait.
+                    chat.cancel(cx.app());
+                    cx.app().quit();
+                } else {
+                    chat.cancel(cx.app());
+                }
             }
         });
         state
@@ -271,6 +282,7 @@ impl Chat {
         let prompt = Text::new(app, format!("❯ {goal}"))
             .wrap(WrapMode::Word)
             .shrink(0.0);
+        // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         let activity = Text::new(app, "")
             .fg(app.theme().muted)
@@ -286,6 +298,7 @@ impl Chat {
             cancellation,
             worker,
             activity,
+            submitted: Some(goal),
             projection: Projection::default(),
         });
         let tick = state.clone();
@@ -298,7 +311,9 @@ impl Chat {
         if let Some(running) = &self.running {
             running.cancellation.request();
             self.shell.status.update(app, "Cancelling", false);
-            self.shell.footer.set_text("Cancellation requested…");
+            self.shell
+                .footer
+                .set_text("Cancellation requested… · Ctrl+C to exit");
         }
     }
 
@@ -314,9 +329,12 @@ impl Chat {
                     }
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
+                            running.submitted.take();
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
                                 self.shell.status.update(app, "Cancelling", false);
+                            } else {
+                                self.shell.footer.set_text("Usage unavailable");
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -367,6 +385,7 @@ impl Chat {
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
         let projection = running.projection;
+        let submitted = running.submitted;
         drop(running.rx);
         let joined = running.worker.join().is_ok();
         let mut label = "Task result unavailable";
@@ -378,11 +397,16 @@ impl Chat {
                 (Some(TaskInvocationOutcome::Succeeded), 0) => {
                     if let Some(reply) = result.final_message.filter(|reply| {
                         reply_matches(&projection, reply, delivery_incomplete)
+                            && !reply.text.trim().is_empty()
                     }) {
                         let mut message =
                             AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES);
                         label = if message.complete(&reply.text).is_ok() {
-                            "Completed"
+                            if reply.truncated {
+                                "Completed · Reply truncated (4096 characters)"
+                            } else {
+                                "Completed"
+                            }
                         } else {
                             "Reply could not be displayed"
                         };
@@ -394,6 +418,18 @@ impl Chat {
                 (Some(TaskInvocationOutcome::Paused), 0) => label = "Paused",
                 (Some(TaskInvocationOutcome::Failed), _) => label = "Failed",
                 _ => {}
+            }
+        }
+        // A missing start is not proof of setup failure if event delivery
+        // itself failed. Do not suggest replaying an already executed goal.
+        if joined && !delivery_incomplete && projection.task.is_none() {
+            if let Some(goal) = submitted {
+                if self.shell.draft.text().is_empty() {
+                    self.shell.draft.set_text(&goal);
+                    label = "Task not started · check model connection · draft restored";
+                } else {
+                    label = "Task not started · check model connection · submitted text in history";
+                }
             }
         }
         let mut summary = match projection.usage {
@@ -413,11 +449,27 @@ impl Chat {
         self.timer.take();
         if let Some(running) = self.running.take() {
             running.cancellation.request();
-            // Release a blocked bounded send before waiting for host cleanup.
+            // This executable owns a read-only host worker, not an external
+            // process or a persistent agent. Release blocked sends, then
+            // bound the wait on exit. A stalled network request may remain
+            // in flight until process exit; the task flag prevents dispatch
+            // of a late model action. Never claim that it already stopped.
             drop(running.rx);
-            let _ = running.worker.join();
+            finish_worker_on_exit(running.worker);
         }
     }
+}
+
+fn finish_worker_on_exit(worker: JoinHandle<()>) {
+    let deadline = Instant::now() + SHUTDOWN_GRACE;
+    while !worker.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(5));
+    }
+    if worker.is_finished() {
+        let _ = worker.join();
+    }
+    // Dropping the handle detaches the stalled worker only while the
+    // executable exits. No further invocation can be started here.
 }
 
 // The same in-process invocation returns a canonical reply independently of
@@ -500,9 +552,19 @@ mod tests {
         assert!(projection.accept(&report("task", 2)));
         assert_eq!(
             projection.usage.as_deref(),
-            Some("Last decision: in 0 · out ? · total ?")
+            Some("Reported decision 2: in 0 · out ? · total ?")
         );
         assert!(!projection.accept(&report("task", 1)));
+        assert!(!projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(projection.usage.is_some());
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "next".into(),
+        }));
+        assert!(projection.usage.is_none());
         assert!(projection.accept(&StreamEvent::TaskOutcome {
             task_id: "task".into(),
             turn_id: "turn".into(),
@@ -552,6 +614,7 @@ mod tests {
             task_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
             turn_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
             text: "canonical answer".into(),
+            truncated: false,
         };
         let mut result = TuiMessageTurn {
             exit_code: 0,
@@ -576,6 +639,21 @@ mod tests {
             terminal_outcome(&projection, &result),
             Some(TaskInvocationOutcome::Cancelled)
         );
+    }
+
+    #[test]
+    fn stalled_worker_does_not_block_terminal_exit() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let (done, finished) = mpsc::channel::<()>();
+        let worker = thread::spawn(move || {
+            let _ = blocked.recv();
+            let _ = done.send(());
+        });
+        let start = Instant::now();
+        finish_worker_on_exit(worker);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        release.send(()).unwrap();
+        finished.recv_timeout(Duration::from_secs(2)).unwrap();
     }
 
     #[test]
