@@ -4,7 +4,7 @@
 
 use crate::{
     provider_menu::{
-        slash_query, Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu,
+        Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu,
         SlashMenu,
     },
     streaming_presentation::AssistantMessage,
@@ -268,11 +268,15 @@ impl Chat {
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
+                    chat.cancel(cx.app());
                     cx.app().quit();
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    if !chat.menu.back(cx.app()) {
+                    if chat.running.is_some() {
+                        chat.close_menu(cx.app());
+                        chat.cancel(cx.app());
+                    } else if !chat.menu.back(cx.app()) {
                         chat.close_menu(cx.app());
                     }
                 } else if key.matches("up") || key.matches("down") {
@@ -316,19 +320,30 @@ impl Chat {
                 if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    keys.borrow_mut().slash.close(cx.app());
+                    let mut chat = keys.borrow_mut();
+                    chat.slash.close(cx.app());
+                    chat.cancel(cx.app());
                     return;
                 }
-                if key.matches("enter") || key.matches("tab") {
+                if key.matches("tab") {
                     cx.prevent_default();
                     cx.stop_propagation();
                     let mut chat = keys.borrow_mut();
                     if let Some(command) = chat.slash.selected() {
                         chat.open_command(cx.app(), command);
-                    } else {
-                        chat.shell.footer.set_text("No matching command");
                     }
                     return;
+                }
+                if key.matches("enter") {
+                    let mut chat = keys.borrow_mut();
+                    if let Some(command) =
+                        Command::parse(&chat.shell.draft.text()).or_else(|| chat.slash.selected())
+                    {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                        chat.open_command(cx.app(), command);
+                        return;
+                    }
                 }
             }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
@@ -365,6 +380,7 @@ impl Chat {
                 if self.running.is_none() {
                     self.host.route = Some(route);
                     self.close_menu(app);
+                    self.idle_footer();
                 }
             }
             MenuAction::SetFollowUp(behavior) => {
@@ -375,10 +391,8 @@ impl Chat {
     }
 
     fn close_menu(&mut self, app: &App) {
+        // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
-        if self.running.is_none() {
-            self.idle_footer();
-        }
     }
 
     fn idle_footer(&self) {
@@ -417,10 +431,7 @@ impl Chat {
             chat.open_command(app, command);
             return;
         }
-        if slash_query(&goal).is_some() {
-            chat.shell.footer.set_text("No matching command");
-            return;
-        }
+        chat.slash.close(app);
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
