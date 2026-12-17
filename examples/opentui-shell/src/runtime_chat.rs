@@ -11,8 +11,8 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_session_message_events, session_model_default, LocalReadCancellation,
-    LocalReadWorkspace, TuiMessageTurn,
+    run_tui_work_mode_message_events, session_model_default, LocalReadCancellation,
+    LocalReadWorkspace, TuiMessageTurn, TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
@@ -20,7 +20,7 @@ use std::cell::RefCell;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -52,6 +52,13 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    Approval {
+        task_id: String,
+        turn_id: String,
+        preview: String,
+        expires_at: Instant,
+        response: SyncSender<bool>,
+    },
 }
 
 struct Running {
@@ -214,12 +221,52 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
     }
 }
 
+// Decline if the entire effect cannot be presented. Do not truncate the
+// path or content and ask the user to approve an unseen change.
+fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> Option<String> {
+    use rejentt::agent_loop::WorkspaceAction;
+    let preview = match action {
+        WorkspaceAction::CreateDirectory { path } => format!("Make directory {:?}", path),
+        WorkspaceAction::CreateFile { path, contents } => {
+            format!("Create {:?} = {:?}", path, contents)
+        }
+        WorkspaceAction::ReplaceText {
+            path,
+            match_text,
+            replacement_text,
+        } => {
+            format!(
+                "Edit {:?}: {:?} -> {:?}",
+                path, match_text, replacement_text
+            )
+        }
+        WorkspaceAction::ApplyPatch { path, patch } => format!("Patch {:?}: {:?}", path, patch),
+        _ => return None,
+    };
+    // Escape Unicode and control characters so terminal width and the
+    // material contents of an approval never depend on terminal rendering.
+    let mut visible = String::new();
+    for c in preview.chars() {
+        if c.is_ascii() && !c.is_control() {
+            visible.push(c);
+        } else {
+            visible.extend(c.escape_unicode());
+        }
+        if visible.len() > 100 {
+            return None;
+        }
+    }
+    Some(visible)
+}
+
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
     menu: ProviderMenu,
     slash: SlashMenu,
     follow_up: FollowUpBehavior,
+    mode: TuiWorkModeState,
+    approval: Option<(Instant, SyncSender<bool>)>,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -237,12 +284,20 @@ impl Chat {
             menu,
             slash,
             follow_up: FollowUpBehavior::default(),
+            mode: TuiWorkModeState::new(),
+            approval: None,
             running: None,
             timer: None,
             invocations: 0,
             last_unstarted_prompt: None,
         }));
-        state.borrow().idle_footer();
+        {
+            let mut chat = state.borrow_mut();
+            let mode = chat.mode.selected();
+            chat.menu.set_mode(mode);
+            chat.shell.set_work_mode(Some(mode.label()));
+            chat.idle_footer();
+        }
         let weak = Rc::downgrade(&state);
         state.borrow().menu.on_activate(move |app| {
             if let Some(state) = weak.upgrade() {
@@ -422,6 +477,26 @@ impl Chat {
                     self.idle_footer();
                 }
             }
+            MenuAction::SetMode(mode) => {
+                if self.running.is_none() {
+                    if let Ok(selected) = self.mode.select(mode, true) {
+                        self.menu.set_mode(selected);
+                        self.shell.set_work_mode(Some(selected.label()));
+                        self.close_menu(app);
+                        self.idle_footer();
+                    }
+                }
+            }
+            MenuAction::ApproveBuild(allowed) => {
+                if let Some((deadline, response)) = self.approval.take() {
+                    let active = self
+                        .running
+                        .as_ref()
+                        .is_some_and(|run| !run.cancellation.requested());
+                    let _ = response.try_send(allowed && active && Instant::now() < deadline);
+                }
+                self.close_menu(app);
+            }
             MenuAction::SetFollowUp(behavior) => {
                 self.follow_up = behavior;
                 self.close_menu(app);
@@ -438,6 +513,9 @@ impl Chat {
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
+        if let Some((_, response)) = self.approval.take() {
+            let _ = response.try_send(false);
+        }
     }
 
     fn idle_footer(&self) {
@@ -445,9 +523,13 @@ impl Chat {
             || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · ",
+                    "{} · {} · {} · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
+                    match self.mode.selected() {
+                        rejentt::cli::TuiWorkMode::Plan => "Ask / read-only",
+                        rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes",
+                    },
                 )
             },
         );
@@ -511,6 +593,7 @@ impl Chat {
             return;
         }
         let workspace = chat.host.workspace.clone();
+        let mode = chat.mode.selected();
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
@@ -518,11 +601,46 @@ impl Chat {
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let result = run_tui_session_message_events(
+                let approve: &mut rejentt::cli::TuiBuildApproval<'_> =
+                    &mut |task_id, turn_id, action| {
+                        let Some(preview) = workspace_approval_preview(action) else {
+                            return Ok(false);
+                        };
+                        if worker_control.requested() {
+                            return Ok(false);
+                        }
+                        let (response, reply) = mpsc::sync_channel(1);
+                        let expires_at = Instant::now() + Duration::from_secs(60);
+                        tx.send(Update::Approval {
+                            task_id: task_id.to_string(),
+                            turn_id: turn_id.to_string(),
+                            preview,
+                            expires_at,
+                            response,
+                        })
+                        .map_err(|_| ())?;
+                        loop {
+                            if worker_control.requested() || Instant::now() >= expires_at {
+                                return Ok(false);
+                            }
+                            match reply.recv_timeout(TICK) {
+                                Ok(approved) => {
+                                    return Ok(approved
+                                        && !worker_control.requested()
+                                        && Instant::now() < expires_at)
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => return Err(()),
+                            }
+                        }
+                    };
+                let result = run_tui_work_mode_message_events(
                     &workspace,
                     &route,
                     &worker_goal,
+                    mode,
                     &worker_control,
+                    Some(approve),
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -577,6 +695,13 @@ impl Chat {
     }
 
     fn drain(&mut self, app: &App) {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+        {
+            self.close_menu(app);
+        }
         for _ in 0..EVENTS_PER_TICK {
             let Some(running) = &mut self.running else {
                 return;
@@ -639,6 +764,26 @@ impl Chat {
                         }
                     }
                 }
+                Ok(Update::Approval {
+                    task_id,
+                    turn_id,
+                    preview,
+                    expires_at,
+                    response,
+                }) => {
+                    let valid = running.projection.task.as_ref() == Some(&task_id)
+                        && running.projection.turn.as_ref() == Some(&turn_id)
+                        && !running.cancellation.requested()
+                        && Instant::now() < expires_at
+                        && self.approval.is_none()
+                        && !self.menu.is_open();
+                    if valid && self.menu.open_build_approval(app, &preview) {
+                        self.slash.close(app);
+                        self.approval = Some((expires_at, response));
+                    } else {
+                        let _ = response.try_send(false);
+                    }
+                }
                 Ok(Update::Finished(result)) => {
                     self.finish(app, Some(result));
                     return;
@@ -653,6 +798,9 @@ impl Chat {
     }
 
     fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+        if self.approval.is_some() {
+            self.close_menu(app);
+        }
         let Some(running) = self.running.take() else {
             return;
         };

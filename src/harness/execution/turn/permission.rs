@@ -30,6 +30,7 @@ pub(crate) struct ActionPermissionGate<'a> {
     mode: PermissionMode,
     offline_process_available: bool,
     workspace_reads_only: bool,
+    workspace_build_prompt: Option<&'a mut PermissionPrompt<'a>>,
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
     interrupt_registrar: Option<&'a mut ProcessInterruptRegistrar<'a>>,
@@ -45,6 +46,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available,
             workspace_reads_only: false,
+            workspace_build_prompt: None,
             offline_policy: None,
             prompt,
             interrupt_registrar: None,
@@ -62,6 +64,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available: true,
             workspace_reads_only: false,
+            workspace_build_prompt: None,
             offline_policy: Some(offline_policy),
             prompt,
             interrupt_registrar: None,
@@ -72,6 +75,17 @@ impl<'a> ActionPermissionGate<'a> {
     /// This cannot grant capabilities or replace the selected permission mode.
     pub(crate) fn with_workspace_reads_only(mut self) -> Self {
         self.workspace_reads_only = true;
+        self
+    }
+
+    /// Keep the pinned workspace restriction, permitting only explicitly approved
+    /// registered file mutations. Never enables process execution or extensions.
+    pub(crate) fn with_approved_workspace_build(
+        mut self,
+        prompt: &'a mut PermissionPrompt<'a>,
+    ) -> Self {
+        self.workspace_reads_only = true;
+        self.workspace_build_prompt = Some(prompt);
         self
     }
 
@@ -253,6 +267,35 @@ impl<'a> ActionPermissionGate<'a> {
                 Some(crate::tools::registry::EffectClass::ReadOnlyWorkspaceAccess)
             )
         {
+            if matches!(
+                crate::tools::registry::effect_class_for(action_name),
+                Some(crate::tools::registry::EffectClass::WorkspaceMutation)
+            ) {
+                match decide(self.mode, classify_registered_operation(action_name)) {
+                    PermissionDecision::Deny => {
+                        return Err(GoalTurnError::PermissionDenied {
+                            action: action_name,
+                        });
+                    }
+                    PermissionDecision::Unavailable => {
+                        return Err(GoalTurnError::PermissionUnavailable {
+                            action: action_name,
+                        });
+                    }
+                    PermissionDecision::Allow | PermissionDecision::Ask => {}
+                }
+                if let Some(prompt) = self.workspace_build_prompt.as_deref_mut() {
+                    return match prompt(task_id, turn_id, action) {
+                        Ok(true) => Ok(true),
+                        Ok(false) => Err(GoalTurnError::PermissionDenied {
+                            action: action_name,
+                        }),
+                        Err(()) => Err(GoalTurnError::PermissionPromptFailed {
+                            action: action_name,
+                        }),
+                    };
+                }
+            }
             return Err(GoalTurnError::PermissionDenied {
                 action: action_name,
             });
@@ -312,5 +355,62 @@ impl<'a> ActionPermissionGate<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod work_mode_tests {
+    use super::*;
+
+    #[test]
+    fn plan_declines_mutation_and_keeps_reads() {
+        let id = Uuid::new_v4();
+        let mut gate =
+            ActionPermissionGate::new(PermissionMode::Ask, false, None).with_workspace_reads_only();
+        let path = "plan.txt".into();
+        let read = WorkspaceAction::ReadFile { path };
+        let write = WorkspaceAction::CreateFile {
+            path: "plan.txt".into(),
+            contents: "test".into(),
+        };
+        assert!(gate.authorize(id, id, &read, None).is_ok());
+        assert!(matches!(
+            gate.authorize(id, id, &write, None),
+            Err(GoalTurnError::PermissionDenied { .. })
+        ));
+        assert!(!gate.allows_automatic_project_guidance());
+    }
+
+    #[test]
+    fn build_requires_exact_approval_but_never_allows_processes() {
+        let task_id = Uuid::new_v4();
+        let turn_id = Uuid::new_v4();
+        let allowed = WorkspaceAction::CreateDirectory {
+            path: "approved".into(),
+        };
+        let denied = WorkspaceAction::CreateDirectory {
+            path: "denied".into(),
+        };
+        let mut requests = Vec::new();
+        let mut confirm = |task, turn, action: &WorkspaceAction| {
+            assert_eq!((task, turn), (task_id, turn_id));
+            requests.push(action.clone());
+            Ok(action == &allowed && requests.len() == 1)
+        };
+        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None)
+            .with_approved_workspace_build(&mut confirm);
+        assert!(gate.authorize(task_id, turn_id, &allowed, None).is_ok());
+        assert!(gate.authorize(task_id, turn_id, &allowed, None).is_err());
+        assert!(gate.authorize(task_id, turn_id, &denied, None).is_err());
+        assert!(gate
+            .authorize(
+                task_id,
+                turn_id,
+                &WorkspaceAction::OfflineCargoTest { test_filter: None },
+                None
+            )
+            .is_err());
+        assert!(!gate.allows_automatic_project_guidance());
+        assert_eq!(requests, [allowed.clone(), allowed, denied]);
     }
 }

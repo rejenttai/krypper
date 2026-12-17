@@ -14,7 +14,9 @@ use uuid::Uuid;
 
 #[path = "turn/permission.rs"]
 mod permission;
-pub(crate) use self::permission::{ActionPermissionGate, ProcessInterruptRegistrar};
+pub(crate) use self::permission::{
+    ActionPermissionGate, PermissionPrompt, ProcessInterruptRegistrar,
+};
 
 #[path = "turn/bounded_loop.rs"]
 mod bounded_loop;

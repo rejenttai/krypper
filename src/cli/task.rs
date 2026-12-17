@@ -98,6 +98,7 @@ where
         TaskHost {
             use_config,
             workspace_reads_only: false,
+            workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: None,
             bind_cancellation: None,
@@ -138,6 +139,7 @@ impl std::error::Error for FrontendDeliveryFailure {
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
+    workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
     pinned_session: Option<TaskSession>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
@@ -161,6 +163,7 @@ pub(super) fn run_pinned_setup_probe(
         TaskHost {
             use_config: false,
             workspace_reads_only: true,
+            workspace_build_prompt: None,
             pinned_session: None,
             pinned_setup_source: Some(source),
             bind_cancellation: None,
@@ -189,6 +192,7 @@ pub(super) fn run_pinned_local_task(
         TaskHost {
             use_config: false,
             workspace_reads_only,
+            workspace_build_prompt: None,
             pinned_session: Some(session),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
@@ -200,13 +204,14 @@ pub(super) fn run_pinned_local_task(
 }
 
 #[cfg(feature = "tui")]
-pub(super) fn run_pinned_frontend_task(
+pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     arguments: &[OsString],
     output: &mut dyn Write,
     session: TaskSession,
-    bind_cancellation: &BindCancellation<'_>,
-    on_answer: &DeliverAnswer<'_>,
+    bind_cancellation: &'a BindCancellation<'a>,
+    on_answer: &'a DeliverAnswer<'a>,
     frontend_usage: bool,
+    workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -217,6 +222,7 @@ pub(super) fn run_pinned_frontend_task(
         TaskHost {
             use_config: true,
             workspace_reads_only: true,
+            workspace_build_prompt,
             pinned_session: Some(session),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
