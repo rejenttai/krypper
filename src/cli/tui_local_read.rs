@@ -2,6 +2,7 @@
 
 use crate::task_lifecycle::TaskSession;
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
+use crate::{prepare_text_input, InputError, InputPart};
 use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -181,17 +182,12 @@ pub fn run_tui_local_model_read_only(
     cancellation: &LocalReadCancellation,
 ) -> io::Result<i32> {
     validate_tui_local_model_name(model)?;
-    if goal.trim().is_empty()
-        || goal.len() > 4096
-        || goal
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-    {
-        return Err(io::Error::new(
+    validate_model_goal(goal).map_err(|_| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a bounded local model goal",
-        ));
-    }
+        )
+    })?;
     let args = [
         "--no-config",
         "--permission-mode",
@@ -260,7 +256,14 @@ pub fn run_tui_session_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiSessionTurn> {
-    let turn = run_session_message_turn(workspace, route, goal, events, cancellation, false)?;
+    let turn = run_session_message_turn(
+        workspace,
+        route,
+        &[InputPart::Text(goal)],
+        events,
+        cancellation,
+        false,
+    )?;
     Ok(TuiSessionTurn {
         exit_code: turn.exit_code,
         final_answer: turn.final_message.map(|message| message.text),
@@ -281,7 +284,14 @@ pub fn run_tui_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiMessageTurn> {
-    run_session_message_turn(workspace, route, goal, events, cancellation, true)
+    run_session_message_turn(
+        workspace,
+        route,
+        &[InputPart::Text(goal)],
+        events,
+        cancellation,
+        true,
+    )
 }
 
 /// Typed delivery of the same bounded metadata envelopes as the JSONL host.
@@ -297,6 +307,20 @@ pub fn run_tui_session_message_events(
 ) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+/// Submit ordered input against the existing explicit session route. Text is
+/// the only executable input today; asset references never cause I/O. The
+/// caller still owns the surrounding thread/UI, and receives typed metadata.
+pub fn run_session_input_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    input: &[InputPart<'_>],
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    run_session_message_turn(workspace, route, input, &mut sink, cancellation, true)
 }
 
 // JsonlSink writes one encoded envelope and flushes it. Adapt that existing
@@ -366,7 +390,7 @@ impl Write for FrontendFrameSink<'_> {
 fn run_session_message_turn(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
-    goal: &str,
+    input: &[InputPart<'_>],
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
     report_usage: bool,
@@ -381,18 +405,16 @@ fn run_session_message_turn(
     })?;
     crate::brain::validate_model_name_for_provider(&route.model, provider)
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
-    if !crate::frontend::configured_models::builtin_session_model_allowed(
-        &route.provider,
-        &route.model,
-    )
-    .map_err(io::Error::other)?
+    let goal = prepare_text_input(input)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
+        .map_err(io::Error::other)?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "catalog model does not support a text-and-tool session",
+            InputError::IncompatibleTextToolModel,
         ));
     }
-    validate_model_goal(goal)?;
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
@@ -478,18 +500,9 @@ fn final_message(
 }
 
 fn validate_model_goal(goal: &str) -> io::Result<()> {
-    if goal.trim().is_empty()
-        || goal.len() > 4096
-        || goal
-            .chars()
-            .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\t'))
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a bounded model goal",
-        ));
-    }
-    Ok(())
+    prepare_text_input(&[InputPart::Text(goal)])
+        .map(|_| ())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))
 }
 
 /// Validate a local pilot model before starting a task.
@@ -518,6 +531,61 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn typed_submission_rejects_non_executable_input_before_binding_or_delivery() {
+        let root = crate::test_support::TempDir::with_prefix("rejentt-typed-admission-");
+        let workspace = super::LocalReadWorkspace::capture(root.path()).unwrap();
+        let mut route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+        };
+        let cancellation = super::LocalReadCancellation::default();
+        let check = |route: &_, parts: &[_], expected| {
+            let error = super::run_session_input_events(
+                &workspace,
+                route,
+                parts,
+                &cancellation,
+                &mut |_| panic!("rejected input must not emit an event"),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert_eq!(
+                error
+                    .get_ref()
+                    .and_then(|cause| cause.downcast_ref::<super::InputError>()),
+                Some(&expected)
+            );
+            assert!(cancellation.0.lock().unwrap().task_flag.is_none());
+        };
+        check(
+            &route,
+            &[
+                super::InputPart::Text("valid"),
+                super::InputPart::Image {
+                    url: "https://example.invalid/image",
+                },
+            ],
+            super::InputError::MultiplePartsUnsupported,
+        );
+        check(
+            &route,
+            &[super::InputPart::LocalImage {
+                path: std::path::Path::new("absent.png"),
+            }],
+            super::InputError::UnsupportedLocalImage,
+        );
+        route.provider = "gemini".into();
+        route.model = "gemini-3.1-flash-tts-preview".into();
+        check(
+            &route,
+            &[super::InputPart::Text("valid")],
+            super::InputError::IncompatibleTextToolModel,
+        );
+    }
 
     #[test]
     fn typed_sink_delivers_original_envelopes_and_stops_on_disconnect() {
@@ -612,7 +680,12 @@ mod tests {
             .err()
             .expect("audio-only model cannot start a text-and-tool session");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("text-and-tool session"));
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<InputError>()),
+            Some(&InputError::IncompatibleTextToolModel),
+        );
         assert!(output.is_empty());
         assert!(control.0.lock().unwrap().task_flag.is_none());
     }

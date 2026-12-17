@@ -2,7 +2,7 @@
 
 use crate::brain::provider_descriptors;
 use crate::catalog_data::{
-    embedded_model_index, session_model_supported, ModelCatalogIndex, ModelSpec,
+    embedded_model_index, model_is_session_selectable, ModelCatalogIndex, ModelSpec,
 };
 use crate::routing::ProviderReadiness;
 use std::collections::BTreeMap;
@@ -56,7 +56,7 @@ fn project<'a>(
                 models.entry(model.id.as_str()).or_insert(model);
             }
         }
-        models.retain(|_, model| session_model_supported(model));
+        models.retain(|_, model| model_is_session_selectable(model));
         if !models.is_empty() {
             groups.push(ConfiguredModelGroup {
                 provider_id: descriptor.selector,
@@ -69,30 +69,8 @@ fn project<'a>(
     groups
 }
 
-/// Use the same first matching built-in catalog and eligibility as the picker.
-/// Unknown IDs still follow ordinary host routing. This checks metadata only,
-/// not configuration, credentials, or authority to send a request.
 #[cfg(feature = "tui")]
-pub fn builtin_session_model_allowed(
-    provider: &str,
-    model: &str,
-) -> Result<bool, serde_json::Error> {
-    let Some(provider) = crate::brain::ModelProvider::parse(provider) else {
-        return Ok(true);
-    };
-    let Some(descriptor) = provider_descriptors()
-        .iter()
-        .find(|entry| entry.provider == provider)
-    else {
-        return Ok(true);
-    };
-    let index = embedded_model_index()?;
-    Ok(descriptor
-        .catalog_provider_ids
-        .iter()
-        .find_map(|catalog| index.get(catalog, model))
-        .is_none_or(session_model_supported))
-}
+pub use crate::catalog_data::builtin_text_tool_session_supported as builtin_session_model_allowed;
 
 #[cfg(test)]
 mod tests {
