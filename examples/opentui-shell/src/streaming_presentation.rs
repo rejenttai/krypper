@@ -25,6 +25,7 @@ pub(crate) enum PresentationError {
 
 pub(crate) struct AssistantMessage {
     document: Markdown,
+    status: Text,
     pending: String,
     max_bytes: usize,
     closed: bool,
@@ -35,9 +36,15 @@ impl AssistantMessage {
     /// The caller supplies the existing message/presentation byte budget.
     pub(crate) fn mount(app: &App, transcript: &ScrollBox, max_bytes: usize) -> Self {
         let document = Markdown::new(app).streaming(true).shrink(0.0);
+        let status = Text::new(app, "Streaming · unconfirmed")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0);
+        transcript.add(&status);
         transcript.add(&document);
         Self {
             document,
+            status,
             pending: String::new(),
             max_bytes,
             closed: false,
@@ -101,6 +108,7 @@ impl AssistantMessage {
         }
         // Canonical completion supersedes the unpainted preview as well.
         self.pending = String::new();
+        self.status.visible(false);
         self.close();
         Ok(())
     }
@@ -114,6 +122,7 @@ impl AssistantMessage {
         if !pending.is_empty() {
             self.document.append(&pending);
         }
+        self.status.set_text("Interrupted · unconfirmed reply");
         self.close();
         Ok(())
     }
@@ -201,6 +210,8 @@ mod tests {
             message.document.markdown(),
             "Partial answer\n\n```rust\nfn main() {}"
         );
+        assert!(message.status.is_visible());
+        assert_eq!(message.status.text(), "Interrupted · unconfirmed reply");
         assert_eq!(shell.draft.text(), "unsent draft");
         assert!(shell.draft.is_focused());
         assert_eq!(message.append("late"), Err(PresentationError::Closed));

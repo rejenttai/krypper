@@ -898,7 +898,9 @@ impl OpenAiCompatibleDecisionSource {
                 cancellation,
                 |frame| {
                     assembled.push(frame)?;
-                    if advertised_tools.contains("complete_task") {
+                    if advertised_tools.contains("complete_task")
+                        && !task_cancellation_requested(cancellation)
+                    {
                         if let Some(deliver) = on_result.as_mut() {
                             if let Some(text) = assembled.observe_completion() {
                                 deliver(text);

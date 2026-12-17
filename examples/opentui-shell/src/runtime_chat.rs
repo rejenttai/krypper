@@ -264,7 +264,9 @@ impl Chat {
                 chat.cancel(cx.app());
                 chat.title.set(cx.app(), TitleMode::Idle);
                 cx.app().quit();
-            } else if key.matches("esc") && keys.borrow().running.is_some() {
+            } else if key.matches("esc")
+                && (keys.borrow().running.is_some() || keys.borrow().queue_ready)
+            {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().cancel(cx.app());
@@ -293,7 +295,12 @@ impl Chat {
             .set_text(self.queued.as_ref().map_or_else(String::new, |queued| {
                 let preview: String = queued.goal.chars().take(80).collect();
                 let preview = preview.replace(['\n', '\t'], " ");
-                format!("↳ Queued next request: {preview} · Alt+Up to edit")
+                let status = if self.queue_armed || self.queue_ready {
+                    "Queued next request"
+                } else {
+                    "Held request"
+                };
+                format!("↳ {status}: {preview} · Alt+Up to edit")
             }));
         self.shell.resize(app.size().0, app.size().1);
     }
@@ -466,12 +473,19 @@ impl Chat {
     }
 
     fn cancel(&mut self, app: &App) {
+        // Withdrawal of a pending request is independent of whether the
+        // preceding invocation is still cancellable.
+        let held = self.queue_ready || self.queue_armed;
+        self.queue_ready = false;
+        self.queue_armed = false;
+        if held {
+            self.show_queue(app);
+            self.shell.footer.set_text("Queue held · Alt+Up to edit");
+        }
         if let Some(running) = &self.running {
             if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
             }
-            self.queue_ready = false;
-            self.queue_armed = false;
             running.cancellation.request();
             self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
@@ -737,6 +751,7 @@ impl Chat {
         self.queue_ready =
             self.queue_armed && confirmed_reply && !cancelled && !delivery_incomplete;
         self.queue_armed = false;
+        self.show_queue(app);
         if self.queued.is_some() && !self.queue_ready {
             summary.push_str(" · Queue held · Alt+Up to edit");
         }
