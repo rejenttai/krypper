@@ -131,16 +131,10 @@ pub(super) fn run_task_turns(
                 task_id: task_id.to_string(),
                 turn_id: turn_id.to_string(),
             };
-            if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, start) {
-                if !frontend_progress {
-                    return Err(cause);
-                }
-                usage_stream_damaged = true;
-                usage_turn_announced = false;
-                usage_delivery_error = Some(cause);
-            } else {
-                usage_turn_announced = true;
-            }
+            // Require the initial boundary before any model decision. Once
+            // execution starts, presentation failures must preserve its outcome.
+            write_stream_event(writers, &mut stream_event_sequence, start)?;
+            usage_turn_announced = true;
         }
     }
     loop {
@@ -1403,11 +1397,12 @@ mod text_stream_tests {
     }
 
     #[test]
-    fn frontend_delivery_failure_preserves_execution_and_stops_writes() {
+    fn frontend_delivery_failure_respects_execution_boundary() {
         struct RejectFrame {
             target: usize,
             writes: usize,
             partial: bool,
+            reject_flush: bool,
             bytes: Vec<u8>,
         }
         impl Write for RejectFrame {
@@ -1422,11 +1417,56 @@ mod text_stream_tests {
                 self.bytes.write(bytes)
             }
             fn flush(&mut self) -> io::Result<()> {
+                if self.reject_flush {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
                 Ok(())
             }
         }
+
+        // A rejected initial boundary must not invoke the decision source,
+        // whether delivery fails before writing, mid-frame, or on flush.
+        for (partial, reject_flush) in [(false, false), (true, false), (false, true)] {
+            let mut stdout = RejectFrame {
+                target: if reject_flush { usize::MAX } else { 1 },
+                writes: 0,
+                partial,
+                reject_flush,
+                bytes: Vec::new(),
+            };
+            let calls = Rc::new(RefCell::new(TextDecisionCalls::default()));
+            let source = ModelDecisionSource::from_source_for_test(
+                AdapterId::new("frontend-start-failure"),
+                TextDecisionProbe {
+                    calls: Rc::clone(&calls),
+                    continue_after_text: false,
+                },
+            );
+            let (run, _, _, _) = drive_text_source_to_outputs(
+                source,
+                false,
+                None,
+                false,
+                true,
+                TestTaskOutput {
+                    frontend_progress: true,
+                    stdout: &mut stdout,
+                    stderr: &mut Vec::new(),
+                    usage_route: None,
+                    model_usage_jsonl: false,
+                    task_start_event: true,
+                    cancellation: None,
+                },
+            );
+            let error = run.err().expect("initial delivery must stop execution");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(calls.borrow().metadata, 0);
+            assert_eq!(calls.borrow().streaming, 0);
+            assert_eq!(stdout.writes, 1 + usize::from(partial));
+        }
+
         // Obtain the exact normal frame count, including lifecycle/position
-        // events between continued turns. Reject each frame in turn.
+        // events between continued turns. Reject each post-start frame in turn.
         let mut baseline = Vec::new();
         let (run, _, _, _) = drive_text_source_to_outputs(
             continuing_usage_probe(),
@@ -1447,12 +1487,13 @@ mod text_stream_tests {
         assert!(run.unwrap().usage_delivery_error.is_none());
         let frames = baseline.iter().filter(|byte| **byte == b'\n').count();
         assert!(frames >= 7);
-        for target in 1..=frames {
+        for target in 2..=frames {
             for partial in [false, true] {
                 let mut stdout = RejectFrame {
                     target,
                     writes: 0,
                     partial,
+                    reject_flush: false,
                     bytes: Vec::new(),
                 };
                 let (run, session, task_id, _) = drive_text_source_to_outputs(
