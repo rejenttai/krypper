@@ -227,6 +227,8 @@ pub struct TuiFinalMessage {
     pub task_id: uuid::Uuid,
     pub turn_id: uuid::Uuid,
     pub text: String,
+    /// True when the cleaned reply exceeded the legacy 4096-character limit.
+    pub truncated: bool,
 }
 
 pub struct TuiMessageTurn {
@@ -440,23 +442,18 @@ fn final_message(
     turn_id: uuid::Uuid,
     result: &str,
 ) -> TuiFinalMessage {
+    let mut clean = result.chars().filter(|ch| {
+        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || *ch == '\n'
+    });
+    let text = clean.by_ref().take(4096).collect();
     TuiFinalMessage {
         session_id,
         task_id,
         turn_id,
-        text: clean_chat_answer(result),
+        text,
+        truncated: clean.next().is_some(),
     }
-}
-
-fn clean_chat_answer(result: &str) -> String {
-    result
-        .chars()
-        .filter(|ch| {
-            !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-                || *ch == '\n'
-        })
-        .take(4096)
-        .collect()
 }
 
 fn validate_model_goal(goal: &str) -> io::Result<()> {
@@ -537,21 +534,22 @@ mod tests {
             "canonical answer",
         );
         let result = complete_frontend_result(
-            Err(io::Error::other(super::super::task::FrontendDeliveryFailure {
-                exit_code: 0,
-                cause: io::ErrorKind::BrokenPipe.into(),
-            })),
+            Err(io::Error::other(
+                super::super::task::FrontendDeliveryFailure {
+                    exit_code: 0,
+                    cause: io::ErrorKind::BrokenPipe.into(),
+                },
+            )),
             Some(reply.clone()),
         )
         .unwrap();
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.final_message, Some(reply.clone()));
         assert!(result.event_delivery_error.is_some());
-        assert!(complete_frontend_result(
-            Err(io::Error::other("execution failed")),
-            Some(reply),
-        )
-        .is_err());
+        assert!(
+            complete_frontend_result(Err(io::Error::other("execution failed")), Some(reply),)
+                .is_err()
+        );
     }
 
     #[test]
@@ -565,10 +563,17 @@ mod tests {
             (reply.session_id, reply.task_id, reply.turn_id),
             (session, task, turn)
         );
-        assert_eq!(reply.text, clean_chat_answer(result));
         assert_eq!(reply.text, "ภาษาไทย\nanswer[31m");
+        assert!(!reply.truncated);
         let large = "x".repeat(4097);
-        assert_eq!(final_message(session, task, turn, &large).text.len(), 4096);
+        let limited = final_message(session, task, turn, &large);
+        assert_eq!(limited.text.len(), 4096);
+        assert!(limited.truncated);
+        let exact = format!("{}\u{202e}", "ก".repeat(4096));
+        assert!(!final_message(session, task, turn, &exact).truncated);
+        assert!(final_message(session, task, turn, "\u{202e}")
+            .text
+            .is_empty());
     }
 
     #[test]

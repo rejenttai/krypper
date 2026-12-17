@@ -343,7 +343,9 @@ pub(super) fn run_task_turns(
                             }
                             let action = selection.action.clone();
                             if let Some(report) = decision_source.take_observation_compaction() {
-                                if frontend_progress && usage_turn_announced && !usage_stream_damaged
+                                if frontend_progress
+                                    && usage_turn_announced
+                                    && !usage_stream_damaged
                                 {
                                     let event = StreamEvent::TaskPhaseChanged {
                                         task_id: task_id.to_string(),
