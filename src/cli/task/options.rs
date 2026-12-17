@@ -505,6 +505,23 @@ mod usage_tests {
     use super::*;
 
     #[test]
+    fn advisory_usage_route_does_not_require_the_cli_opt_in() {
+        for (provider, model, eligible) in [
+            ("ollama", "qwen3:8b", true),
+            ("groq", "model", true),
+            ("anthropic", "model", false),
+            ("cloudflare", "@cf/meta/model", true),
+            ("groq", "/tmp/fixture", false),
+        ] {
+            let args = ["--json", "--provider", provider, "--model", model]
+                .map(OsString::from);
+            let parsed = parse_task_arguments(&args).unwrap();
+            assert_eq!(parsed.final_usage_route(), None);
+            assert_eq!(parsed.eligible_final_usage_route().is_some(), eligible);
+        }
+    }
+
+    #[test]
     fn typed_usage_requires_json_and_an_explicit_bounded_supported_route() {
         let parse = |args: &[&str]| {
             parse_task_arguments(&args.iter().map(OsString::from).collect::<Vec<_>>())

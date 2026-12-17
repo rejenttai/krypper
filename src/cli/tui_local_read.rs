@@ -266,6 +266,87 @@ pub fn run_tui_session_message_turn(
     run_session_message_turn(workspace, route, goal, events, cancellation, true)
 }
 
+/// Typed delivery of the same bounded metadata envelopes as the JSONL host.
+/// The callback executes synchronously on the task worker. Consumers should
+/// use bounded backpressure and return an error when disconnected.
+/// Final assistant content is still returned separately, not fabricated deltas.
+pub fn run_tui_session_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+// JsonlSink writes one encoded envelope and flushes it. Adapt that existing
+// transport here, not in each renderer. No unbounded capture or second bus.
+const FRONTEND_FRAME_LIMIT: usize = 16 * 1024;
+
+struct FrontendFrameSink<'a> {
+    deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    pending: Vec<u8>,
+    next_sequence: u64,
+    failed: bool,
+}
+
+impl<'a> FrontendFrameSink<'a> {
+    fn new(
+        deliver: &'a mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    ) -> Self {
+        Self {
+            deliver,
+            pending: Vec::new(),
+            next_sequence: 1,
+            failed: false,
+        }
+    }
+}
+
+impl Write for FrontendFrameSink<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.failed || bytes.len() > FRONTEND_FRAME_LIMIT.saturating_sub(self.pending.len()) {
+            self.failed = true;
+            return Err(io::Error::other("frontend event transport unavailable"));
+        }
+        self.pending.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other("frontend event transport unavailable"));
+        }
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let result = (|| {
+            if self.pending.last() != Some(&b'\n') {
+                return Err(io::Error::other("incomplete frontend event"));
+            }
+            let event: crate::streaming::StreamEnvelope = serde_json::from_slice(&self.pending)
+                .map_err(|_| io::Error::other("invalid frontend event"))?;
+            if event.version != crate::streaming::STREAM_ENVELOPE_VERSION
+                || event.sequence != self.next_sequence
+            {
+                return Err(io::Error::other("unexpected frontend event sequence"));
+            }
+            let next = self
+                .next_sequence
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("frontend event sequence exhausted"))?;
+            (self.deliver)(event)?;
+            self.next_sequence = next;
+            Ok(())
+        })();
+        self.failed = result.is_err();
+        self.pending.clear();
+        result
+    }
+}
+
 fn run_session_message_turn(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -395,6 +476,33 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_sink_delivers_original_envelopes_and_stops_on_disconnect() {
+        use crate::streaming::{EventSink, JsonlSink, StreamEnvelope, StreamEvent};
+        let mut received = Vec::new();
+        let mut deliver = |event: StreamEnvelope| {
+            if event.sequence == 2 {
+                return Err(io::ErrorKind::BrokenPipe.into());
+            }
+            received.push(event);
+            Ok(())
+        };
+        let mut sink = JsonlSink::new(FrontendFrameSink::new(&mut deliver));
+        let envelope = |sequence| StreamEnvelope {
+            version: crate::streaming::STREAM_ENVELOPE_VERSION,
+            sequence,
+            event: StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        };
+        sink.send(&envelope(1)).unwrap();
+        assert!(sink.send(&envelope(2)).is_err());
+        assert!(sink.send(&envelope(3)).is_err());
+        drop(sink);
+        assert_eq!(received, vec![envelope(1)]);
+    }
 
     #[test]
     fn final_message_preserves_authoritative_identity_and_legacy_text_boundary() {
