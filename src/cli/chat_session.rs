@@ -7,9 +7,7 @@ use super::settings::{
     ensure_private_permissions_with_source, open_private_file, persist_private_file,
     user_settings_paths, CredentialFileLock,
 };
-use crate::task_lifecycle::{
-    TaskSession, TaskState, TurnState, MAX_TASK_SESSION_CHECKPOINT_BYTES,
-};
+use crate::task_lifecycle::{TaskSession, TaskState, TurnState, MAX_TASK_SESSION_CHECKPOINT_BYTES};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -26,7 +24,7 @@ pub struct ChatSession {
 }
 
 impl ChatSession {
-    /// Create and save an empty chat with real Core session and primary task IDs.
+    /// Create and save an empty chat with a stable thread identity.
     pub fn new(workspace: &Path) -> io::Result<Self> {
         Self::create_at(workspace, &session_directory()?)
     }
@@ -37,14 +35,10 @@ impl ChatSession {
         Self::resume_at(id, workspace, &session_directory()?)
     }
 
-    pub fn id(&self) -> Uuid {
+    /// The public chat identifier is the existing Core session ID, not a task ID.
+    /// Internal execution tasks keep their own lifecycle identities.
+    pub fn thread_id(&self) -> Uuid {
         self.session.id()
-    }
-
-    /// Stable first task identity. Subsequent submissions may create additional
-    /// real tasks in this same session because terminal Core tasks cannot reopen.
-    pub fn primary_task_id(&self) -> Uuid {
-        self.session.list_tasks()[0].id()
     }
 
     /// Deterministic, bounded first-message title (no extra model request).
@@ -84,20 +78,21 @@ impl ChatSession {
                 "expected a bounded chat message",
             ));
         }
-        let primary = self.primary_task_id();
         let initial = self.session.list_tasks().len() == 1
             && self.session.list_tasks()[0].state() == TaskState::Pending;
         if !initial
-            && self.session.list_tasks().iter().any(|task| {
-                matches!(task.state(), TaskState::Pending | TaskState::Running)
-            })
+            && self
+                .session
+                .list_tasks()
+                .iter()
+                .any(|task| matches!(task.state(), TaskState::Pending | TaskState::Running))
         {
             return Err(io::Error::other(
                 "chat has unfinished work; recover it before a new submission",
             ));
         }
         let task_id = if initial {
-            primary
+            self.session.list_tasks()[0].id()
         } else {
             self.session.create_task(goal).id()
         };
@@ -239,11 +234,13 @@ mod tests {
         let state = TempDir::with_prefix("rejentt-chat-state-");
         let directory = state.path().join("sessions");
         let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
-        let id = chat.id();
-        let primary = chat.primary_task_id();
+        let id = chat.thread_id();
+        assert_eq!(id, chat.session().id());
+        let first_task = chat.session().list_tasks()[0].id();
         assert_eq!(chat.title(), NEW_CHAT);
         let (first, first_turn) = chat.begin_submission("Fix parser\nMore details").unwrap();
-        assert_eq!(first, primary);
+        assert_eq!(first, first_task);
+        assert_ne!(first, id);
         assert_eq!(chat.title(), "Fix parser");
         assert!(chat.begin_submission("not concurrent").is_err());
         assert!(chat.save().is_err());
@@ -252,13 +249,13 @@ mod tests {
         assert!(ChatSession::resume_at(id, workspace.path(), &directory).is_err());
         drop(chat);
         let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
-        assert_eq!(chat.id(), id);
-        assert_eq!(chat.primary_task_id(), primary);
+        assert_eq!(chat.thread_id(), id);
+        assert_eq!(chat.session().list_tasks()[0].id(), first_task);
         assert_eq!(chat.title(), "Fix parser");
         let (second, second_turn) = chat.begin_submission("Follow up").unwrap();
         assert_ne!(second, first);
         assert_ne!(second_turn, first_turn);
-        assert_eq!(chat.id(), id);
+        assert_eq!(chat.thread_id(), id);
         assert_eq!(chat.title(), "Fix parser");
         finish(&mut chat, second, second_turn);
         chat.save().unwrap();
@@ -266,8 +263,8 @@ mod tests {
         let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
         assert_eq!(chat.session().list_tasks().len(), 2);
         let other = ChatSession::create_at(workspace.path(), &directory).unwrap();
-        assert_ne!(other.id(), id);
-        assert_ne!(other.primary_task_id(), primary);
+        assert_ne!(other.thread_id(), id);
+        assert_ne!(other.session().list_tasks()[0].id(), first_task);
         assert_eq!(other.title(), NEW_CHAT);
     }
 
@@ -278,7 +275,7 @@ mod tests {
         let state = TempDir::with_prefix("rejentt-chat-state-");
         let directory = state.path().join("sessions");
         let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
-        let id = chat.id();
+        let id = chat.thread_id();
         drop(chat);
         assert!(ChatSession::resume_at(id, other.path(), &directory).is_err());
     }

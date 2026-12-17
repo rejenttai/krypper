@@ -38,14 +38,16 @@ is introduced.
 ## Local chat lifetime and checkpoints
 
 The host now has an opt-in `ChatSession` owner around the existing Core
-`TaskSession`. A new chat has a real session ID and a pending primary task ID;
-the first accepted submission names that task and supplies a bounded title
-derived from its first nonempty line. Later submissions keep the same session
-and primary identity while using actual new Core tasks when previous tasks
-are terminal. Do not reopen terminal Core tasks to simulate chat continuity.
+`TaskSession`. The user-facing Thread ID is the existing Core session UUID.
+There is no second public chat identifier or primary Task ID. The initial
+pending Core task binds the workspace; the first accepted submission names
+that task and supplies a bounded title derived from its first nonempty line.
+Later submissions keep the Thread ID while using actual new Core tasks when
+previous tasks are terminal. Task IDs and Turn IDs remain execution identities.
+Do not reopen terminal Core tasks to simulate chat continuity.
 
 The host can save and resume validated private lifecycle checkpoints by
-session ID in the ordinary user's `sessions` directory. A nonblocking
+Thread ID in the ordinary user's `sessions` directory. A nonblocking
 per-session lock prevents two live writers. No expiration or automatic
 deletion is added. Explicit workspace restoration rebinds later tasks to
 the validated directory. Saving while a turn is running is rejected by the

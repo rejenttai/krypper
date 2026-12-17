@@ -262,48 +262,47 @@ where
     }
 
     let mut owned_session;
-    let (session, task_id, turn_id, goal, history_start) =
-        if let Some(chat) = host.retained_chat {
-            if early_task_session.is_some()
-                || host.pinned_session.is_some()
-                || workspace.is_some()
-                || resume.is_some()
-            {
-                return usage_error(error, Some("task"), "conflicting chat workspace");
-            }
-            let Some(goal) = goal else {
-                return usage_error(error, Some("task"), "chat needs a goal");
-            };
-            let (task_id, turn_id) = chat.begin_submission(&goal)?;
-            (chat.session_mut(), task_id, turn_id, goal, None)
-        } else {
-            let prepared = match (early_task_session, host.pinned_session) {
-                (Some(prepared), None) => Ok(prepared),
-                (None, Some(session)) if workspace.is_none() && resume.is_none() => match goal {
-                    Some(goal) => prepare_new_task_session(session, goal),
-                    None => return usage_error(error, Some("task"), "local read needs a goal"),
-                },
-                (None, None) => prepare_task_session(
-                    goal,
-                    workspace.as_deref(),
-                    resume.as_deref(),
-                    task_history_after.as_deref(),
-                ),
-                _ => return usage_error(error, Some("task"), "conflicting task workspace"),
-            };
-            let PreparedTaskSession {
-                session,
-                task_id,
-                turn_id,
-                goal,
-                history_start,
-            } = match prepared {
-                Ok(prepared) => prepared,
-                Err(cause) => return report_task_session_setup_error(cause, cursor_errors_json, error),
-            };
-            owned_session = session;
-            (&mut owned_session, task_id, turn_id, goal, history_start)
+    let (session, task_id, turn_id, goal, history_start) = if let Some(chat) = host.retained_chat {
+        if early_task_session.is_some()
+            || host.pinned_session.is_some()
+            || workspace.is_some()
+            || resume.is_some()
+        {
+            return usage_error(error, Some("task"), "conflicting chat workspace");
+        }
+        let Some(goal) = goal else {
+            return usage_error(error, Some("task"), "chat needs a goal");
         };
+        let (task_id, turn_id) = chat.begin_submission(&goal)?;
+        (chat.session_mut(), task_id, turn_id, goal, None)
+    } else {
+        let prepared = match (early_task_session, host.pinned_session) {
+            (Some(prepared), None) => Ok(prepared),
+            (None, Some(session)) if workspace.is_none() && resume.is_none() => match goal {
+                Some(goal) => prepare_new_task_session(session, goal),
+                None => return usage_error(error, Some("task"), "local read needs a goal"),
+            },
+            (None, None) => prepare_task_session(
+                goal,
+                workspace.as_deref(),
+                resume.as_deref(),
+                task_history_after.as_deref(),
+            ),
+            _ => return usage_error(error, Some("task"), "conflicting task workspace"),
+        };
+        let PreparedTaskSession {
+            session,
+            task_id,
+            turn_id,
+            goal,
+            history_start,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(cause) => return report_task_session_setup_error(cause, cursor_errors_json, error),
+        };
+        owned_session = session;
+        (&mut owned_session, task_id, turn_id, goal, history_start)
+    };
     #[cfg(target_os = "linux")]
     if let (Some(configuration), Some(settings_path)) = (
         offline_process_configuration.as_ref(),
