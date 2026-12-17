@@ -122,10 +122,27 @@ pub fn session_model_default() -> io::Result<crate::frontend::session_model::Ses
         Some(defaults) if defaults.routing_mode == config::RoutingMode::Automatic => {
             Ok(SessionModelDefault::Automatic)
         }
-        Some(defaults) => Ok(SessionModelDefault::Manual(SessionModelRoute {
-            provider: defaults.provider.unwrap_or_else(|| "ollama".to_owned()),
-            model: defaults.model,
-        })),
+        Some(defaults) => {
+            let provider = defaults.provider.unwrap_or_else(|| "ollama".to_owned());
+            // A saved preference is ID-only. Bind a custom default once at
+            // session startup, using the same trusted snapshot as /model.
+            let connection_binding = if crate::brain::ModelProvider::parse(&provider).is_some() {
+                None
+            } else {
+                configured_session_model_groups_for_current_user()?
+                    .into_iter()
+                    .find(|group| {
+                        group.provider_id == provider
+                            && group.models.iter().any(|row| row.id == defaults.model)
+                    })
+                    .and_then(|group| group.connection_binding)
+            };
+            Ok(SessionModelDefault::Manual(SessionModelRoute {
+                provider,
+                model: defaults.model,
+                connection_binding,
+            }))
+        }
     }
 }
 

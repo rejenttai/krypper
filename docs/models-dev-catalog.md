@@ -104,18 +104,24 @@ Catalog setup keeps the strict version-1 profile file and its existing
 16-profile and 64 KiB limits. A display label such as `Catalog v1: ID` alone
 never links a manual profile. The private, adjacent
 `provider-profiles.catalog-links-v1.json` contains only fingerprints of
-confirmed profile bindings. Changing the endpoint, protocol, label, credential
+confirmed profile bindings and opaque generations for new connections.
+Changing the endpoint, protocol, label, credential
 reference or ID invalidates the association; disabling and re-enabling the
 same binding retains it. Older readers can still use the original profile file.
 Missing or unreadable links leave manual selection available, but do not admit
-a native catalog route. If the links file is damaged, restore its matching
-private backup before saving changes, or move it aside with setup stopped and
+a native catalog route. You can still disable profiles. If the links file is
+damaged, restore its matching private backup before saving changes, or move it aside with setup stopped and
 use fresh IDs to reconnect. Reset removes the links along with the profiles.
 
 The native picker and submission path reject catalog-linked models explicitly
 marked deprecated, without tool calling, or without text input or output.
 Unknown attributes are not verification. The task uses the admitted profile
 and credential snapshot, not another destination read later under the same ID.
+An active native route is bound to the confirmed connection when selected.
+If that connection changes, reselect the model before sending another turn.
+Refreshing a key on the same connection does not require reselection. An
+explicit environment key takes precedence over the saved store; a keyless
+route does not need access to that store.
 For Vertex Chat Completions, a Gemini catalog ID such as `gemini-3.5-flash`
 remains unchanged in the picker and becomes `google/gemini-3.5-flash` on the
 wire. This mapping does not apply to other connections.

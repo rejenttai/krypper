@@ -373,6 +373,7 @@ fn run_session_message_turn(
             &route.provider,
             &route.model,
             SESSION_MAX_ACTIONS,
+            route.connection_binding,
         )?)
     };
     let args = session_turn_arguments(route, goal);
@@ -588,6 +589,7 @@ mod tests {
             let route = crate::frontend::session_model::SessionModelRoute {
                 provider: provider.to_owned(),
                 model: "fixture-model".to_owned(),
+                connection_binding: None,
             };
             let args = session_turn_arguments(&route, "Fixture goal");
             assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));

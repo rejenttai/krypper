@@ -312,6 +312,7 @@ fn native_session_filters_image_models_and_runs_the_selected_text_route() {
         credential_ref: Some("profile:fixture:api-key".into()),
     };
     add_profile(&home.path().join("rejentt/provider-profiles.json"), profile).unwrap();
+    std::fs::create_dir_all(home.path().join("rejentt/credentials.json")).unwrap();
     let groups = crate::cli::configured_session_model_groups_for_current_user().unwrap();
     let group = groups
         .iter()
@@ -326,6 +327,7 @@ fn native_session_filters_image_models_and_runs_the_selected_text_route() {
             &SessionModelRoute {
                 provider: "fixture".into(),
                 model: model.into(),
+                connection_binding: group.connection_binding,
             },
             "offline test",
             &mut Vec::new(),
@@ -391,24 +393,40 @@ fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
         .models
         .iter()
         .any(|row| row.id == "gemini-2.5-flash-tts"));
-    assert!(prepare_session_profile_source("fixture", "gemini-2.5-flash-tts", 1).is_err());
-    assert!(prepare_session_profile_source("fixture", "not-in-catalog", 1).is_err());
+    assert!(prepare_session_profile_source(
+        "fixture",
+        "gemini-2.5-flash-tts",
+        1,
+        group.connection_binding
+    )
+    .is_err());
+    assert!(prepare_session_profile_source(
+        "fixture",
+        "not-in-catalog",
+        1,
+        group.connection_binding
+    )
+    .is_err());
     {
         let _busy = lock_provider_settings(&paths).unwrap();
         assert!(
-            matches!(prepare_session_profile_source("fixture", model, 1), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+            matches!(prepare_session_profile_source("fixture", model, 1, group.connection_binding), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
         );
     }
-    let mut source = prepare_session_profile_source("fixture", model, 1).unwrap();
+    let mut source =
+        prepare_session_profile_source("fixture", model, 1, group.connection_binding).unwrap();
     let replacement = ProviderProfile {
         endpoint: "https://replacement.invalid/v1/chat/completions".into(),
-        catalog_provider_id: None,
         ..profile
     };
-    replace_profile(&paths.provider_profiles, replacement).unwrap();
     let _changed =
         RestoreEnvironmentVariable::set("REJENTT_PROVIDER_FIXTURE_API_KEY", "fixture-next");
-    assert!(prepare_session_profile_source("fixture", model, 1).is_err());
+    // The broader mutation fence changes during key and profile updates.
+    // An in-memory route to the same approved connection remains valid.
+    crate::cli::settings::advance_provider_profile_epoch(&paths).unwrap();
+    assert!(prepare_session_profile_source("fixture", model, 1, group.connection_binding).is_ok());
+    replace_profile(&paths.provider_profiles, replacement).unwrap();
+    assert!(prepare_session_profile_source("fixture", model, 1, group.connection_binding).is_err());
     assert_eq!(
         source.choose_action("offline fixture", &[]),
         WorkspaceAction::Complete {

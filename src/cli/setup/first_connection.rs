@@ -311,6 +311,7 @@ mod tests {
                 SessionModelDefault::Manual(SessionModelRoute {
                     provider: "ollama".into(),
                     model: "org/local:small".into(),
+                    connection_binding: None,
                 })
             );
             assert!(!paths.credentials.exists());
@@ -360,7 +361,8 @@ mod tests {
                 session_model_default().unwrap(),
                 SessionModelDefault::Manual(SessionModelRoute {
                     provider: "openai".into(),
-                    model: "gpt-4.1".into()
+                    model: "gpt-4.1".into(),
+                    connection_binding: None,
                 })
             );
             assert!(second.confirm().is_err());

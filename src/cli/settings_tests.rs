@@ -1658,8 +1658,17 @@ fn nvidia_reset_reports_vault_and_settings_cleanup_errors_together() {
     let broken_store = paths.nvidia_nim_credentials();
     fs::create_dir_all(&broken_store).unwrap();
     fs::create_dir(&paths.permission_mode).unwrap();
+    let links = crate::cli::provider_profiles::catalog_links_path(&paths.provider_profiles);
+    fs::create_dir(&links).unwrap();
+    fs::write(&paths.model_evidence, b"fixture evidence").unwrap();
 
     let diagnostic = remove_settings(&paths).unwrap_err().to_string();
+    assert!(
+        diagnostic.contains("provider catalog links"),
+        "{diagnostic}"
+    );
+    assert!(!paths.model_evidence.exists());
+    assert!(links.is_dir());
     assert!(
         diagnostic.contains(&broken_store.display().to_string()),
         "{diagnostic}"

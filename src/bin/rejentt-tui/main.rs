@@ -1122,7 +1122,7 @@ fn interact(
                         .as_deref_mut()
                         .and_then(local_read::LocalTask::session_model_mut)
                     {
-                        if selection.select(menu.groups(), provider, model) {
+                        if selection.select(menu.groups(), &provider, model) {
                             finishes_activation = true;
                             model_menu = None;
                             palette = None;

@@ -4,7 +4,8 @@ use super::{
     UserSettingsPaths,
 };
 use crate::cli::provider_profiles::{
-    load_provider_profiles, save_provider_profiles, validate_profile, ProviderProfile,
+    load_provider_profiles, save_provider_profiles, save_revoked_profiles, validate_profile,
+    ProviderProfile,
 };
 use crate::cli::settings::{provider_profile_epoch, sync_provider_profile_directory};
 use std::io::{self, Read, Write};
@@ -36,7 +37,11 @@ fn commit(
         });
     }
     profile.enabled = enabled;
-    save_provider_profiles(&paths.provider_profiles, &profiles)
+    if enabled {
+        save_provider_profiles(&paths.provider_profiles, &profiles)
+    } else {
+        save_revoked_profiles(&paths.provider_profiles, &profiles)
+    }
 }
 
 pub(super) fn run(
@@ -298,7 +303,14 @@ fn activation_can_disable_blocked_http_profile_and_enable_unrelated_https_profil
     assert_ne!(rejected.0, 0);
     assert!(rejected.2.contains("require HTTPS"));
     assert!(!rejected.1.contains("Re-enter"));
+    let links = crate::cli::provider_profiles::catalog_links_path(&paths.provider_profiles);
+    std::fs::write(&links, b"malformed advisory metadata").unwrap();
     assert_eq!(call("blocked-http", false, b"y\n").0, 0);
+    assert_eq!(
+        std::fs::read(&links).unwrap(),
+        b"malformed advisory metadata"
+    );
+    std::fs::remove_file(links).unwrap();
     assert_ne!(
         call("blocked-http", true, b"http://127.0.0.1:8765/v1\ny\n").0,
         0
