@@ -1166,7 +1166,10 @@ impl ProviderMenu {
 
     fn select_provider(&mut self, app: &App, id: &str) {
         let configured = configured_session_model_groups_for_current_user().unwrap_or_default();
-        if configured.iter().any(|group| group_matches_provider(group, id)) {
+        if configured
+            .iter()
+            .any(|group| group_matches_provider(group, id))
+        {
             self.open_models(app, Some(id));
         } else if let Some(reason) = unavailable_reason(id) {
             self.info(app, reason);
@@ -1180,12 +1183,14 @@ impl ProviderMenu {
             );
         } else if catalog_endpoint(id).is_some() {
             self.prepare_profile(app, id, None);
-        } else if let Some(descriptor) = rejentt::brain::provider_descriptor_by_selector(id) {
+        } else if let Some(entry) = browse().ok().into_iter().flatten().find(|entry| {
+            entry.protocol.is_some() && (entry.id == id || entry.aliases.contains(&id))
+        }) {
             self.info(
                 app,
                 &format!(
                     "Configure {} with rejentt setup, then reopen the model menu. No connection tested.",
-                    descriptor.selector
+                    entry.id
                 ),
             );
         } else {
@@ -1197,7 +1202,7 @@ impl ProviderMenu {
     }
 
     fn prepare_profile(&mut self, app: &App, catalog: &str, endpoint: Option<&str>) {
-        match PendingCatalogProfile::prepare_standard(catalog, endpoint) {
+        match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
                 Page::Review(pending),
@@ -1240,7 +1245,7 @@ fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[SessionModelGro
 }
 
 fn group_matches_provider(group: &SessionModelGroup<'_>, provider: &str) -> bool {
-    group.provider_id == provider || group.catalog_provider_id.as_deref() == Some(provider)
+    group.catalog_provider_id.as_deref().unwrap_or(&group.provider_id) == provider
 }
 
 fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
@@ -1284,9 +1289,10 @@ fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<R
 fn review_lines(pending: &PendingCatalogProfile, cols: u16) -> String {
     let width = usize::from(DIALOG_WIDTH.min(cols.saturating_sub(2)).saturating_sub(8)).max(1);
     let text = format!(
-        "Profile: {}\nHTTPS destination:\n{}\nNo test or credential write.",
+        "Profile: {}\nHTTPS destination:\n{}\nCredential environment variable:\n{}\nNo test or credential write.",
         pending.profile_id(),
-        pending.endpoint()
+        pending.endpoint(),
+        pending.credential_name()
     );
     text.lines()
         .flat_map(|line| line.as_bytes().chunks(width))
@@ -1313,6 +1319,19 @@ mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn catalog_group_matches_link_not_its_custom_profile_alias() {
+        let group = SessionModelGroup {
+            provider_id: "cerebras".into(),
+            label: "different connection".into(),
+            catalog_provider_id: Some("digitalocean".into()),
+            connection_binding: None,
+            models: vec![],
+        };
+        assert!(group_matches_provider(&group, "digitalocean"));
+        assert!(!group_matches_provider(&group, "cerebras"));
+    }
 
     #[test]
     fn dialog_width_classes_depend_only_on_terminal_columns() {

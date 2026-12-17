@@ -311,11 +311,25 @@ pub(super) fn load_provider_profiles(
     Ok(profiles)
 }
 
+#[cfg(test)]
 pub(super) fn save_provider_profiles(
     path: &Path,
     profiles: &[ProviderProfile],
 ) -> Result<(), String> {
     save_profiles_with_link_policy(path, profiles, ProfileSave::Update)
+}
+
+pub(super) fn save_enabled_profile(
+    path: &Path,
+    profiles: &[ProviderProfile],
+    enabled: &ProviderProfile,
+) -> Result<(), String> {
+    let operation = if catalog_id_from_label(&enabled.label).is_none() {
+        ProfileSave::Manual
+    } else {
+        ProfileSave::Update
+    };
+    save_profiles_with_link_policy(path, profiles, operation)
 }
 
 pub(super) fn save_revoked_profiles(
@@ -328,6 +342,7 @@ pub(super) fn save_revoked_profiles(
 enum ProfileSave {
     Update,
     Revoke,
+    Manual,
     Add([u8; 32]),
 }
 
@@ -364,7 +379,7 @@ fn save_profiles_with_link_policy(
             Ok(links) => links,
             // Invalid metadata grants no association. Permit revocations without
             // deleting the metadata or allowing a new binding while it is unreadable.
-            Err(_) if matches!(operation, ProfileSave::Revoke) => {
+            Err(_) if matches!(operation, ProfileSave::Revoke | ProfileSave::Manual) => {
                 return persist_private_file(path, &bytes, "provider profiles")
                     .map_err(|error| error.to_string());
             }
@@ -419,9 +434,13 @@ pub(super) fn add_profile(path: &Path, profile: ProviderProfile) -> Result<(), S
     if profiles.iter().any(|existing| existing.id == profile.id) {
         return Err("provider profile ID already exists".to_owned());
     }
-    let fresh = binding_fingerprint(&profile);
+    let operation = if catalog_id_from_label(&profile.label).is_none() {
+        ProfileSave::Manual
+    } else {
+        ProfileSave::Add(binding_fingerprint(&profile))
+    };
     profiles.push(profile);
-    save_profiles_with_link_policy(path, &profiles, ProfileSave::Add(fresh))
+    save_profiles_with_link_policy(path, &profiles, operation)
 }
 
 #[cfg(test)]
@@ -501,6 +520,24 @@ pub(super) fn selected_profile<'a>(
     id: &str,
     model: impl Into<String>,
 ) -> Result<SelectedProfile<'a>, &'static str> {
+    select_profile_with_catalog_wire(profiles, id, model, false)
+}
+
+#[cfg(feature = "tui")]
+pub(super) fn selected_session_profile<'a>(
+    profiles: &'a [ProviderProfile],
+    id: &str,
+    model: impl Into<String>,
+) -> Result<SelectedProfile<'a>, &'static str> {
+    select_profile_with_catalog_wire(profiles, id, model, true)
+}
+
+fn select_profile_with_catalog_wire<'a>(
+    profiles: &'a [ProviderProfile],
+    id: &str,
+    model: impl Into<String>,
+    catalog_wire: bool,
+) -> Result<SelectedProfile<'a>, &'static str> {
     let profile = profiles
         .iter()
         .find(|profile| profile.id == id)
@@ -519,7 +556,8 @@ pub(super) fn selected_profile<'a>(
     profile.protocol.validate_model(&model)?;
     // Vertex's OpenAI-compatible request names the Google publisher.
     // Preserve catalog identity everywhere else, including the picker.
-    if profile.catalog_provider_id.as_deref() == Some("google-vertex")
+    if catalog_wire
+        && profile.catalog_provider_id.as_deref() == Some("google-vertex")
         && profile.protocol == ProfileProtocol::OpenAiCompatibleChat
         && model.starts_with("gemini-")
         && !model.contains('/')
@@ -793,8 +831,24 @@ mod tests {
         assert_eq!(load_provider_profiles(&path).unwrap(), [profile.clone()]);
         fs::write(&links, b"invalid").unwrap();
         assert_eq!(load_provider_profiles(&path).unwrap(), [profile]);
+        let mut second = compatible_profile("second", "https://three.invalid");
+        second.enabled = false;
+        add_profile(&path, second.clone()).unwrap();
+        let mut loaded = load_provider_profiles(&path).unwrap();
+        loaded
+            .iter_mut()
+            .find(|p| p.id == second.id)
+            .unwrap()
+            .enabled = true;
+        save_enabled_profile(&path, &loaded, &second).unwrap();
+        assert!(load_provider_profiles(&path)
+            .unwrap()
+            .iter()
+            .any(|p| p.id == second.id && p.enabled));
         let before = fs::read(&path).unwrap();
-        assert!(add_profile(&path, compatible_profile("second", "https://three.invalid")).is_err());
+        let mut ambiguous = compatible_profile("third", "https://three.invalid");
+        ambiguous.label = format!("{CATALOG_LABEL_PREFIX}google-vertex");
+        assert!(add_profile(&path, ambiguous).is_err());
         assert_eq!(fs::read(&path).unwrap(), before);
         assert_eq!(fs::read(&links).unwrap(), b"invalid");
         save_provider_profiles(&path, &[]).unwrap();
@@ -802,11 +856,12 @@ mod tests {
         assert!(!path.exists());
     }
 
+    #[cfg(feature = "tui")]
     #[test]
-    fn only_vertex_compatible_gemini_requests_are_publisher_qualified() {
+    fn only_native_vertex_compatible_gemini_requests_are_publisher_qualified() {
         let mut profile = compatible_profile("fixture", "https://example.invalid/v1");
         let selected = |profile: &ProviderProfile, model: &str| {
-            selected_profile(std::slice::from_ref(profile), "fixture", model)
+            selected_session_profile(std::slice::from_ref(profile), "fixture", model)
                 .unwrap()
                 .into_target()
                 .2
@@ -815,6 +870,13 @@ mod tests {
         assert_eq!(selected(&profile, model), model);
         profile.catalog_provider_id = Some("google-vertex".into());
         assert_eq!(selected(&profile, model), "google/gemini-3.5-flash");
+        assert_eq!(
+            selected_profile(std::slice::from_ref(&profile), "fixture", model)
+                .unwrap()
+                .into_target()
+                .2,
+            model
+        );
         for plain in ["google/gemini-3.5-flash", "meta/llama", "other-model"] {
             assert_eq!(selected(&profile, plain), plain);
         }

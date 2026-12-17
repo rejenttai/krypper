@@ -4,7 +4,7 @@ use super::{
     UserSettingsPaths,
 };
 use crate::cli::provider_profiles::{
-    load_provider_profiles, save_provider_profiles, save_revoked_profiles, validate_profile,
+    load_provider_profiles, save_enabled_profile, save_revoked_profiles, validate_profile,
     ProviderProfile,
 };
 use crate::cli::settings::{provider_profile_epoch, sync_provider_profile_directory};
@@ -38,7 +38,7 @@ fn commit(
     }
     profile.enabled = enabled;
     if enabled {
-        save_provider_profiles(&paths.provider_profiles, &profiles)
+        save_enabled_profile(&paths.provider_profiles, &profiles, expected)
     } else {
         save_revoked_profiles(&paths.provider_profiles, &profiles)
     }
@@ -276,7 +276,7 @@ fn activation_can_disable_blocked_http_profile_and_enable_unrelated_https_profil
     };
     let blocked = make("blocked-http", "http://127.0.0.1:8765/v1", true);
     let compliant = make("valid-https", "https://fixture.invalid/v1", false);
-    save_provider_profiles(
+    crate::cli::provider_profiles::save_provider_profiles(
         &paths.provider_profiles,
         &[blocked.clone(), compliant.clone()],
     )

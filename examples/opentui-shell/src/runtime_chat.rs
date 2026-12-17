@@ -573,6 +573,16 @@ impl Chat {
         let joined = running.worker.join().is_ok();
         let mut label = "Task result unavailable";
         let mut delivery_incomplete = false;
+        let connection_changed = joined
+            && result.as_ref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|error| {
+                        error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
+                    })
+            });
         if let (true, Some(Ok(result))) = (joined, result) {
             delivery_incomplete = result.event_delivery_error.is_some();
             let outcome = terminal_outcome(&projection, &result);
@@ -609,9 +619,17 @@ impl Chat {
             if let Some(goal) = submitted {
                 if self.shell.draft.text().is_empty() {
                     self.shell.draft.set_text(&goal);
-                    label = "Task not started · check model connection · draft restored";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · draft restored"
+                    } else {
+                        "Task not started · check model connection · draft restored"
+                    };
                 } else {
-                    label = "Task not started · check model connection · submitted text in history";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · submitted text in history"
+                    } else {
+                        "Task not started · check model connection · submitted text in history"
+                    };
                 }
             }
         }

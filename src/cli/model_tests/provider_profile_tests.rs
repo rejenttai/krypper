@@ -287,6 +287,68 @@ fn custom_profile_defaults_are_rejected_from_rejentt_config_overrides() {
         .is::<crate::cli::config::ConfigLoadError>());
 }
 
+#[cfg(feature = "tui")]
+#[test]
+fn broken_custom_profile_store_leaves_builtin_session_routes_available() {
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _key = RestoreEnvironmentVariable::set("OPENAI_API_KEY", "offline-fixture");
+    let profiles = home.path().join("rejentt/provider-profiles.json");
+    fs::create_dir_all(profiles.parent().unwrap()).unwrap();
+    fs::write(&profiles, b"malformed custom profile document").unwrap();
+    let groups = crate::cli::configured_session_model_groups_for_current_user().unwrap();
+    assert!(groups.iter().any(|group| group.provider_id == "openai"));
+    assert!(groups
+        .iter()
+        .all(|group| group.connection_binding.is_none()));
+    assert_eq!(
+        fs::read(profiles).unwrap(),
+        b"malformed custom profile document"
+    );
+}
+
+#[cfg(feature = "tui")]
+#[test]
+fn unavailable_saved_custom_route_leaves_native_selection_unconfigured() {
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _override = RestoreEnvironmentVariable::remove("REJENTT_CONFIG");
+    let config = home.path().join("rejentt/config.toml");
+    fs::create_dir_all(config.parent().unwrap()).unwrap();
+    fs::write(
+        config,
+        r#"provider = "missing-fixture"
+model = "fixture-model"
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        crate::cli::session_model_default().unwrap(),
+        crate::frontend::session_model::SessionModelDefault::Unconfigured
+    );
+}
+
+#[cfg(all(feature = "tui", unix))]
+#[test]
+fn new_native_catalog_profiles_get_distinct_reviewed_credential_names() {
+    use crate::cli::PendingCatalogProfile;
+    let _lock = lock_environment();
+    let home = TempDir::new();
+    let _xdg = RestoreEnvironmentVariable::set("XDG_CONFIG_HOME", home.path());
+    let _old =
+        RestoreEnvironmentVariable::set("REJENTT_PROVIDER_CEREBRAS_API_KEY", "offline-stale");
+    let first = PendingCatalogProfile::prepare_fresh("cerebras", None).unwrap();
+    assert_ne!(first.credential_name(), "REJENTT_PROVIDER_CEREBRAS_API_KEY");
+    assert!(first.confirm().unwrap());
+    let second = PendingCatalogProfile::prepare_fresh("cerebras", None).unwrap();
+    assert_eq!(second.endpoint(), first.endpoint());
+    assert_ne!(second.profile_id(), first.profile_id());
+    assert_ne!(second.credential_name(), first.credential_name());
+    assert!(second.confirm().unwrap());
+}
+
 #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
 #[test]
 fn native_session_filters_image_models_and_runs_the_selected_text_route() {

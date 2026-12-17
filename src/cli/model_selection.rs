@@ -295,7 +295,7 @@ pub(super) fn prepare_session_profile_source(
     if binding.is_none() || binding != current {
         return Err(Error::new(
             ErrorKind::InvalidInput,
-            "provider connection changed; reselect the model in /model",
+            crate::frontend::session_model::SessionConnectionChanged,
         ));
     }
     if !crate::catalog_data::embedded_model_index()
@@ -305,7 +305,8 @@ pub(super) fn prepare_session_profile_source(
     {
         return Err(invalid());
     }
-    let selected = selected_profile(&profiles, id, model).map_err(|_| invalid())?;
+    let selected = super::provider_profiles::selected_session_profile(&profiles, id, model)
+        .map_err(|_| invalid())?;
     // As in the picker, do not recover credential transactions or consult
     // another store. Capture the credential in this same settings snapshot.
     let credentials = match selected.credential_name() {

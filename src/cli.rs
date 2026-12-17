@@ -129,13 +129,20 @@ pub fn session_model_default() -> io::Result<crate::frontend::session_model::Ses
             let connection_binding = if crate::brain::ModelProvider::parse(&provider).is_some() {
                 None
             } else {
-                configured_session_model_groups_for_current_user()?
+                let Ok(groups) = configured_session_model_groups_for_current_user() else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                let Some(binding) = groups
                     .into_iter()
                     .find(|group| {
                         group.provider_id == provider
                             && group.models.iter().any(|row| row.id == defaults.model)
                     })
                     .and_then(|group| group.connection_binding)
+                else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                Some(binding)
             };
             Ok(SessionModelDefault::Manual(SessionModelRoute {
                 provider,

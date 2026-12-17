@@ -260,8 +260,12 @@ impl ModelRoutingService {
             .into_iter()
             .map(SessionModelGroup::from)
             .collect();
-        let profiles =
-            load_provider_profiles(&self.paths.provider_profiles).map_err(std::io::Error::other)?;
+        let Ok(profiles) = load_provider_profiles(&self.paths.provider_profiles) else {
+            // Invalid custom settings cannot admit custom routes and must not
+            // withhold independent built-in choices.
+            groups.sort_unstable_by(|a, b| a.provider_id.cmp(&b.provider_id));
+            return Ok(groups);
+        };
         let credentials = std::cell::OnceCell::new();
         let index = crate::catalog_data::embedded_model_index().map_err(std::io::Error::other)?;
         let registry = ProviderDecisionSourceRegistry::with_builtins();
@@ -278,12 +282,23 @@ impl ModelRoutingService {
                 .for_catalog_provider(catalog_id)
                 .iter()
                 .filter(|model| session_model_supported(model))
-                .filter(|model| selected_profile(&profiles, &profile.id, model.id.as_str()).is_ok())
+                .filter(|model| {
+                    super::provider_profiles::selected_session_profile(
+                        &profiles,
+                        &profile.id,
+                        model.id.as_str(),
+                    )
+                    .is_ok()
+                })
                 .collect();
             let Some(first) = models.first() else {
                 continue;
             };
-            let Ok(route) = selected_profile(&profiles, &profile.id, first.id.as_str()) else {
+            let Ok(route) = super::provider_profiles::selected_session_profile(
+                &profiles,
+                &profile.id,
+                first.id.as_str(),
+            ) else {
                 continue;
             };
             let configured = route.credential_name().is_none_or(|name| {

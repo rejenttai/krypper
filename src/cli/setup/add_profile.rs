@@ -228,10 +228,13 @@ impl PendingCatalogProfile {
         })
     }
 
-    /// Choose the standard catalog ID internally. Existing IDs or credentials
-    /// are never overwritten: confirmation uses the same locked save boundary.
-    pub fn prepare_standard(catalog_id: &str, endpoint: Option<&str>) -> io::Result<Self> {
-        Self::prepare(catalog_id, catalog_id, endpoint)
+    /// Allocate a fresh profile identity before review. A predictable catalog
+    /// ID could inherit a stale environment credential from another process,
+    /// which the settings lock and current-process credential checks cannot see.
+    pub fn prepare_fresh(catalog_id: &str, endpoint: Option<&str>) -> io::Result<Self> {
+        let random = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("p-{}", &random[..30]);
+        Self::prepare(catalog_id, &id, endpoint)
     }
 
     /// Exact destination for the confirmation screen, never a secret.

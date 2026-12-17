@@ -6,6 +6,18 @@ use super::configured_models::SessionModelGroup;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SessionConnectionBinding(pub(crate) [u8; 32], pub(crate) Option<uuid::Uuid>);
 
+/// A previously selected connection no longer matches the trusted binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionConnectionChanged;
+
+impl std::fmt::Display for SessionConnectionChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Provider connection changed; reselect the model in /model.")
+    }
+}
+
+impl std::error::Error for SessionConnectionChanged {}
+
 /// Exact provider and model pair for one native session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionModelRoute {
