@@ -18,7 +18,8 @@ use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 const MAX_PROVIDER_PROFILE_BYTES: u64 = 64 * 1024;
-const MAX_PROVIDER_PROFILES: usize = 32;
+const MAX_PROVIDER_PROFILES: usize = 16;
+const CATALOG_LABEL_PREFIX: &str = "Catalog v1: ";
 const MAX_PROFILE_ID_BYTES: usize = 32;
 const MAX_PROFILE_LABEL_CHARS: usize = 64;
 const MAX_PROFILE_ENDPOINT_BYTES: usize = 2048;
@@ -88,8 +89,9 @@ pub(super) struct ProviderProfile {
     pub(super) enabled: bool,
     pub(super) protocol: ProfileProtocol,
     pub(super) endpoint: String,
-    // Advisory identity only. A missing value preserves existing manual profiles.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    // Derived from the versioned label; never add fields to the strict v1
+    // document. The label is advisory and cannot override a trusted route.
+    #[serde(skip)]
     pub(super) catalog_provider_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) credential_ref: Option<String>,
@@ -222,9 +224,12 @@ pub(super) fn load_provider_profiles(
             path.to_owned(),
         ));
     }
-    validate_profiles(&document.profiles)
-        .map_err(|_| ProviderProfilesLoadError::InvalidProfile(path.to_owned()))?;
     let mut profiles = document.profiles;
+    for profile in &mut profiles {
+        profile.catalog_provider_id = catalog_id_from_label(&profile.label).map(str::to_owned);
+    }
+    validate_profiles(&profiles)
+        .map_err(|_| ProviderProfilesLoadError::InvalidProfile(path.to_owned()))?;
     profiles.sort_by(|left, right| left.id.cmp(&right.id));
     Ok(profiles)
 }
@@ -349,6 +354,11 @@ pub(super) fn selected_profile<'a>(
     if !profile.enabled {
         return Err("provider profile is disabled");
     }
+    if profile.catalog_provider_id.as_deref().is_some_and(
+        crate::frontend::provider_directory::connection_presets::excluded_provider,
+    ) {
+        return Err("provider is not offered by Rejentt");
+    }
     let model = model.into();
     profile.protocol.validate_model(&model)?;
     let endpoint = profile
@@ -409,18 +419,8 @@ fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str
     {
         return Err("invalid provider profile endpoint");
     }
-    if profile
-        .catalog_provider_id
-        .as_ref()
-        .is_some_and(|catalog_id| {
-            catalog_id.is_empty()
-                || catalog_id.len() > 128
-                || !catalog_id
-                    .bytes()
-                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
-        })
-    {
-        return Err("invalid catalog provider ID");
+    if profile.catalog_provider_id.as_deref() != catalog_id_from_label(&profile.label) {
+        return Err("invalid catalog provider association");
     }
     let expected_reference = format!("profile:{id}:api-key");
     match (
@@ -432,6 +432,22 @@ fn validate_stored_profile(profile: &ProviderProfile) -> Result<(), &'static str
         _ => return Err("invalid provider profile credential reference"),
     }
     Ok(())
+}
+
+/// Use the existing v1 label for descriptive catalog association. Older
+/// readers can inspect, retain and rewrite the label without a schema change.
+pub(super) fn catalog_profile_label(catalog_id: &str) -> String {
+    format!("{CATALOG_LABEL_PREFIX}{catalog_id}")
+}
+
+fn catalog_id_from_label(label: &str) -> Option<&str> {
+    let id = label.strip_prefix(CATALOG_LABEL_PREFIX)?;
+    (!id.is_empty()
+        && id.len() <= MAX_PROFILE_LABEL_CHARS - CATALOG_LABEL_PREFIX.len()
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.')))
+    .then_some(id)
 }
 
 fn validate_profile_transport(
@@ -488,7 +504,15 @@ mod tests {
         let path = directory.path().join("profiles.json");
         let mut profile = compatible_profile("fixture-cerebras", "https://example.invalid/v1");
         profile.catalog_provider_id = Some("cerebras".into());
+        profile.label = catalog_profile_label("cerebras");
         add_profile(&path, profile.clone()).unwrap();
+        let document: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(document["version"], 1);
+        assert_eq!(document["profiles"][0]["label"], "Catalog v1: cerebras");
+        assert!(document["profiles"][0].get("catalog_provider_id").is_none());
+        let legacy_fields = document["profiles"][0].as_object().unwrap();
+        assert_eq!(legacy_fields.len(), 6);
         let loaded = load_provider_profiles(&path).unwrap();
         assert_eq!(loaded, [profile.clone()]);
         let selected = selected_profile(&loaded, "fixture-cerebras", "fixture-model").unwrap();
@@ -498,7 +522,17 @@ mod tests {
     }
 
     #[test]
-    fn expanded_profile_directory_round_trips_and_rejects_overflow() {
+    fn excluded_catalog_connections_cannot_be_selected() {
+        for id in ["opencode", "opencode-zen", "opencode-go"] {
+            let mut profile = compatible_profile("fixture", "https://example.invalid/v1");
+            profile.label = catalog_profile_label(id);
+            profile.catalog_provider_id = Some(id.into());
+            assert!(selected_profile(&[profile], "fixture", "any-model").is_err());
+        }
+    }
+
+    #[test]
+    fn legacy_profile_limit_round_trips_and_rejects_overflow() {
         let directory = TempDir::new();
         let path = directory.path().join("provider-profiles.json");
         for index in 0..MAX_PROVIDER_PROFILES {
@@ -510,7 +544,7 @@ mod tests {
             .unwrap();
         }
         let profiles = load_provider_profiles(&path).unwrap();
-        assert_eq!(profiles.len(), 32);
+        assert_eq!(profiles.len(), 16);
         let overflow =
             compatible_profile("overflow", "https://example.invalid/v1/chat/completions");
         assert!(add_profile(&path, overflow).is_err());

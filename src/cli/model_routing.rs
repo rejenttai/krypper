@@ -680,7 +680,7 @@ mod tests {
         let paths = paths(&directory);
         let profile = ProviderProfile {
             id: "fixture-cerebras".into(),
-            label: "Cerebras fixture".into(),
+            label: crate::cli::provider_profiles::catalog_profile_label("cerebras"),
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: "https://example.invalid/v1/chat/completions".into(),

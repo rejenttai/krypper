@@ -3,11 +3,18 @@
 //! These are setup defaults, not capability or live-compatibility evidence.
 //! Explicit endpoint confirmation and the existing profile validator are required.
 
+/// Provider services deliberately excluded from the product's connection list.
+pub fn excluded_provider(id: &str) -> bool {
+    matches!(id, "opencode" | "opencode-zen" | "opencode-go")
+}
+
 /// These routes require contracts the bounded chat runtime does not implement.
 /// A catalog listing must never silently select an incompatible chat adapter.
 pub fn unavailable_reason(id: &str) -> Option<&'static str> {
     match id {
-        "opencode-go" => Some("OpenCode Go requires stable conversation session headers"),
+        "opencode" | "opencode-zen" | "opencode-go" => {
+            Some("OpenCode services are not offered by Rejentt")
+        }
         "byteplus" | "volcengine" => Some("video generation adapter not implemented"),
         "deepgram" => Some("audio transcription adapter not implemented"),
         "typesafe-ai" => Some("System One decision adapter not implemented"),
@@ -49,9 +56,6 @@ pub fn catalog_endpoint(id: &str) -> Option<&'static str> {
         "meta" => Some("https://api.meta.ai/v1/chat/completions"),
         "minimax" => Some("https://api.minimax.io/v1/chat/completions"),
         "moonshotai" => Some("https://api.moonshot.ai/v1/chat/completions"),
-        "opencode" | "opencode-zen" => {
-            Some("https://opencode.ai/inference/openai/v1/chat/completions")
-        }
         "togetherai" => Some("https://api.together.ai/v1/chat/completions"),
         "venice" => Some("https://api.venice.ai/api/v1/chat/completions"),
         "vercel" | "vercel-ai-gateway" => Some("https://ai-gateway.vercel.sh/v1/chat/completions"),
@@ -78,8 +82,6 @@ mod tests {
             "meta",
             "minimax",
             "moonshotai",
-            "opencode",
-            "opencode-zen",
             "togetherai",
             "venice",
             "vercel",
@@ -91,6 +93,8 @@ mod tests {
             assert!(crate::brain::validate_profile_endpoint(endpoint, true).is_ok());
         }
         for id in [
+            "opencode",
+            "opencode-zen",
             "opencode-go",
             "byteplus",
             "volcengine",

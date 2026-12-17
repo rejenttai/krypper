@@ -70,10 +70,9 @@ Meta, MiniMax, Moonshot AI, Together AI, Venice, Vercel AI Gateway and the
 Z.AI Coding Plan route. Regional or workspace-specific endpoints may require
 the existing manual profile flow; choose credentials for the exact approved
 destination. Other catalog entries require a user-selected supported protocol
-and endpoint. OpenCode Console paid text models are offered through its
-documented Chat Completions endpoint; external clients cannot use free chat
-models. Go onboarding remains unavailable until stable conversation session
-headers are implemented. Azure, Bedrock and Vertex can use explicitly entered
+and endpoint. OpenCode Console, Zen and Go are excluded from the connection
+directory and guided setup; the source catalog remains unchanged.
+Azure, Bedrock and Vertex can use explicitly entered
 resource, region or project Chat Completions URLs with respectively an API
 key, Bedrock API key or current OAuth access token. Automatic Entra/ADC
 refresh, AWS SigV4 and native Converse are not implemented by this flow.
@@ -97,14 +96,16 @@ Connection references: [OpenCode provider configuration](https://opencode.ai/doc
 [Together](https://docs.together.ai/reference/chat-completions), and
 [Moonshot](https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/configuration/providers.md).
 
-Additional route references: [OpenCode external agents](https://opencode.ai/docs/console/harnesses/),
-[Azure v1 authentication](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/model-router-apis),
+Additional route references: [Azure v1 authentication](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/model-router-apis),
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
 
-Catalog-selected profiles retain an optional `catalog_provider_id` in their
-private profile record. Older manual profiles without this field remain
-readable. The native session picker can project configured linked profiles
-from the same embedded model index. The link is advisory and never overrides
-the saved endpoint, protocol, or credential reference. Live access is not
-established by catalog presence or saved configuration.
+Catalog-selected profiles retain advisory catalog identity in the existing
+version-1 label as `Catalog v1: ID`. The in-memory `catalog_provider_id`
+is derived from that label and is not serialized as an additional field.
+The existing 16-profile and 64 KiB limits remain, so older strict version-1
+readers can inspect and rewrite the same file without a destructive reset.
+The native session picker projects configured linked profiles from the same
+embedded model index. The link never overrides the saved endpoint, protocol,
+or credential reference. Live access is not established by catalog presence
+or saved configuration.

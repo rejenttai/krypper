@@ -165,6 +165,9 @@ fn join(
         );
     }
     for (id, count) in counts {
+        if connection_presets::excluded_provider(id) {
+            continue;
+        }
         // Catalog IDs named in a trusted descriptor are already represented by
         // that descriptor. No data from the snapshot selects an endpoint or auth.
         if trusted
@@ -194,6 +197,19 @@ fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_services_are_not_connection_directory_entries() {
+        let counts = BTreeMap::from([
+            ("opencode".to_owned(), 1),
+            ("opencode-zen".to_owned(), 1),
+            ("opencode-go".to_owned(), 1),
+            ("cerebras".to_owned(), 1),
+        ]);
+        let entries = join(&counts, provider_descriptors());
+        assert!(entries.iter().all(|entry| !connection_presets::excluded_provider(&entry.id)));
+        assert!(entries.iter().any(|entry| entry.id == "cerebras"));
+    }
 
     #[test]
     fn directory_only_grants_connection_metadata_to_trusted_descriptors() {
