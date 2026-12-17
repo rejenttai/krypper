@@ -537,21 +537,22 @@ mod tests {
             "canonical answer",
         );
         let result = complete_frontend_result(
-            Err(io::Error::other(super::super::task::FrontendDeliveryFailure {
-                exit_code: 0,
-                cause: io::ErrorKind::BrokenPipe.into(),
-            })),
+            Err(io::Error::other(
+                super::super::task::FrontendDeliveryFailure {
+                    exit_code: 0,
+                    cause: io::ErrorKind::BrokenPipe.into(),
+                },
+            )),
             Some(reply.clone()),
         )
         .unwrap();
         assert_eq!(result.exit_code, 0);
         assert_eq!(result.final_message, Some(reply.clone()));
         assert!(result.event_delivery_error.is_some());
-        assert!(complete_frontend_result(
-            Err(io::Error::other("execution failed")),
-            Some(reply),
-        )
-        .is_err());
+        assert!(
+            complete_frontend_result(Err(io::Error::other("execution failed")), Some(reply),)
+                .is_err()
+        );
     }
 
     #[test]
