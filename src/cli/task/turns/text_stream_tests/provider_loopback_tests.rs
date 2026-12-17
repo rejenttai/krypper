@@ -268,6 +268,7 @@ fn responses_final_usage_reaches_the_cli_only_after_accepted_completion() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: opt_in.then_some(("openai", "fixture-model")),
@@ -380,6 +381,7 @@ fn responses_final_usage_is_scoped_to_each_completed_decision() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some(("openai", "fixture-model")),
@@ -547,6 +549,7 @@ fn nvidia_sse_cli_reports_usage_only_after_done_without_replaying() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some((PROVIDER, MODEL)),
@@ -741,6 +744,7 @@ fn verify_compatible_final_token_reports(
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route,
@@ -969,6 +973,7 @@ fn native_ollama_final_token_reports_use_the_existing_cli_event_sink() {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: opt_in.then_some(("ollama", MODEL)),
@@ -1129,6 +1134,7 @@ fn nvidia_ask_requires_an_action_after_read_even_with_usage() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut Vec::new(),
                 usage_route: Some(("nvidia_nim", MODEL)),
@@ -1269,6 +1275,7 @@ fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usag
         true,
         true,
         TestTaskOutput {
+            frontend_progress: false,
             stdout: &mut output,
             stderr: &mut stderr,
             usage_route: Some(("openai", "fixture-model")),
