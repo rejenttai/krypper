@@ -1122,7 +1122,7 @@ fn interact(
                         .as_deref_mut()
                         .and_then(local_read::LocalTask::session_model_mut)
                     {
-                        if selection.select(menu.groups(), provider, model) {
+                        if selection.select(menu.groups(), &provider, model) {
                             finishes_activation = true;
                             model_menu = None;
                             palette = None;
@@ -1283,6 +1283,20 @@ fn interact(
                                     reply = view::ReplyViewport::default();
                                     pending_local = Some(pending);
                                     local_warning = None;
+                                }
+                                Err(error)
+                                    if error.get_ref().is_some_and(|cause| {
+                                        cause.is::<local_read::IncompatibleSessionModel>()
+                                    }) =>
+                                {
+                                    local_warning = Some(
+                                        "Selected model cannot run this chat. Choose another model.",
+                                    );
+                                    if let Ok(menu) = model_picker::ModelMenu::open_for_chat(false)
+                                    {
+                                        model_menu = Some(menu);
+                                        finishes_activation = true;
+                                    }
                                 }
                                 Err(error) if error.kind() == io::ErrorKind::InvalidInput => {
                                     local_warning = Some(if task.is_model() {

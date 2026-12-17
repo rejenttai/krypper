@@ -213,14 +213,20 @@ pub(super) fn run_pinned_local_task(
 }
 
 #[cfg(feature = "tui")]
+pub(super) struct PinnedFrontendDelivery {
+    pub(super) usage: bool,
+    pub(super) answers: bool,
+    pub(super) profile_source: Option<ModelDecisionSource>,
+}
+
+#[cfg(feature = "tui")]
 pub(super) fn run_pinned_frontend_task(
     arguments: &[OsString],
     output: &mut dyn Write,
     session: TaskSession,
     bind_cancellation: &BindCancellation<'_>,
     on_answer: &DeliverAnswer<'_>,
-    frontend_usage: bool,
-    frontend_answers: bool,
+    frontend: PinnedFrontendDelivery,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -232,11 +238,11 @@ pub(super) fn run_pinned_frontend_task(
             use_config: true,
             workspace_reads_only: true,
             pinned_session: Some(session),
-            pinned_setup_source: None,
+            pinned_setup_source: frontend.profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
-            frontend_usage,
-            frontend_answers,
+            frontend_usage: frontend.usage,
+            frontend_answers: frontend.answers,
         },
         |_| Ok(None),
     )

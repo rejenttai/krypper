@@ -23,6 +23,8 @@ mod settings;
 mod setup;
 #[cfg(feature = "tui")]
 pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
+#[cfg(feature = "tui")]
+pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
 mod task_args;
@@ -100,6 +102,16 @@ pub fn configured_model_groups_for_current_user(
     }
 }
 
+/// Native session picker with catalog-linked, configured profile routes.
+#[cfg(feature = "tui")]
+pub fn configured_session_model_groups_for_current_user(
+) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
+    match model_routing::ModelRoutingService::for_current_user() {
+        Some(service) => service.session_model_groups(),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
 #[cfg(feature = "tui")]
@@ -111,10 +123,34 @@ pub fn session_model_default() -> io::Result<crate::frontend::session_model::Ses
         Some(defaults) if defaults.routing_mode == config::RoutingMode::Automatic => {
             Ok(SessionModelDefault::Automatic)
         }
-        Some(defaults) => Ok(SessionModelDefault::Manual(SessionModelRoute {
-            provider: defaults.provider.unwrap_or_else(|| "ollama".to_owned()),
-            model: defaults.model,
-        })),
+        Some(defaults) => {
+            let provider = defaults.provider.unwrap_or_else(|| "ollama".to_owned());
+            // A saved preference is ID-only. Bind a custom default once at
+            // session startup, using the same trusted snapshot as /model.
+            let connection_binding = if crate::brain::ModelProvider::parse(&provider).is_some() {
+                None
+            } else {
+                let Ok(groups) = configured_session_model_groups_for_current_user() else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                let Some(binding) = groups
+                    .into_iter()
+                    .find(|group| {
+                        group.provider_id == provider
+                            && group.models.iter().any(|row| row.id == defaults.model)
+                    })
+                    .and_then(|group| group.connection_binding)
+                else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                Some(binding)
+            };
+            Ok(SessionModelDefault::Manual(SessionModelRoute {
+                provider,
+                model: defaults.model,
+                connection_binding,
+            }))
+        }
     }
 }
 

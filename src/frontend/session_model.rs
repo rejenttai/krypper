@@ -1,12 +1,29 @@
 //! Session-local model selection, separate from saved preferences and sending input.
 
-use super::configured_models::ConfiguredModelGroup;
+use super::configured_models::SessionModelGroup;
+
+/// Host-issued identity for a confirmed connection; contains no credential.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionConnectionBinding(pub(crate) [u8; 32], pub(crate) Option<uuid::Uuid>);
+
+/// A previously selected connection no longer matches the trusted binding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SessionConnectionChanged;
+
+impl std::fmt::Display for SessionConnectionChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Provider connection changed; reselect the model in /model.")
+    }
+}
+
+impl std::error::Error for SessionConnectionChanged {}
 
 /// Exact provider and model pair for one native session.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionModelRoute {
     pub provider: String,
     pub model: String,
+    pub connection_binding: Option<SessionConnectionBinding>,
 }
 
 /// A user preference, not a claim that a provider is connected or entitled.
@@ -47,18 +64,19 @@ impl SessionModelSelection {
     /// ambiguous names or create a connection as a side effect.
     pub fn select(
         &mut self,
-        groups: &[ConfiguredModelGroup<'_>],
+        groups: &[SessionModelGroup<'_>],
         provider: &str,
         model: &str,
     ) -> bool {
-        if !groups.iter().any(|group| {
+        let Some(group) = groups.iter().find(|group| {
             group.provider_id == provider && group.models.iter().any(|entry| entry.id == model)
-        }) {
+        }) else {
             return false;
-        }
+        };
         self.selected = Some(SessionModelRoute {
             provider: provider.to_owned(),
             model: model.to_owned(),
+            connection_binding: group.connection_binding,
         });
         true
     }
@@ -76,6 +94,7 @@ mod tests {
         let saved = SessionModelDefault::Manual(SessionModelRoute {
             provider: "openai".into(),
             model: "gpt-4.1".into(),
+            connection_binding: None,
         });
         let groups = browse(&BTreeMap::from([(
             "gemini",
@@ -89,6 +108,7 @@ mod tests {
         .unwrap();
         let mut session = SessionModelSelection::new(saved.clone());
         assert_eq!(session.active_route().unwrap().model, "gpt-4.1");
+        let groups: Vec<_> = groups.into_iter().map(SessionModelGroup::from).collect();
         let model = groups[0].models[0].id.as_str();
         assert!(!session.select(&groups, "openai", model));
         assert_eq!(session.active_route().unwrap().provider, "openai");

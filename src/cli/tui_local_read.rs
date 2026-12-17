@@ -81,6 +81,16 @@ impl LocalReadCancellation {
             .requested
     }
 
+    /// Whether the host bound a prepared task to this invocation. Check after
+    /// the host returns to distinguish rejected admission from lost UI events.
+    pub fn task_was_bound(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_flag
+            .is_some()
+    }
+
     fn bind(&self, flag: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
@@ -422,8 +432,8 @@ impl SessionDelivery {
         !matches!(self, Self::LegacyOutcome)
     }
 
-    const fn require_model_capability(self) -> bool {
-        matches!(self, Self::TypedInputMetadata)
+    const fn allows_catalog_profile(self) -> bool {
+        !matches!(self, Self::TypedInputMetadata)
     }
 
     const fn stream_answers(self) -> bool {
@@ -441,25 +451,34 @@ fn run_session_message_turn(
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
-    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a built-in session provider",
-        )
-    })?;
-    crate::brain::validate_model_name_for_provider(&route.model, provider)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if delivery.require_model_capability()
-        && !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
+    let profile_source = if let Some(provider) = ModelProvider::parse(&route.provider) {
+        crate::brain::validate_model_name_for_provider(&route.model, provider)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
             .map_err(io::Error::other)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            InputError::IncompatibleTextToolModel,
-        ));
-    }
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                InputError::IncompatibleTextToolModel,
+            ));
+        }
+        None
+    } else {
+        if !delivery.allows_catalog_profile() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a built-in session provider",
+            ));
+        }
+        Some(super::model_selection::prepare_session_profile_source(
+            &route.provider,
+            &route.model,
+            SESSION_MAX_ACTIONS,
+            route.connection_binding,
+        )?)
+    };
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
@@ -471,8 +490,11 @@ fn run_session_message_turn(
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
-        delivery.report_usage(),
-        delivery.stream_answers(),
+        super::task::PinnedFrontendDelivery {
+            usage: delivery.report_usage(),
+            answers: delivery.stream_answers() && profile_source.is_none(),
+            profile_source,
+        },
     );
     complete_frontend_result(execution, answer.into_inner())
 }
@@ -500,6 +522,8 @@ fn complete_frontend_result(
     })
 }
 
+const SESSION_MAX_ACTIONS: usize = 4;
+
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
@@ -516,7 +540,7 @@ fn session_turn_arguments(
         "--goal",
         goal,
         "--max-actions",
-        "4",
+        &SESSION_MAX_ACTIONS.to_string(),
         "--json",
         "--task-start-event",
         "--task-history-events",
@@ -583,6 +607,7 @@ mod tests {
         let mut route = crate::frontend::session_model::SessionModelRoute {
             provider: "ollama".into(),
             model: "fixture".into(),
+            connection_binding: None,
         };
         let cancellation = super::LocalReadCancellation::default();
         let check = |route: &_, parts: &[_], expected| {
@@ -708,6 +733,32 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn native_session_rejects_known_audio_only_model_before_worker_binding() {
+        let root = crate::test_support::TempDir::with_prefix("rejentt-tui-audio-only-");
+        let workspace = LocalReadWorkspace::capture(root.path()).unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "gemini".to_owned(),
+            model: "gemini-3.1-flash-tts-preview".to_owned(),
+            connection_binding: None,
+        };
+        let control = LocalReadCancellation::default();
+        let mut output = Vec::new();
+        let error = run_tui_session_turn(&workspace, &route, "Fixture goal", &mut output, &control)
+            .err()
+            .expect("audio-only model cannot start a text-and-tool session");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<InputError>()),
+            Some(&InputError::IncompatibleTextToolModel),
+        );
+        assert!(output.is_empty());
+        assert!(control.0.lock().unwrap().task_flag.is_none());
+    }
+
     #[test]
     fn only_native_delivery_opts_into_transient_assistant_text() {
         for delivery in [
@@ -718,7 +769,8 @@ mod tests {
             assert!(!delivery.stream_answers());
         }
         assert!(SessionDelivery::TransientTui.stream_answers());
-        assert!(SessionDelivery::TypedInputMetadata.require_model_capability());
+        assert!(!SessionDelivery::TypedInputMetadata.allows_catalog_profile());
+        assert!(SessionDelivery::TransientTui.allows_catalog_profile());
     }
 
     #[test]
@@ -727,6 +779,7 @@ mod tests {
             let route = crate::frontend::session_model::SessionModelRoute {
                 provider: provider.to_owned(),
                 model: "fixture-model".to_owned(),
+                connection_binding: None,
             };
             let args = session_turn_arguments(&route, "Fixture goal");
             assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));
@@ -765,8 +818,10 @@ mod tests {
         let control = LocalReadCancellation::default();
         let request_handle = control.clone();
         let active = Arc::new(AtomicBool::new(false));
+        assert!(!control.task_was_bound());
         control.bind(Arc::clone(&active)).unwrap();
         assert!(!control.requested());
+        assert!(control.task_was_bound());
         assert!(!active.load(Ordering::SeqCst));
 
         request_handle.request();
