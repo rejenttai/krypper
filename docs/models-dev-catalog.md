@@ -101,3 +101,15 @@ Additional route references: [OpenCode external agents](https://opencode.ai/docs
 [Azure v1 authentication](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/model-router-apis),
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
+
+### Native terminal connection browser (experimental OpenTUI host)
+
+In the opt-in runtime-chat pilot, `/connect` opens a searchable offline
+provider directory; `/models`, `/model`, or Ctrl+P opens configured built-in
+model choices. Enter selects the exact provider/model pair for the current
+session; Esc closes the browser and restores the composer. The provider
+menu can create reviewed compatible/explicit cloud profiles without editing
+JSON. Endpoint review is required before saving; no provider probe, secret
+entry, or model-default write occurs. Profile credentials are configured
+outside the pilot and profiles remain CLI-selectable until a pinned profile
+route is qualified for the chat host. Configured does not mean live verified.
