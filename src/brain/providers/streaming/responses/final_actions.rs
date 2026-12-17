@@ -1,5 +1,6 @@
 use super::arguments::ArgumentsError;
 use super::batch::ResponsesCallBatch;
+use super::super::result::ResultText;
 use crate::contracts::sse::SseFrame;
 
 /// Stateful, fail-closed assembler for one OpenAI Responses function-call stream.
@@ -8,6 +9,7 @@ use crate::contracts::sse::SseFrame;
 /// validate each returned action against the normal tool schema and permissions.
 pub struct ResponsesFinalActions {
     batch: ResponsesCallBatch,
+    answer: Option<(u64, ResultText)>,
     finished: bool,
     failed: bool,
 }
@@ -16,9 +18,51 @@ impl ResponsesFinalActions {
     pub fn new(max_calls: usize, max_bytes_per_call: usize) -> Self {
         Self {
             batch: ResponsesCallBatch::new(max_calls, max_bytes_per_call),
+            answer: None,
             finished: false,
             failed: false,
         }
+    }
+
+    /// Observe only a frame already accepted by the bounded assembler.
+    /// A registered completion is a preview, not a committed action.
+    pub(in crate::brain::providers) fn observe_completion(
+        &mut self,
+        frame: &SseFrame,
+    ) -> Option<String> {
+        if self.failed || self.finished {
+            return None;
+        }
+        let kind = frame.event.as_deref()?;
+        if !matches!(
+            kind,
+            "response.output_item.added" | "response.function_call_arguments.delta"
+        ) {
+            return None;
+        }
+        let value: serde_json::Value = serde_json::from_str(&frame.data).ok()?;
+        if value["type"].as_str() != Some(kind) {
+            self.answer = None;
+            return None;
+        }
+        let index = value["output_index"].as_u64()?;
+        if kind == "response.output_item.added" {
+            let item = &value["item"];
+            if item["type"] == "function_call"
+                && item["name"] == "complete_task"
+                && item["arguments"].as_str() == Some("")
+                && self.batch.call_ids.get(&index).is_some_and(Option::is_some)
+            {
+                self.answer = Some((index, ResultText::default()));
+            }
+            return None;
+        }
+        let (active, projection) = self.answer.as_mut()?;
+        if *active != index {
+            self.answer = None;
+            return None;
+        }
+        projection.push(value["delta"].as_str()?)
     }
 
     #[allow(clippy::type_complexity)]
@@ -117,6 +161,49 @@ impl ResponsesFinalActions {
                 self.failed = true;
                 Err(error)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ResponsesFinalActions;
+    use crate::contracts::sse::SseFrame;
+    use serde_json::{json, Value};
+
+    fn frame(kind: &str, mut data: Value) -> SseFrame {
+        data["type"] = json!(kind);
+        SseFrame {
+            event: Some(kind.to_owned()),
+            data: data.to_string(),
+        }
+    }
+
+    #[test]
+    fn completion_projection_uses_registered_name_and_index() {
+        for (name, expected) in [("complete_task", "ไทย done"), ("read_file", "")] {
+            let mut assembly = ResponsesFinalActions::new(1, 128);
+            let start = frame(
+                "response.output_item.added",
+                json!({"output_index": 0, "item": {
+                    "type": "function_call", "call_id": "call_fixture",
+                    "name": name, "arguments": ""
+                }}),
+            );
+            assembly.consume_with_metadata(&start).unwrap();
+            assert_eq!(assembly.observe_completion(&start), None);
+            let mut shown = String::new();
+            for fragment in [r#"{"result":"ไทย "#, r#"done"}"#] {
+                let delta = frame(
+                    "response.function_call_arguments.delta",
+                    json!({"output_index": 0, "delta": fragment}),
+                );
+                assembly.consume_with_metadata(&delta).unwrap();
+                if let Some(text) = assembly.observe_completion(&delta) {
+                    shown.push_str(&text);
+                }
+            }
+            assert_eq!(shown, expected);
         }
     }
 }

@@ -268,6 +268,28 @@ impl ProviderDecisionSource for OllamaDecisionSource {
 
 impl ProviderDecisionSource for GeminiDecisionSource {}
 impl ProviderDecisionSource for ResponsesDecisionSource {
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+            self.stream_observed(
+                goal,
+                observations,
+                guidance,
+                cancellation,
+                |_| Ok(()),
+                Some(on_result),
+            )
+        } else {
+            Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+        }
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.supports_builtin_final_usage()
     }
@@ -346,6 +368,17 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 }
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, guidance, cancellation, Some(on_result))
+    }
+
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
         OpenAiCompatibleDecisionSource::set_repository_context(self, context);
         Ok(())

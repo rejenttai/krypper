@@ -823,7 +823,24 @@ impl OpenAiCompatibleDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, project_guidance, cancellation, None)
+    }
+
+    pub(super) fn choose_observed(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        mut on_result: Option<&mut dyn FnMut(String)>,
+    ) -> Result<DecisionSelection, ModelError> {
         self.last_token_usage = None;
+        if task_cancellation_requested(cancellation) {
+            return Ok(DecisionSelection {
+                action: WorkspaceAction::Cancel,
+                tool_call_id: None,
+            });
+        }
         let remaining = self.core.consume_decision_budget()?;
         let stream_provider = self.provider.filter(|&provider| {
             self.native_streaming_enabled
@@ -879,7 +896,17 @@ impl OpenAiCompatibleDecisionSource {
                 &extra_headers,
                 &request,
                 cancellation,
-                |frame| assembled.push(frame),
+                |frame| {
+                    assembled.push(frame)?;
+                    if advertised_tools.contains("complete_task") {
+                        if let Some(deliver) = on_result.as_mut() {
+                            if let Some(text) = assembled.observe_completion() {
+                                deliver(text);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
             )?;
             if task_cancellation_requested(cancellation) {
                 return Ok(DecisionSelection {

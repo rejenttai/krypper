@@ -95,7 +95,29 @@ impl ResponsesDecisionSource {
         observations: &[WorkspaceObservation],
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        on_text: F,
+    ) -> Result<DecisionSelection, ModelError>
+    where
+        F: FnMut(String) -> Result<(), ModelError>,
+    {
+        self.stream_observed(
+            goal,
+            observations,
+            project_guidance,
+            cancellation,
+            on_text,
+            None,
+        )
+    }
+
+    pub(super) fn stream_observed<F>(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
         mut on_text: F,
+        mut on_result: Option<&mut dyn FnMut(String)>,
     ) -> Result<DecisionSelection, ModelError>
     where
         F: FnMut(String) -> Result<(), ModelError>,
@@ -165,6 +187,13 @@ impl ResponsesDecisionSource {
                 let completed_calls = assembly.consume_with_metadata(&frame).map_err(|_| {
                     ModelError::ProviderInvalidToolCall(provider, "invalid streaming tool call")
                 })?;
+                if advertised_tools.contains("complete_task") {
+                    if let Some(deliver) = on_result.as_mut() {
+                        if let Some(text) = assembly.observe_completion(&frame) {
+                            deliver(text);
+                        }
+                    }
+                }
                 let text = super::streaming::provider_text_delta(&frame);
                 if frame.event.as_deref() == Some("response.output_text.delta") && text.is_none() {
                     return Err(ModelError::ProviderInvalidJson(provider));
@@ -302,6 +331,14 @@ impl ResponsesDecisionSource {
                 extension_declarations,
             ),
         }
+    }
+
+    pub(super) fn native_stream_enabled(&self) -> bool {
+        self.provider
+            .model_provider()
+            .capabilities()
+            .native_decision_streaming
+            && stream_flag_enabled(std::env::var_os("REJENTT_RESPONSES_STREAM").as_deref())
     }
 
     fn choose(

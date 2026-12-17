@@ -1,4 +1,4 @@
-mod result;
+use super::result::ResultText;
 use super::provider_text_delta;
 use crate::contracts::sse::SseFrame;
 use crate::contracts::tool_call_id::ToolCallId;
@@ -17,7 +17,7 @@ pub(crate) enum AnthropicAssemblyError {
 /// It returns text deltas separately from tool arguments and never executes a
 /// tool. The caller remains responsible for validating the final action.
 pub(crate) struct AnthropicFinalActions {
-    result: Option<result::ResultText>,
+    result: Option<ResultText>,
     blocks: BTreeMap<usize, (Option<ToolCallId>, String, String)>,
     text_blocks: BTreeSet<usize>,
     seen_blocks: BTreeSet<usize>,
@@ -152,7 +152,7 @@ impl AnthropicFinalActions {
                             .as_object()
                             .is_some_and(|input| input.is_empty())
                     {
-                        self.result = Some(result::ResultText::default());
+                        self.result = Some(ResultText::default());
                     }
                     self.blocks
                         .insert(index, (tool_call_id, name.to_owned(), String::new()));
