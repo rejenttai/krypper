@@ -98,6 +98,7 @@ fn prepare(
         return Err("invalid endpoint");
     }
     let profile = ProviderProfile {
+        catalog_provider_id: catalog_id.map(str::to_owned),
         credential_ref: protocol
             .has_api_key()
             .then(|| format!("profile:{id}:api-key")),
@@ -234,6 +235,12 @@ impl PendingCatalogProfile {
         })
     }
 
+    /// Choose the standard catalog ID internally. Existing IDs or credentials
+    /// are never overwritten: confirmation uses the same locked save boundary.
+    pub fn prepare_standard(catalog_id: &str, endpoint: Option<&str>) -> io::Result<Self> {
+        Self::prepare(catalog_id, catalog_id, endpoint)
+    }
+
     /// Exact destination for the confirmation screen, never a secret.
     pub fn endpoint(&self) -> &str {
         &self.profile.endpoint
@@ -326,6 +333,7 @@ mod tests {
         let mut output = Vec::new();
         let profile = prepare(&mut &b"my-cerebras\n"[..], &mut output, Some("cerebras")).unwrap();
         assert_eq!(profile.endpoint, endpoint);
+        assert_eq!(profile.catalog_provider_id.as_deref(), Some("cerebras"));
         assert_eq!(profile.protocol, ProfileProtocol::OpenAiCompatibleChat);
         assert_eq!(
             profile.credential_ref.as_deref(),

@@ -192,6 +192,72 @@ impl ModelRoutingService {
         crate::frontend::configured_models::browse(&readiness).map_err(std::io::Error::other)
     }
 
+    /// Native picker snapshot including configured, catalog-linked profiles.
+    /// Catalog metadata cannot supply credentials, protocol, or destinations.
+    #[cfg(feature = "tui")]
+    pub(super) fn session_model_groups(
+        &self,
+    ) -> std::io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
+        use crate::frontend::configured_models::SessionModelGroup;
+        use zeroize::Zeroize;
+
+        let mut groups: Vec<_> = self
+            .configured_model_groups()?
+            .into_iter()
+            .map(SessionModelGroup::from)
+            .collect();
+        let profiles = load_provider_profiles(&self.paths.provider_profiles)
+            .map_err(std::io::Error::other)?;
+        let credentials = load_credentials_for_browse(&self.paths.credentials)
+            .map_err(std::io::Error::other)?
+            .unwrap_or_else(CredentialStore::empty);
+        let index = crate::catalog_data::embedded_model_index().map_err(std::io::Error::other)?;
+        let registry = ProviderDecisionSourceRegistry::with_builtins();
+        for profile in &profiles {
+            let Some(catalog_id) = profile.catalog_provider_id.as_deref() else {
+                continue;
+            };
+            if !profile.enabled || !registry.contains(profile.protocol.decision_protocol().adapter_id()) {
+                continue;
+            }
+            let models: Vec<_> = index
+                .for_catalog_provider(catalog_id)
+                .iter()
+                .filter(|model| model.status.as_deref() != Some("deprecated"))
+                .filter(|model| {
+                    selected_profile(&profiles, &profile.id, model.id.as_str()).is_ok()
+                })
+                .collect();
+            let Some(first) = models.first() else {
+                continue;
+            };
+            let Ok(route) = selected_profile(&profiles, &profile.id, first.id.as_str()) else {
+                continue;
+            };
+            let configured = route.credential_name().is_none_or(|name| {
+                match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
+                    EffectiveCredentialValue::Configured(mut value) => {
+                        let valid = valid_credential(&value);
+                        value.zeroize();
+                        valid
+                    }
+                    EffectiveCredentialValue::Missing
+                    | EffectiveCredentialValue::InvalidEnvironment => false,
+                }
+            });
+            if configured {
+                groups.push(SessionModelGroup {
+                    provider_id: profile.id.clone(),
+                    label: profile.label.clone(),
+                    catalog_provider_id: Some(catalog_id.to_owned()),
+                    models,
+                });
+            }
+        }
+        groups.sort_unstable_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        Ok(groups)
+    }
+
     pub(super) fn provider_readiness_for_default(
         &self,
         defaults: &ModelDefaults,
@@ -601,6 +667,47 @@ mod tests {
         assert_eq!(std::fs::read(&paths.model_evidence_key).unwrap(), marker);
         assert!(!paths.credentials.exists());
         assert!(!paths.model_evidence.exists());
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn catalog_profile_models_require_their_own_configured_credential() {
+        use crate::cli::provider_profiles::{add_profile, ProfileProtocol, ProviderProfile};
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _environment = lock_environment();
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let profile = ProviderProfile {
+            id: "fixture-cerebras".into(),
+            label: "Cerebras fixture".into(),
+            enabled: true,
+            protocol: ProfileProtocol::OpenAiCompatibleChat,
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            catalog_provider_id: Some("cerebras".into()),
+            credential_ref: Some("profile:fixture-cerebras:api-key".into()),
+        };
+        add_profile(&paths.provider_profiles, profile).unwrap();
+        let routing = ModelRoutingService::for_user_settings(&paths);
+        let key = "REJENTT_PROVIDER_FIXTURE_CEREBRAS_API_KEY";
+        {
+            let _key = RestoreEnvironmentVariable::remove(key);
+            assert!(routing.session_model_groups().unwrap().iter().all(|group| {
+                group.provider_id != "fixture-cerebras"
+            }));
+        }
+        {
+            let _key = RestoreEnvironmentVariable::set(key, "fixture-not-sent");
+            let groups = routing.session_model_groups().unwrap();
+            let group = groups
+                .iter()
+                .find(|group| group.provider_id == "fixture-cerebras")
+                .unwrap();
+            assert_eq!(group.catalog_provider_id.as_deref(), Some("cerebras"));
+            assert!(!group.models.is_empty());
+            assert!(group.models.iter().all(|model| model.provider == "cerebras"));
+            assert!(!format!("{groups:?}").contains("fixture-not-sent"));
+        }
     }
 
     fn openai_entry(catalog: &LoadedCatalog) -> &crate::catalog_sources::CatalogModel {

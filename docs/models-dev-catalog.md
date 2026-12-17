@@ -101,3 +101,10 @@ Additional route references: [OpenCode external agents](https://opencode.ai/docs
 [Azure v1 authentication](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/model-router-apis),
 [Bedrock Chat Completions](https://docs.aws.amazon.com/bedrock/latest/userguide/inference-chat-completions.html),
 [Vertex OpenAI compatibility](https://docs.cloud.google.com/gemini/platform/models/start/openai).
+
+Catalog-selected profiles retain an optional `catalog_provider_id` in their
+private profile record. Older manual profiles without this field remain
+readable. The native session picker can project configured linked profiles
+from the same embedded model index. The link is advisory and never overrides
+the saved endpoint, protocol, or credential reference. Live access is not
+established by catalog presence or saved configuration.

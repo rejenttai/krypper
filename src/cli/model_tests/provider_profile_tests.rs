@@ -81,6 +81,7 @@ fn task_cli_uses_per_user_profiles_env_precedence_and_no_config_selection() {
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: format!("https://{endpoint}/v1/chat/completions"),
+            catalog_provider_id: None,
             credential_ref: Some("profile:mock:api-key".to_owned()),
         },
     )
@@ -198,6 +199,7 @@ fn profile_uses_only_its_own_override_or_explicitly_enabled_saved_credentials() 
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: "https://example.invalid/v1/chat/completions".to_owned(),
+            catalog_provider_id: None,
             credential_ref: Some("profile:test-worker:api-key".to_owned()),
         },
     )
@@ -310,6 +312,7 @@ fn replacing_a_profile_does_not_change_an_in_flight_source_snapshot() {
         enabled: true,
         protocol: ProfileProtocol::OpenAiCompatibleChat,
         endpoint: format!("https://{endpoint}/v1/chat/completions"),
+        catalog_provider_id: None,
         credential_ref: Some("profile:snapshot:api-key".to_owned()),
     };
     add_profile(&profile_path, profile.clone()).expect("save initial profile");
@@ -379,6 +382,7 @@ fn profile_credentials_are_not_forwarded_across_a_redirect() {
             enabled: true,
             protocol: ProfileProtocol::OpenAiCompatibleChat,
             endpoint: format!("https://{endpoint_address}/v1/chat/completions"),
+            catalog_provider_id: None,
             credential_ref: Some("profile:redirect:api-key".to_owned()),
         },
     )

@@ -266,6 +266,7 @@ fn activation_can_disable_blocked_http_profile_and_enable_unrelated_https_profil
         enabled,
         protocol: crate::cli::provider_profiles::ProfileProtocol::OpenAiCompatibleChat,
         endpoint: endpoint.to_owned(),
+        catalog_provider_id: None,
         credential_ref: Some(format!("profile:{id}:api-key")),
     };
     let blocked = make("blocked-http", "http://127.0.0.1:8765/v1", true);

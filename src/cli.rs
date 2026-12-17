@@ -101,6 +101,16 @@ pub fn configured_model_groups_for_current_user(
     }
 }
 
+/// Native session picker with catalog-linked, configured profile routes.
+#[cfg(feature = "tui")]
+pub fn configured_session_model_groups_for_current_user(
+) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
+    match model_routing::ModelRoutingService::for_current_user() {
+        Some(service) => service.session_model_groups(),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
 #[cfg(feature = "tui")]
