@@ -109,7 +109,7 @@ impl TurnControl {
     /// Atomically close admission and return pending input to the host.
     /// No automatic retry, route change, or invocation occurs on completion,
     /// cancellation, failure or pause.
-    pub fn finish(self, address: TurnAddress) -> Result<PendingFollowUps, TurnControlError> {
+    pub fn finish(&mut self, address: TurnAddress) -> Result<PendingFollowUps, TurnControlError> {
         let mut state = self
             .input
             .0
@@ -310,7 +310,7 @@ mod tests {
     #[test]
     fn admission_is_bounded_across_modes_and_remove_releases_capacity() {
         let address = address();
-        let control = TurnControl::new(address);
+        let mut control = TurnControl::new(address);
         let input = control.input();
         let first = input.submit(address, FollowUpMode::Queue, "first").unwrap();
         for _ in 1..MAX_PENDING {
@@ -329,6 +329,25 @@ mod tests {
         let pending = control.finish(address).unwrap();
         assert_eq!(pending.steering.len(), MAX_PENDING - 1);
         assert_eq!(pending.queued.len(), 1);
+    }
+
+    #[test]
+    fn wrong_finish_does_not_discard_pending_input() {
+        let address = address();
+        let mut control = TurnControl::new(address);
+        let input = control.input();
+        let id = input.submit(address, FollowUpMode::Queue, "keep").unwrap();
+        let stale = TurnAddress {
+            turn_id: Uuid::new_v4(),
+            ..address
+        };
+        assert!(matches!(
+            control.finish(stale),
+            Err(TurnControlError::WrongTurn)
+        ));
+        input.edit(address, id, "retained").unwrap();
+        let pending = control.finish(address).unwrap();
+        assert_eq!(pending.queued[0].text, "retained");
     }
 
     #[test]

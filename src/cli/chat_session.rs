@@ -72,10 +72,7 @@ impl ChatSession {
     /// Apply only a result belonging to this exact thread and first task.
     /// A completed title is never overwritten by a late duplicate.
     #[cfg(feature = "tui")]
-    pub fn apply_generated_title(
-        &self,
-        result: super::GeneratedThreadTitle,
-    ) -> io::Result<bool> {
+    pub fn apply_generated_title(&self, result: super::GeneratedThreadTitle) -> io::Result<bool> {
         if result.thread_id != self.thread_id()
             || self.session.list_tasks()[0].id() != result.first_task_id
             || saved_title(&self.path)?.is_some()
@@ -286,8 +283,7 @@ fn saved_title(path: &Path) -> io::Result<Option<String>> {
     if title.is_empty()
         || title.chars().count() > 36
         || title.chars().any(|ch| {
-            ch.is_control()
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
     {
         return Err(io::Error::other("invalid stored thread title"));

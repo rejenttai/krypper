@@ -75,9 +75,10 @@ fn only(value: &Value) -> Result<&Value, ModelError> {
 }
 
 fn no_calls(message: &Value) -> bool {
-    message.get("tool_calls").is_none_or(|calls| {
-        calls.is_null() || calls.as_array().is_some_and(Vec::is_empty)
-    }) && message.get("function_call").is_none_or(Value::is_null)
+    message
+        .get("tool_calls")
+        .is_none_or(|calls| calls.is_null() || calls.as_array().is_some_and(Vec::is_empty))
+        && message.get("function_call").is_none_or(Value::is_null)
 }
 
 pub(super) fn parse(protocol: Protocol, bytes: &[u8]) -> Result<String, ModelError> {
@@ -86,7 +87,9 @@ pub(super) fn parse(protocol: Protocol, bytes: &[u8]) -> Result<String, ModelErr
         Protocol::Ollama => {
             let message = &value["message"];
             if value["done"] != true
-                || value["done_reason"].as_str().is_some_and(|reason| reason != "stop")
+                || value["done_reason"]
+                    .as_str()
+                    .is_some_and(|reason| reason != "stop")
                 || message["role"] != "assistant"
                 || !no_calls(message)
             {
@@ -155,8 +158,7 @@ pub(super) fn parse(protocol: Protocol, bytes: &[u8]) -> Result<String, ModelErr
     if title.is_empty()
         || title.chars().count() > 36
         || title.chars().any(|ch| {
-            ch.is_control()
-                || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
     {
         return Err(invalid());
