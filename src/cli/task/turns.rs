@@ -343,9 +343,11 @@ pub(super) fn run_task_turns(
                                         decision: decisions as u64,
                                         phase: TaskPhase::ContextCompacted,
                                     };
-                                    if let Err(cause) =
-                                        write_stream_event(writers, &mut stream_event_sequence, event)
-                                    {
+                                    if let Err(cause) = write_stream_event(
+                                        writers,
+                                        &mut stream_event_sequence,
+                                        event,
+                                    ) {
                                         record_output_error(&mut output_error, cause);
                                         return selection_without_id(WorkspaceAction::Cancel);
                                     }
