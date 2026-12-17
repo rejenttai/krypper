@@ -257,10 +257,8 @@ impl Chat {
                 &worker_goal,
                 &worker_control,
                 &mut |event| {
-                    tx.send(Update::Event(event)).map_err(|_| {
-                        worker_control.request();
-                        io::Error::from(io::ErrorKind::BrokenPipe)
-                    })
+                    tx.send(Update::Event(event))
+                        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                 },
             );
             let _ = tx.send(Update::Finished(result));
@@ -372,14 +370,14 @@ impl Chat {
         drop(running.rx);
         let joined = running.worker.join().is_ok();
         let mut label = "Task result unavailable";
-        if let (true, Some(Ok(result)), Some((turn, outcome))) =
-            (joined, result, projection.terminal)
-        {
+        let mut delivery_incomplete = false;
+        if let (true, Some(Ok(result))) = (joined, result) {
+            delivery_incomplete = result.event_delivery_error.is_some();
+            let outcome = terminal_outcome(&projection, &result);
             match (outcome, result.exit_code) {
-                (TaskInvocationOutcome::Succeeded, 0) => {
+                (Some(TaskInvocationOutcome::Succeeded), 0) => {
                     if let Some(reply) = result.final_message.filter(|reply| {
-                        projection.task.as_deref() == Some(reply.task_id.to_string().as_str())
-                            && turn == reply.turn_id.to_string()
+                        reply_matches(&projection, reply, delivery_incomplete)
                     }) {
                         let mut message =
                             AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES);
@@ -392,16 +390,19 @@ impl Chat {
                         label = "Completed without a displayable reply";
                     }
                 }
-                (TaskInvocationOutcome::Cancelled, 130) => label = "Cancelled",
-                (TaskInvocationOutcome::Paused, 0) => label = "Paused",
-                (TaskInvocationOutcome::Failed, _) => label = "Failed",
+                (Some(TaskInvocationOutcome::Cancelled), 130) => label = "Cancelled",
+                (Some(TaskInvocationOutcome::Paused), 0) => label = "Paused",
+                (Some(TaskInvocationOutcome::Failed), _) => label = "Failed",
                 _ => {}
             }
         }
-        let summary = match projection.usage {
+        let mut summary = match projection.usage {
             Some(usage) => format!("{label} · {usage}"),
             None => label.to_owned(),
         };
+        if delivery_incomplete {
+            summary.push_str(" · Live updates interrupted");
+        }
         self.shell.footer.set_text(summary);
     }
 
@@ -416,6 +417,45 @@ impl Chat {
             drop(running.rx);
             let _ = running.worker.join();
         }
+    }
+}
+
+// The same in-process invocation returns a canonical reply independently of
+// notifications. A known delivery failure can explain a missing terminal
+// event, but never overrides a contradictory observed terminal outcome.
+fn terminal_outcome(
+    projection: &Projection,
+    result: &TuiMessageTurn,
+) -> Option<TaskInvocationOutcome> {
+    if let Some((_, outcome)) = &projection.terminal {
+        return Some(*outcome);
+    }
+    if result.event_delivery_error.is_none() {
+        return None;
+    }
+    match result.exit_code {
+        0 if result.final_message.is_some() => Some(TaskInvocationOutcome::Succeeded),
+        130 => Some(TaskInvocationOutcome::Cancelled),
+        1 => Some(TaskInvocationOutcome::Failed),
+        _ => None,
+    }
+}
+
+fn reply_matches(
+    projection: &Projection,
+    reply: &rejentt::cli::TuiFinalMessage,
+    delivery_incomplete: bool,
+) -> bool {
+    let task = reply.task_id.to_string();
+    let turn = reply.turn_id.to_string();
+    if projection.task.as_ref().is_some_and(|observed| observed != &task) {
+        return false;
+    }
+    match &projection.terminal {
+        Some((observed, _)) => projection.task.is_some() && observed == &turn,
+        // The host may have continued into a turn whose start was not
+        // delivered. The invocation result remains the authoritative reply.
+        None => delivery_incomplete,
     }
 }
 
@@ -503,6 +543,39 @@ mod tests {
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!projection.accept(&phase("task", "turn", 3, TaskPhase::SelectingAction)));
+    }
+
+    #[test]
+    fn incomplete_delivery_can_reconcile_only_the_host_result() {
+        let reply = rejentt::cli::TuiFinalMessage {
+            session_id: "00000000-0000-4000-8000-000000000001".parse().unwrap(),
+            task_id: "00000000-0000-4000-8000-000000000002".parse().unwrap(),
+            turn_id: "00000000-0000-4000-8000-000000000003".parse().unwrap(),
+            text: "canonical answer".into(),
+        };
+        let mut result = TuiMessageTurn {
+            exit_code: 0,
+            final_message: Some(reply.clone()),
+            event_delivery_error: None,
+        };
+        let mut projection = Projection::default();
+        assert_eq!(terminal_outcome(&projection, &result), None);
+        assert!(!reply_matches(&projection, &reply, false));
+        result.event_delivery_error = Some(io::ErrorKind::BrokenPipe.into());
+        assert_eq!(
+            terminal_outcome(&projection, &result),
+            Some(TaskInvocationOutcome::Succeeded)
+        );
+        assert!(reply_matches(&projection, &reply, true));
+        projection.task = Some("foreign task".into());
+        assert!(!reply_matches(&projection, &reply, true));
+        projection.task = Some(reply.task_id.to_string());
+        projection.terminal = Some(("foreign turn".into(), TaskInvocationOutcome::Cancelled));
+        assert!(!reply_matches(&projection, &reply, true));
+        assert_eq!(
+            terminal_outcome(&projection, &result),
+            Some(TaskInvocationOutcome::Cancelled)
+        );
     }
 
     #[test]

@@ -111,6 +111,30 @@ where
 type BindCancellation<'a> = dyn Fn(Arc<AtomicBool>) -> io::Result<()> + 'a;
 type DeliverAnswer<'a> = dyn Fn(uuid::Uuid, uuid::Uuid, uuid::Uuid, &str) + 'a;
 
+// Preserve the actual task result when only frontend presentation failed.
+// Legacy CLI invocations still surface their ordinary I/O error.
+#[derive(Debug)]
+pub(super) struct FrontendDeliveryFailure {
+    pub(super) exit_code: i32,
+    pub(super) cause: io::Error,
+}
+
+impl std::fmt::Display for FrontendDeliveryFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "frontend event delivery failed after task exit {}: {}",
+            self.exit_code, self.cause
+        )
+    }
+}
+
+impl std::error::Error for FrontendDeliveryFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
