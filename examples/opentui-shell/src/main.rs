@@ -8,8 +8,6 @@ mod streaming_presentation;
 #[allow(dead_code)]
 mod working_status;
 #[cfg(feature = "runtime-host")]
-mod provider_menu;
-#[cfg(feature = "runtime-host")]
 mod runtime_chat;
 
 use opentui::prelude::*;
@@ -262,15 +260,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
     let chat = host.map(|host| runtime_chat::Chat::install(&app, shell.clone(), host));
-    #[cfg(feature = "runtime-host")]
-    let resize_chat = chat.clone();
-    app.on_resize(move |_cx, cols, rows| {
-        shell.resize(cols, rows);
-        #[cfg(feature = "runtime-host")]
-        if let Some(chat) = resize_chat.as_ref() {
-            chat.borrow().resize_menu(cols, rows);
-        }
-    });
+    app.on_resize(move |_cx, cols, rows| shell.resize(cols, rows));
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {

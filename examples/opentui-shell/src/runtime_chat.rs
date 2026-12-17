@@ -2,11 +2,7 @@
 //! host; the UI receives its typed metadata and correlated canonical answer.
 //! This is not multi-turn model memory, raw provider preview or a second loop.
 
-use crate::{
-    provider_menu::{MenuAction, ProviderMenu},
-    streaming_presentation::AssistantMessage,
-    Shell,
-};
+use crate::{streaming_presentation::AssistantMessage, Shell};
 use opentui::prelude::*;
 use rejentt::cli::{
     run_tui_session_message_events, session_model_default, LocalReadCancellation,
@@ -186,7 +182,6 @@ fn activity_label(kind: TaskActivityKind) -> &'static str {
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
-    menu: ProviderMenu,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -194,11 +189,9 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
-        let menu = ProviderMenu::mount(app, &shell);
         let state = Rc::new(RefCell::new(Self {
             shell,
             host,
-            menu,
             running: None,
             timer: None,
             invocations: 0,
@@ -206,34 +199,6 @@ impl Chat {
         state.borrow().idle_footer();
         let keys = state.clone();
         app.on_key_capture(move |cx, key| {
-            if keys.borrow().menu.is_open() {
-                let mut chat = keys.borrow_mut();
-                if key.matches("ctrl+c") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    cx.app().quit();
-                } else if key.matches("esc") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    chat.close_menu(cx.app());
-                } else if key.matches("up") || key.matches("down") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    chat.menu.move_selection(key.matches("down"));
-                } else if key.matches("enter") {
-                    cx.prevent_default();
-                    cx.stop_propagation();
-                    match chat.menu.activate(cx.app()) {
-                        MenuAction::Stay => {}
-                        MenuAction::Close => chat.close_menu(cx.app()),
-                        MenuAction::Select(route) => {
-                            chat.host.route = Some(route);
-                            chat.close_menu(cx.app());
-                        }
-                    }
-                }
-                return;
-            }
             if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -256,21 +221,12 @@ impl Chat {
         state
     }
 
-    pub(crate) fn resize_menu(&self, cols: u16, rows: u16) {
-        self.menu.resize(cols, rows);
-    }
-
-    fn close_menu(&mut self, app: &App) {
-        self.menu.close(app);
-        self.idle_footer();
-    }
-
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · /connect · /models".to_owned(),
+            || "Manual model required · Ctrl+C exit".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · /models",
+                    "{} · {} · Ask / read-only · Enter to submit",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )
@@ -291,24 +247,11 @@ impl Chat {
             chat.shell.footer.set_text("Pilot history limit · restart to continue");
             return;
         }
-        let goal = chat.shell.draft.text();
-        match goal.trim() {
-            "/connect" => {
-                chat.shell.draft.set_text("");
-                chat.menu.open_providers(app);
-                return;
-            }
-            "/model" | "/models" => {
-                chat.shell.draft.set_text("");
-                chat.menu.open_models(app, None);
-                return;
-            }
-            _ => {}
-        }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();
             return;
         };
+        let goal = chat.shell.draft.text();
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
             chat.shell.footer.set_text("Enter a nonempty, bounded message");
             return;
