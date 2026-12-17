@@ -5,6 +5,7 @@ use opentui::prelude::*;
 pub(super) struct RejenttDark;
 
 impl RejenttDark {
+    pub(super) const SECONDARY: Color = Color::hex(0x8c8c8c);
     pub(super) const COMPOSER_BORDER: Color = Color::hex(0x404048);
     pub(super) const COMPOSER_FOCUSED_BORDER: Color = Color::hex(0x505058);
 
@@ -12,6 +13,18 @@ impl RejenttDark {
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
     #[cfg(feature = "runtime-host")]
     pub(super) const MENU_OVERLAY: Color = Color::rgba(0, 0, 0, 115);
+
+    pub(super) fn shortcut(
+        prefix: impl Into<String>,
+        key: &'static str,
+        description: &'static str,
+    ) -> Vec<Span<'static>> {
+        vec![
+            Span::raw(prefix.into()),
+            Span::styled(key, Style::new().fg(Self::theme().foreground).bold()),
+            Span::styled(description, Style::new().fg(Self::SECONDARY)),
+        ]
+    }
 
     pub(super) const fn theme() -> Theme {
         Theme {
@@ -76,8 +89,36 @@ mod tests {
     use opentui::testing::TestApp;
 
     #[test]
+    fn shortcut_emphasizes_only_the_actual_key_chord() {
+        let t = TestApp::with_options(
+            30,
+            6,
+            AppOptions::default().with_theme(RejenttDark::theme()),
+        );
+        let app = t.app();
+        app.root().child(&Text::new(
+            app,
+            RejenttDark::shortcut("", "Ctrl+P", " commands"),
+        ));
+        let frame = t.render();
+        let key = frame.cell(0, 0).unwrap();
+        let description = frame.cell(7, 0).unwrap();
+        assert_eq!(key.symbol, "C");
+        assert_eq!(key.fg, app.theme().foreground);
+        assert!(key.attributes.contains(Attributes::BOLD));
+        assert_eq!(description.symbol, "c");
+        assert_eq!(description.fg, RejenttDark::SECONDARY);
+        assert!(!description.attributes.contains(Attributes::BOLD));
+        assert!(!description.attributes.contains(Attributes::DIM));
+    }
+
+    #[test]
     fn only_submitted_rows_have_a_symmetric_band_and_wrap_after_resize() {
-        let t = TestApp::with_options(140, 44, AppOptions::default().with_theme(RejenttDark::theme()));
+        let t = TestApp::with_options(
+            140,
+            44,
+            AppOptions::default().with_theme(RejenttDark::theme()),
+        );
         let app = t.app();
         let shell = crate::Shell::mount(app, std::path::Path::new("/workspace"), None);
         let goal = "Submitted prompt has enough ordinary words to wrap over a compact terminal without clipping";
@@ -97,7 +138,10 @@ mod tests {
             assert_eq!(wide.cell(137, y).unwrap().bg, RejenttDark::USER_MESSAGE);
             assert_eq!(wide.cell(138, y).unwrap().bg, app.theme().background);
         }
-        assert!(wide.text().lines().any(|line| line.starts_with("     ❯ Submitted prompt")));
+        assert!(wide
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     ❯ Submitted prompt")));
         assert_eq!(wide.cell(2, y + 3).unwrap().bg, app.theme().background);
 
         t.resize(47, 16);

@@ -401,16 +401,18 @@ impl Chat {
 
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · Ctrl+P commands".to_owned(),
+            || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · Ctrl+P commands",
+                    "{} · {} · Ask / read-only · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )
             },
         );
-        self.shell.footer.set_text(label);
+        self.shell
+            .footer
+            .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
@@ -516,9 +518,11 @@ impl Chat {
         if let Some(running) = &self.running {
             running.cancellation.request();
             self.shell.status.update(app, "Cancelling", false);
-            self.shell
-                .footer
-                .set_text("Cancellation requested… · Ctrl+C to exit");
+            self.shell.footer.set_text(crate::RejenttDark::shortcut(
+                "Cancellation requested… · ",
+                "Ctrl+C",
+                " to exit",
+            ));
         }
     }
 
@@ -722,7 +726,7 @@ fn finish_worker_on_exit(worker: JoinHandle<()>) {
 
 fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
     let note = Text::new(app, format!("Worked for {:.1}s", elapsed.as_secs_f64()))
-        .fg(app.theme().muted)
+        .fg(crate::RejenttDark::SECONDARY)
         .height(1)
         .truncate(true)
         .shrink(0.0)

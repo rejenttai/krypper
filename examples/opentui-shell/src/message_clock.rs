@@ -22,7 +22,7 @@ impl MessageClock {
             .width(LABEL_WIDTH)
             .height(1)
             .shrink(0.0)
-            .fg(app.theme().muted)
+            .fg(crate::RejenttDark::SECONDARY)
             .visible(app.size().0 >= MIN_COLUMNS);
         let mut labels = self.0.borrow_mut();
         labels.retain(|label| label.upgrade().is_some());
@@ -93,14 +93,21 @@ mod tests {
         let time = OffsetDateTime::from_unix_timestamp(3600 * 23 + 59 * 60).unwrap();
         let clock = &shell.message_clock;
         let label = clock.label(app, time);
-        let goal = "This submitted sentence wraps without ever overwriting the right hand time rail. ".repeat(2);
+        let goal =
+            "This submitted sentence wraps without ever overwriting the right hand time rail. "
+                .repeat(2);
         let band = crate::RejenttDark::submitted_prompt(app, &goal, Some(&label));
         shell.transcript.add(&band);
         let answer_label = clock.label(app, time);
         let mut assistant = crate::streaming_presentation::AssistantMessage::mount_timed(
-            app, &shell.transcript, 4096, Some(&answer_label),
+            app,
+            &shell.transcript,
+            4096,
+            Some(&answer_label),
         );
-        assistant.append("This answer uses the same measured transcript geometry.").unwrap();
+        assistant
+            .append("This answer uses the same measured transcript geometry.")
+            .unwrap();
         assistant.paint_tick().unwrap();
         let preview = t.render();
         assert_eq!(label.rect().screen_x, 127.0);
@@ -108,7 +115,9 @@ mod tests {
         assert!(band.rect().height >= 4.0);
         assert_eq!(preview.text().matches("11:59 PM").count(), 2);
         let before = answer_label.rect();
-        assistant.complete("This answer uses the same measured transcript geometry.").unwrap();
+        assistant
+            .complete("This answer uses the same measured transcript geometry.")
+            .unwrap();
         t.render();
         assert_eq!(answer_label.rect(), before);
         t.resize(47, 16);
@@ -117,5 +126,4 @@ mod tests {
         assert!(!compact.text().contains("11:59 PM"));
         assert!(compact.text().contains("This answer"));
     }
-
 }

@@ -13,9 +13,9 @@ mod runtime_chat;
 mod working_status;
 
 mod appearance;
-mod transcript_layout;
 #[cfg(feature = "runtime-host")]
 mod message_clock;
+mod transcript_layout;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
@@ -78,11 +78,14 @@ impl Shell {
             .min_height(0)
             .shrink(0.0)
             .visible(false);
-        let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
-            .fg(app.theme().muted)
-            .truncate(true)
-            .height(1)
-            .shrink(0.0);
+        let footer = Text::new(
+            app,
+            RejenttDark::shortcut("Draft only (not connected) · ", "Ctrl+C", " exit"),
+        )
+        .fg(app.theme().muted)
+        .truncate(true)
+        .height(1)
+        .shrink(0.0);
 
         let root = app.root();
         root.column()
@@ -218,7 +221,7 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .max_length(4096)
         .wrap(WrapMode::Word)
         .placeholder(DRAFT_PLACEHOLDER)
-        .placeholder_color(theme.muted)
+        .placeholder_color(RejenttDark::SECONDARY)
         .colors(theme.foreground, theme.background)
         .focused_colors(theme.foreground, theme.background)
         .bind("shift+enter", EditorAction::Newline)
@@ -338,11 +341,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         None
     };
     // Read terminal colors for the activity pulse and heading shimmer.
-    let app = App::new(AppOptions {
-        palette_size: 1,
-        ..AppOptions::default()
-    }
-    .with_theme(RejenttDark::theme()))?;
+    let app = App::new(
+        AppOptions {
+            palette_size: 1,
+            ..AppOptions::default()
+        }
+        .with_theme(RejenttDark::theme()),
+    )?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
@@ -435,7 +440,10 @@ mod tests {
         let area = shell.composer.rect();
         let x = area.screen_x as u32 + 1;
         let y = area.screen_y as u32;
-        assert_eq!(focused.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_FOCUSED_BORDER);
+        assert_eq!(
+            focused.cell(x, y).unwrap().fg,
+            RejenttDark::COMPOSER_FOCUSED_BORDER
+        );
         assert!(shell.draft.is_focused());
 
         app.blur();
@@ -447,7 +455,10 @@ mod tests {
 
         shell.draft.focus();
         let refocused = app.render();
-        assert_eq!(refocused.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_FOCUSED_BORDER);
+        assert_eq!(
+            refocused.cell(x, y).unwrap().fg,
+            RejenttDark::COMPOSER_FOCUSED_BORDER
+        );
         assert!(shell.draft.is_focused());
         assert_eq!(shell.draft.text(), "retained draft");
         assert_eq!(shell.draft.cursor_offset(), offset);

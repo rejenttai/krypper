@@ -309,14 +309,21 @@ impl Browser {
                 previous = row.category.clone();
             }
             let marker = Text::new(app, " ").width(1).shrink(0.0);
+            let command = matches!(&row.target, Target::Command(_));
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
                 .grow(1.0)
                 .truncate(true);
             let detail = Text::new(app, row.description.clone())
-                .fg(theme.muted)
+                .fg(crate::RejenttDark::SECONDARY)
                 .max_width(Length::percent(45.0))
                 .truncate(true);
+            if command && row.label.starts_with('/') {
+                label.bold();
+            }
+            if command && row.description.starts_with('/') {
+                detail.bold();
+            }
             let item = View::new(app)
                 .row()
                 .height(1)
@@ -414,7 +421,11 @@ impl Browser {
                 .bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
-                .fg(if active { foreground } else { theme.muted })
+                .fg(if active {
+                    foreground
+                } else {
+                    crate::RejenttDark::SECONDARY
+                })
                 .bg(background);
         }
         self.keep_selection_visible(list);
@@ -681,8 +692,12 @@ impl ProviderMenu {
             .max_length(2048)
             .colors(theme.foreground, theme.surface)
             .focused_colors(theme.foreground, theme.surface)
-            .placeholder_color(theme.muted);
-        let escape = Text::new(app, "esc").fg(theme.muted).width(3).shrink(0.0);
+            .placeholder_color(crate::RejenttDark::SECONDARY);
+        let escape = Text::new(app, "esc")
+            .fg(crate::RejenttDark::SECONDARY)
+            .bold()
+            .width(3)
+            .shrink(0.0);
         let search = View::new(app)
             .row()
             .height(1)
