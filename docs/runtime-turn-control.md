@@ -51,13 +51,15 @@ Thread ID in the ordinary user's `sessions` directory. A nonblocking
 per-session lock prevents two live writers. No expiration or automatic
 deletion is added. Explicit workspace restoration rebinds later tasks to
 the validated directory. Saving while a turn is running is rejected by the
-existing codec; exceeding its 1 MiB limit is an error, not history pruning.
+existing lifecycle validator. The legacy transport checkpoint retains its
+1 MiB bound; private chat snapshots use individually bounded task records
+and can exceed that aggregate size without pruning history.
 A completed result and checkpoint write failure are separately reported.
 
 The opt-in `run_chat_session_message_events` entrypoint borrows the retained
 Core session instead of creating one per message. Legacy entrypoints are
 unchanged. Model conversation replay, semantic model-generated titles,
-long-history persistence beyond the current checkpoint limit, in-flight
+in-flight
 recovery, session listing, `/new`, `/resume`, provider binding integration,
 and model-aware auto compaction remain integration work. A lifecycle checkpoint
 is not full conversation context. The native UI must not advertise those
@@ -131,9 +133,8 @@ tests cover rejection, bounded replay and resuming after a failed admission.
 A refused initial event now rolls back only the newly admitted, unexecuted
 task in memory. It neither restores a checkpoint nor reopens workspace
 descriptors for earlier tasks, and preserves the live history epoch. The
-1 MiB durable checkpoint limit still applies, with a distinct save error;
-it no longer prevents a later live submission solely for rollback. Durable
-history beyond that limit still needs storage integration. Connection
+legacy 1 MiB transport checkpoint limit does not govern private chat
+snapshots. Connection
 continuity remains enforced, including model-specific router bindings.
 
 ## Admission-bound title requests
@@ -147,3 +148,16 @@ automatic title. Dropping a title job fences its output; it does not guarantee
 interruption of an already blocking HTTP request. The host retains the
 first-message fallback if the request fails. Native UI polling and rename
 commands still require integration.
+
+## Private long-history snapshots
+
+A private chat snapshot uses a versioned header with the expected task count
+followed by one JSON record per task, written through the existing atomic
+private-file replacement and session lock. Each encoded record is limited to
+16 MiB, but the file has no aggregate 1 MiB cap. Legacy JSON checkpoints
+still restore through the original size-limited API. Both formats use the same
+lifecycle, identity and workspace checks; permissions and grants are never
+restored. Truncated and trailing records are rejected. This still rewrites
+the snapshot at quiescent boundaries and restores the session into memory;
+append-only history, crash recovery during active work and semantic compaction
+remain separate integration work.

@@ -5,10 +5,10 @@
 
 use super::settings::{
     ensure_private_permissions_with_source, open_private_file, persist_private_file,
-    user_settings_paths, CredentialFileLock,
+    persist_private_file_with, user_settings_paths, CredentialFileLock,
 };
-use crate::task_lifecycle::{TaskSession, TaskState, TurnState, MAX_TASK_SESSION_CHECKPOINT_BYTES};
-use std::io::{self, Read};
+use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use std::io::{self, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use uuid::Uuid;
@@ -107,11 +107,13 @@ impl ChatSession {
         &self.session
     }
 
-    /// Save quiescent lifecycle state atomically. The codec's existing 1 MiB
-    /// bound is retained; overflow is an explicit error, never silent pruning.
+    /// Save quiescent lifecycle state atomically. The private file is
+    /// record-bounded rather than limited to a single transport checkpoint.
     pub fn save(&self) -> io::Result<()> {
-        let bytes = self.session.export_checkpoint().map_err(io::Error::other)?;
-        persist_private_file(&self.path, &bytes, "chat session").map_err(io::Error::other)
+        persist_private_file_with(&self.path, "chat session", |file| {
+            self.session.export_chat_checkpoint(file)
+        })
+        .map_err(io::Error::other)
     }
 
     pub(super) fn session_mut(&mut self) -> &mut TaskSession {
@@ -357,11 +359,7 @@ fn read_saved_session(
     }
     ensure_private_permissions_with_source(path, &metadata, "chat session")
         .map_err(io::Error::other)?;
-    let mut bytes = Vec::new();
-    file.take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    let session = TaskSession::restore_checkpoint_in_workspace(&bytes, workspace)
-        .map_err(io::Error::other)?;
+    let session = TaskSession::restore_chat_checkpoint(BufReader::new(file), workspace)?;
     if session.id() != id || session.list_tasks().is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -455,6 +453,8 @@ fn title_from_first_message(message: &str) -> String {
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
+    #[cfg(feature = "tui")]
+    use crate::task_lifecycle::MAX_TASK_SESSION_CHECKPOINT_BYTES;
     use crate::task_lifecycle::TurnOutcome;
     use crate::test_support::TempDir;
 
@@ -669,7 +669,12 @@ mod tests {
             .unwrap()
             .transition(TaskState::Succeeded)
             .unwrap();
-        assert!(chat.save().is_err());
+        assert!(chat.session().export_checkpoint().is_err());
+        chat.save().unwrap();
+        let thread_id = chat.thread_id();
+        assert!(std::fs::metadata(&chat.path).unwrap().len() > MAX_TASK_SESSION_CHECKPOINT_BYTES as u64);
+        drop(chat);
+        let mut chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
         let epoch = chat.session().history_epoch();
         let (rejected, _) = chat.begin_submission("Refused follow-up").unwrap();
         chat.restore_unadmitted(1, false).unwrap();
@@ -711,6 +716,41 @@ mod tests {
         drop(chat);
         let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
         assert_eq!(chat.title(), "My chosen title");
+    }
+
+    #[test]
+    fn legacy_chat_migrates_and_truncated_records_are_rejected() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("First").unwrap();
+        finish(&mut chat, task, turn);
+        let legacy = chat.session().export_checkpoint().unwrap();
+        persist_private_file(&chat.path, &legacy, "chat session").unwrap();
+        let path = chat.path.clone();
+        drop(chat);
+
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks()[0].id(), task);
+        let (next, next_turn) = chat.begin_submission("Second").unwrap();
+        finish(&mut chat, next, next_turn);
+        chat.save().unwrap();
+        drop(chat);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let last_record = bytes[..bytes.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap();
+        persist_private_file(&path, &bytes[..=last_record], "chat session").unwrap();
+        assert!(ChatSession::resume_at(id, workspace.path(), &directory).is_err());
+
+        persist_private_file(&path, &bytes, "chat session").unwrap();
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks().len(), 2);
+        assert_eq!(chat.session().list_tasks()[1].id(), next);
     }
 
     #[test]

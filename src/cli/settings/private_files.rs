@@ -26,10 +26,27 @@ pub(in crate::cli) fn persist_private_file(
     write_private_file_with_outcome(path, bytes, description, sync_parent_directory)
 }
 
+pub(in crate::cli) fn persist_private_file_with(
+    path: &Path,
+    description: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> Result<(), PrivateFileWriteError> {
+    write_private_file_from(path, description, write, sync_parent_directory)
+}
+
 pub(super) fn write_private_file_with_outcome(
     path: &Path,
     bytes: &[u8],
     description: &str,
+    sync_directory: impl FnOnce(&Path) -> io::Result<()>,
+) -> Result<(), PrivateFileWriteError> {
+    write_private_file_from(path, description, |file| file.write_all(bytes), sync_directory)
+}
+
+fn write_private_file_from(
+    path: &Path,
+    description: &str,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
     sync_directory: impl FnOnce(&Path) -> io::Result<()>,
 ) -> Result<(), PrivateFileWriteError> {
     let parent = path.parent().ok_or_else(|| {
@@ -79,7 +96,7 @@ pub(super) fn write_private_file_with_outcome(
     let mut file = options.open(&temp_path).map_err(|cause| {
         PrivateFileWriteError::before_io("cannot create temporary settings file", &temp_path, cause)
     })?;
-    if let Err(cause) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+    if let Err(cause) = write(&mut file).and_then(|()| file.sync_all()) {
         let _ = fs::remove_file(&temp_path);
         return Err(PrivateFileWriteError::before_io(
             "cannot write settings file",
