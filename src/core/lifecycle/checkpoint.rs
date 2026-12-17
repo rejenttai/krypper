@@ -700,7 +700,11 @@ impl TaskSession {
         Ok(Self {
             id: session_id,
             history_epoch: Uuid::new_v4(),
-            workspace_root: None,
+            workspace_root: if workspace_path.is_some() {
+                current_workspace.map(Arc::new)
+            } else {
+                None
+            },
             tasks,
             restored_activity_positions,
             process_grants: Default::default(),

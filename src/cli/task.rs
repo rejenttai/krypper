@@ -99,6 +99,7 @@ where
             use_config,
             workspace_reads_only: false,
             pinned_session: None,
+            retained_chat: None,
             pinned_setup_source: None,
             bind_cancellation: None,
             on_answer: None,
@@ -139,6 +140,7 @@ struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     pinned_session: Option<TaskSession>,
+    retained_chat: Option<&'a mut super::ChatSession>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
     on_answer: Option<&'a DeliverAnswer<'a>>,
@@ -162,6 +164,7 @@ pub(super) fn run_pinned_setup_probe(
             use_config: false,
             workspace_reads_only: true,
             pinned_session: None,
+            retained_chat: None,
             pinned_setup_source: Some(source),
             bind_cancellation: None,
             on_answer: None,
@@ -190,6 +193,7 @@ pub(super) fn run_pinned_local_task(
             use_config: false,
             workspace_reads_only,
             pinned_session: Some(session),
+            retained_chat: None,
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: None,
@@ -218,10 +222,39 @@ pub(super) fn run_pinned_frontend_task(
             use_config: true,
             workspace_reads_only: true,
             pinned_session: Some(session),
+            retained_chat: None,
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage,
+        },
+        |_| Ok(None),
+    )
+}
+
+#[cfg(feature = "tui")]
+pub(super) fn run_pinned_frontend_task_in_chat(
+    arguments: &[OsString],
+    output: &mut dyn Write,
+    chat: &mut super::ChatSession,
+    bind_cancellation: &BindCancellation<'_>,
+    on_answer: &DeliverAnswer<'_>,
+) -> io::Result<i32> {
+    runner::run_task_impl(
+        arguments,
+        &mut io::empty(),
+        output,
+        &mut io::sink(),
+        OLLAMA_ADDRESS,
+        TaskHost {
+            use_config: true,
+            workspace_reads_only: true,
+            pinned_session: None,
+            retained_chat: Some(chat),
+            pinned_setup_source: None,
+            bind_cancellation: Some(bind_cancellation),
+            on_answer: Some(on_answer),
+            frontend_usage: true,
         },
         |_| Ok(None),
     )

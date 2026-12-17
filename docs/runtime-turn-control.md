@@ -34,3 +34,29 @@ bounded and never serialized to task history or checkpoints by the mailbox.
 
 No new dependency, provider, permission, renderer, storage format or release
 is introduced.
+
+## Local chat lifetime and checkpoints
+
+The host now has an opt-in `ChatSession` owner around the existing Core
+`TaskSession`. A new chat has a real session ID and a pending primary task ID;
+the first accepted submission names that task and supplies a bounded title
+derived from its first nonempty line. Later submissions keep the same session
+and primary identity while using actual new Core tasks when previous tasks
+are terminal. Do not reopen terminal Core tasks to simulate chat continuity.
+
+The host can save and resume validated private lifecycle checkpoints by
+session ID in the ordinary user's `sessions` directory. A nonblocking
+per-session lock prevents two live writers. No expiration or automatic
+deletion is added. Explicit workspace restoration rebinds later tasks to
+the validated directory. Saving while a turn is running is rejected by the
+existing codec; exceeding its 1 MiB limit is an error, not history pruning.
+A completed result and checkpoint write failure are separately reported.
+
+The opt-in `run_chat_session_message_events` entrypoint borrows the retained
+Core session instead of creating one per message. Legacy entrypoints are
+unchanged. Model conversation replay, semantic model-generated titles,
+long-history persistence beyond the current checkpoint limit, in-flight
+recovery, session listing, `/new`, `/resume`, provider binding integration,
+and model-aware auto compaction remain integration work. A lifecycle checkpoint
+is not full conversation context. The native UI must not advertise those
+capabilities yet.

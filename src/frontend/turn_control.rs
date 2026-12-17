@@ -190,11 +190,7 @@ impl TurnInput {
     }
 
     /// Remove only a pending message; already taken steering cannot be undone.
-    pub fn remove(
-        &self,
-        address: TurnAddress,
-        id: FollowUpId,
-    ) -> Result<(), TurnControlError> {
+    pub fn remove(&self, address: TurnAddress, id: FollowUpId) -> Result<(), TurnControlError> {
         let mut state = self.0.lock().map_err(|_| TurnControlError::Unavailable)?;
         state.check(address)?;
         if let Some(index) = state.steering.iter().position(|message| message.id == id) {
@@ -257,11 +253,16 @@ mod tests {
         let steer = input
             .submit(address, FollowUpMode::Steering, "change direction")
             .unwrap();
-        let second = input.submit(address, FollowUpMode::Queue, "second").unwrap();
+        let second = input
+            .submit(address, FollowUpMode::Queue, "second")
+            .unwrap();
         input.edit(address, first, "updated first").unwrap();
         let accepted = control.take_steering(address).unwrap().unwrap();
         assert_eq!(accepted.id, steer);
-        assert_eq!(input.remove(address, steer), Err(TurnControlError::UnknownMessage));
+        assert_eq!(
+            input.remove(address, steer),
+            Err(TurnControlError::UnknownMessage)
+        );
         assert!(control.take_steering(address).unwrap().is_none());
         let pending = control.finish(address).unwrap();
         assert!(pending.steering.is_empty());
@@ -297,7 +298,11 @@ mod tests {
             );
         }
         assert_eq!(
-            input.submit(current, FollowUpMode::Queue, &"x".repeat(MAX_MESSAGE_BYTES + 1)),
+            input.submit(
+                current,
+                FollowUpMode::Queue,
+                &"x".repeat(MAX_MESSAGE_BYTES + 1)
+            ),
             Err(TurnControlError::InvalidMessage)
         );
     }
@@ -309,14 +314,18 @@ mod tests {
         let input = control.input();
         let first = input.submit(address, FollowUpMode::Queue, "first").unwrap();
         for _ in 1..MAX_PENDING {
-            input.submit(address, FollowUpMode::Steering, "next").unwrap();
+            input
+                .submit(address, FollowUpMode::Steering, "next")
+                .unwrap();
         }
         assert_eq!(
             input.submit(address, FollowUpMode::Queue, "overflow"),
             Err(TurnControlError::Full)
         );
         input.remove(address, first).unwrap();
-        input.submit(address, FollowUpMode::Queue, "replacement").unwrap();
+        input
+            .submit(address, FollowUpMode::Queue, "replacement")
+            .unwrap();
         let pending = control.finish(address).unwrap();
         assert_eq!(pending.steering.len(), MAX_PENDING - 1);
         assert_eq!(pending.queued.len(), 1);

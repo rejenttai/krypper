@@ -379,8 +379,7 @@ impl CredentialFileLock {
         Ok(Self(file))
     }
 
-    #[cfg(feature = "tui")]
-    fn try_acquire_named(
+    pub(super) fn try_acquire_named(
         path: &Path,
         file_name: &str,
         description: &str,

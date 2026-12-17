@@ -1,0 +1,285 @@
+//! Own one actual Core TaskSession for the lifetime of a local chat.
+//!
+//! Checkpoints use the existing validated lifecycle codec and private-file
+//! primitives. This is not a model context store or a second task executor.
+
+use super::settings::{
+    ensure_private_permissions_with_source, open_private_file, persist_private_file,
+    user_settings_paths, CredentialFileLock,
+};
+use crate::task_lifecycle::{
+    TaskSession, TaskState, TurnState, MAX_TASK_SESSION_CHECKPOINT_BYTES,
+};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+const NEW_CHAT: &str = "New chat";
+const MAX_TITLE_CHARS: usize = 80;
+
+pub struct ChatSession {
+    session: TaskSession,
+    path: PathBuf,
+    // One writer for the entire open/resume lifetime; never share a live chat
+    // across independent host processes.
+    _lock: CredentialFileLock,
+}
+
+impl ChatSession {
+    /// Create and save an empty chat with real Core session and primary task IDs.
+    pub fn new(workspace: &Path) -> io::Result<Self> {
+        Self::create_at(workspace, &session_directory()?)
+    }
+
+    /// Reopen a saved chat only in its original validated workspace.
+    /// No saved action or permission grant is executed or restored here.
+    pub fn resume(id: Uuid, workspace: &Path) -> io::Result<Self> {
+        Self::resume_at(id, workspace, &session_directory()?)
+    }
+
+    pub fn id(&self) -> Uuid {
+        self.session.id()
+    }
+
+    /// Stable first task identity. Subsequent submissions may create additional
+    /// real tasks in this same session because terminal Core tasks cannot reopen.
+    pub fn primary_task_id(&self) -> Uuid {
+        self.session.list_tasks()[0].id()
+    }
+
+    /// Deterministic, bounded first-message title (no extra model request).
+    /// A future model-generated topic title can replace this fallback.
+    pub fn title(&self) -> String {
+        let task = &self.session.list_tasks()[0];
+        title_from_first_message(task.description())
+    }
+
+    pub fn session(&self) -> &TaskSession {
+        &self.session
+    }
+
+    /// Save quiescent lifecycle state atomically. The codec's existing 1 MiB
+    /// bound is retained; overflow is an explicit error, never silent pruning.
+    pub fn save(&self) -> io::Result<()> {
+        let bytes = self.session.export_checkpoint().map_err(io::Error::other)?;
+        persist_private_file(&self.path, &bytes, "chat session").map_err(io::Error::other)
+    }
+
+    pub(super) fn session_mut(&mut self) -> &mut TaskSession {
+        &mut self.session
+    }
+
+    /// Admit one submission through the existing task runner. A task that
+    /// failed before reaching a terminal state requires explicit recovery.
+    pub(super) fn begin_submission(&mut self, goal: &str) -> io::Result<(Uuid, Uuid)> {
+        if goal.trim().is_empty()
+            || goal.len() > 4096
+            || goal.chars().any(|ch| {
+                (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a bounded chat message",
+            ));
+        }
+        let primary = self.primary_task_id();
+        let initial = self.session.list_tasks().len() == 1
+            && self.session.list_tasks()[0].state() == TaskState::Pending;
+        if !initial
+            && self.session.list_tasks().iter().any(|task| {
+                matches!(task.state(), TaskState::Pending | TaskState::Running)
+            })
+        {
+            return Err(io::Error::other(
+                "chat has unfinished work; recover it before a new submission",
+            ));
+        }
+        let task_id = if initial {
+            primary
+        } else {
+            self.session.create_task(goal).id()
+        };
+        let task = self
+            .session
+            .get_task_mut(task_id)
+            .ok_or_else(|| io::Error::other("chat task disappeared"))?;
+        if initial && !task.set_pending_description(goal.to_owned()) {
+            return Err(io::Error::other("initial chat task cannot be named"));
+        }
+        task.transition(TaskState::Running)
+            .map_err(io::Error::other)?;
+        let turn_id = task.create_turn().map_err(io::Error::other)?;
+        task.transition_turn(turn_id, TurnState::Running)
+            .map_err(io::Error::other)?;
+        Ok((task_id, turn_id))
+    }
+
+    fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
+        let mut session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        session.create_task(NEW_CHAT);
+        let path = session_path(directory, session.id());
+        let lock = acquire_lock(&path, session.id())?;
+        match std::fs::symlink_metadata(&path) {
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) => return Err(cause),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "chat session already exists",
+                ));
+            }
+        }
+        let chat = Self {
+            session,
+            path,
+            _lock: lock,
+        };
+        chat.save()?;
+        Ok(chat)
+    }
+
+    fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
+        let path = session_path(directory, id);
+        let lock = acquire_lock(&path, id)?;
+        let file = open_private_file(&path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "expected a regular chat checkpoint",
+            ));
+        }
+        ensure_private_permissions_with_source(&path, &metadata, "chat session")
+            .map_err(io::Error::other)?;
+        let mut bytes = Vec::new();
+        file.take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)?;
+        let session = TaskSession::restore_checkpoint_in_workspace(&bytes, workspace)
+            .map_err(io::Error::other)?;
+        if session.id() != id || session.list_tasks().is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chat checkpoint identity does not match",
+            ));
+        }
+        Ok(Self {
+            session,
+            path,
+            _lock: lock,
+        })
+    }
+}
+
+fn session_directory() -> io::Result<PathBuf> {
+    user_settings_paths()
+        .map(|paths| paths.model.with_file_name("sessions"))
+        .ok_or_else(|| io::Error::other("user session directory is unavailable"))
+}
+
+fn session_path(directory: &Path, id: Uuid) -> PathBuf {
+    directory.join(format!("{id}.json"))
+}
+
+fn acquire_lock(path: &Path, id: Uuid) -> io::Result<CredentialFileLock> {
+    CredentialFileLock::try_acquire_named(path, &format!("{id}.lock"), "chat session lock")
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "chat is already open"))
+}
+
+fn title_from_first_message(message: &str) -> String {
+    let normalized = message
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(NEW_CHAT)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = normalized.chars().filter(|ch| {
+        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut title: String = chars.by_ref().take(MAX_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    if title.is_empty() {
+        NEW_CHAT.to_owned()
+    } else {
+        title
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::task_lifecycle::TurnOutcome;
+    use crate::test_support::TempDir;
+
+    fn finish(chat: &mut ChatSession, task_id: Uuid, turn_id: Uuid) {
+        chat.session_mut()
+            .complete_turn(
+                task_id,
+                turn_id,
+                TurnOutcome::Success {
+                    result: "fixture reply".into(),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+    }
+
+    #[test]
+    fn new_chat_has_real_ids_and_resume_preserves_identity_and_first_title() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.id();
+        let primary = chat.primary_task_id();
+        assert_eq!(chat.title(), NEW_CHAT);
+        let (first, first_turn) = chat.begin_submission("Fix parser\nMore details").unwrap();
+        assert_eq!(first, primary);
+        assert_eq!(chat.title(), "Fix parser");
+        assert!(chat.begin_submission("not concurrent").is_err());
+        assert!(chat.save().is_err());
+        finish(&mut chat, first, first_turn);
+        chat.save().unwrap();
+        assert!(ChatSession::resume_at(id, workspace.path(), &directory).is_err());
+        drop(chat);
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.id(), id);
+        assert_eq!(chat.primary_task_id(), primary);
+        assert_eq!(chat.title(), "Fix parser");
+        let (second, second_turn) = chat.begin_submission("Follow up").unwrap();
+        assert_ne!(second, first);
+        assert_ne!(second_turn, first_turn);
+        assert_eq!(chat.id(), id);
+        assert_eq!(chat.title(), "Fix parser");
+        finish(&mut chat, second, second_turn);
+        chat.save().unwrap();
+        drop(chat);
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks().len(), 2);
+        let other = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert_ne!(other.id(), id);
+        assert_ne!(other.primary_task_id(), primary);
+        assert_eq!(other.title(), NEW_CHAT);
+    }
+
+    #[test]
+    fn a_different_workspace_cannot_resume_a_saved_chat() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let other = TempDir::with_prefix("rejentt-chat-other-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.id();
+        drop(chat);
+        assert!(ChatSession::resume_at(id, other.path(), &directory).is_err());
+    }
+}

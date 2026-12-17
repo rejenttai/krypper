@@ -2,6 +2,8 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
+mod chat_session;
+pub use self::chat_session::ChatSession;
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
@@ -31,9 +33,11 @@ mod task_history;
 mod tui_local_read;
 #[cfg(feature = "tui")]
 pub use self::tui_local_read::{
-    run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
+    run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
+    run_tui_local_read_cancellable,
     run_tui_session_message_events, run_tui_session_message_turn, run_tui_session_turn,
-    LocalReadCancellation, LocalReadWorkspace, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
+    LocalReadCancellation, LocalReadWorkspace, TuiChatMessageTurn, TuiFinalMessage, TuiMessageTurn,
+    TuiSessionTurn,
 };
 mod task_routing_state;
 use self::help::{
