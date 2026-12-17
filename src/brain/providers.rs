@@ -196,6 +196,18 @@ impl ProviderProfileSource {
 
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
+    // Independent of raw CLI preview support. Other adapters stay final-only.
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        _on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+    }
+
     fn supports_text_deltas(&self) -> bool {
         false
     }
@@ -288,6 +300,28 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+            self.stream_observed(
+                goal,
+                observations,
+                guidance,
+                cancellation,
+                |_| Ok(()),
+                Some(on_result),
+            )
+        } else {
+            Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+        }
+    }
+
     fn supports_text_deltas(&self) -> bool {
         self.supports_cli_text_deltas()
     }
@@ -576,6 +610,19 @@ impl ModelDecisionSource {
         } else {
             selection
         }
+    }
+
+    pub(crate) fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> DecisionSelection {
+        self.choose_with_context(observations, cancellation, |source, observations| {
+            source.choose_frontend_action(goal, observations, guidance, cancellation, on_result)
+        })
     }
 
     pub(crate) fn choose_action_with_text_deltas(

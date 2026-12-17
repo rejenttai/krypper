@@ -49,6 +49,7 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) model_usage_jsonl: bool,
     pub(super) usage_route: Option<(&'static str, &'a str)>,
     pub(super) frontend_progress: bool,
+    pub(super) frontend_answers: bool,
 }
 
 pub(super) struct TaskTurnSources<'a> {
@@ -93,6 +94,7 @@ pub(super) fn run_task_turns(
         model_usage_jsonl,
         usage_route,
         frontend_progress,
+        frontend_answers,
     } = options;
     let TaskTurnSources {
         mut turn_id,
@@ -275,6 +277,47 @@ pub(super) fn run_task_turns(
                                     project_guidance,
                                     cancellation,
                                     &mut emit_text,
+                                )
+                            } else if let (true, TaskDecisionSource::Single { source, .. }) =
+                                (frontend_answers && frontend_progress, &mut *decision_source)
+                            {
+                                let mut remaining = super::ANSWER_LIMIT;
+                                source.choose_frontend_action(
+                                    decision_goal,
+                                    observations,
+                                    project_guidance,
+                                    cancellation,
+                                    &mut |delta| {
+                                        if !usage_turn_announced
+                                            || usage_stream_damaged
+                                            || remaining == 0
+                                            || task_cancellation_requested(cancellation)
+                                        {
+                                            return;
+                                        }
+                                        let mut clean =
+                                            super::answer_chars(&delta).take(remaining).peekable();
+                                        // Keep even escaped JSON below the typed frame limit.
+                                        while clean.peek().is_some() {
+                                            let text: String = clean.by_ref().take(1024).collect();
+                                            remaining -= text.chars().count();
+                                            let event = StreamEvent::AssistantTextDelta {
+                                                task_id: task_id.to_string(),
+                                                turn_id: turn_id.to_string(),
+                                                decision: decisions as u64,
+                                                text,
+                                            };
+                                            if let Err(cause) = write_stream_event(
+                                                writers,
+                                                &mut stream_event_sequence,
+                                                event,
+                                            ) {
+                                                usage_stream_damaged = true;
+                                                usage_delivery_error.get_or_insert(cause);
+                                                break;
+                                            }
+                                        }
+                                    },
                                 )
                             } else {
                                 decision_source.choose_action_with_metadata(
@@ -1232,6 +1275,7 @@ mod text_stream_tests {
                     model_usage_jsonl: outputs.model_usage_jsonl,
                     usage_route: outputs.usage_route,
                     frontend_progress: outputs.frontend_progress,
+                    frontend_answers: outputs.frontend_progress,
                 },
                 TaskTurnSources {
                     turn_id,

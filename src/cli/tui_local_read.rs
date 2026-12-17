@@ -250,7 +250,8 @@ pub fn run_tui_session_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiSessionTurn> {
-    let turn = run_session_message_turn(workspace, route, goal, events, cancellation, false)?;
+    let turn =
+        run_session_message_turn(workspace, route, goal, events, cancellation, false, false)?;
     Ok(TuiSessionTurn {
         exit_code: turn.exit_code,
         final_answer: turn.final_message.map(|message| message.text),
@@ -271,10 +272,11 @@ pub fn run_tui_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
 ) -> io::Result<TuiMessageTurn> {
-    run_session_message_turn(workspace, route, goal, events, cancellation, true)
+    run_session_message_turn(workspace, route, goal, events, cancellation, true, false)
 }
 
-/// Typed delivery of the same bounded metadata envelopes as the JSONL host.
+/// Typed frontend delivery. Unlike the metadata-only JSONL API, this stream
+/// can contain transient assistant answer text; do not persist or log it.
 /// The callback executes synchronously on the task worker. Consumers should
 /// use bounded backpressure and return an error when disconnected.
 /// Final assistant content is still returned separately, not fabricated deltas.
@@ -286,7 +288,7 @@ pub fn run_tui_session_message_events(
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
-    run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+    run_session_message_turn(workspace, route, goal, &mut sink, cancellation, true, true)
 }
 
 // JsonlSink writes one encoded envelope and flushes it. Adapt that existing
@@ -360,6 +362,7 @@ fn run_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
     report_usage: bool,
+    stream_answers: bool,
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
@@ -384,6 +387,7 @@ fn run_session_message_turn(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         report_usage,
+        stream_answers,
     );
     complete_frontend_result(execution, answer.into_inner())
 }
@@ -442,11 +446,8 @@ fn final_message(
     turn_id: uuid::Uuid,
     result: &str,
 ) -> TuiFinalMessage {
-    let mut clean = result.chars().filter(|ch| {
-        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            || *ch == '\n'
-    });
-    let text = clean.by_ref().take(4096).collect();
+    let mut clean = super::task::answer_chars(result);
+    let text = clean.by_ref().take(super::task::ANSWER_LIMIT).collect();
     TuiFinalMessage {
         session_id,
         task_id,

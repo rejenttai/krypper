@@ -451,6 +451,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 bind_cancellation: Some(&bind),
                 on_answer: Some(&deliver),
                 frontend_usage: false,
+                frontend_answers: false,
             },
             |_| panic!("explicit pinned fixture must not load saved routing settings"),
         );

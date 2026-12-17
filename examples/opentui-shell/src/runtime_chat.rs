@@ -57,6 +57,10 @@ struct Running {
     activity: Text,
     submitted: Option<String>,
     projection: Projection,
+    assistant: Option<AssistantMessage>,
+    assistant_visible: bool,
+    assistant_blocked: bool,
+    assistant_decision: Option<u64>,
 }
 
 #[derive(Default)]
@@ -109,6 +113,19 @@ impl Projection {
                 self.progress = Some(next);
                 true
             }
+            StreamEvent::AssistantTextDelta {
+                task_id,
+                turn_id,
+                decision,
+                text,
+            } => {
+                self.task.as_ref() == Some(task_id)
+                    && self.turn.as_ref() == Some(turn_id)
+                    && self
+                        .progress
+                        .is_some_and(|(active, stage)| active == *decision && stage < 2)
+                    && !text.is_empty()
+            }
             StreamEvent::TaskActivityRecorded { task_id, kind, .. }
                 if self.task.as_ref() == Some(task_id) =>
             {
@@ -116,9 +133,11 @@ impl Projection {
                 self.last_activity = activity_label(kind.clone());
                 true
             }
-            StreamEvent::TaskOutcome { task_id, turn_id, outcome }
-                if self.task.as_ref() == Some(task_id) =>
-            {
+            StreamEvent::TaskOutcome {
+                task_id,
+                turn_id,
+                outcome,
+            } if self.task.as_ref() == Some(task_id) => {
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
@@ -130,7 +149,9 @@ impl Projection {
                 if self.task.as_deref() != Some(usage.task_id)
                     || self.turn.as_deref() != Some(usage.turn_id)
                     || usage.attempt != 1
-                    || self.last_decision.is_some_and(|last| usage.decision <= last)
+                    || self
+                        .last_decision
+                        .is_some_and(|last| usage.decision <= last)
                 {
                     return false;
                 }
@@ -240,11 +261,15 @@ impl Chat {
         if chat.running.is_some() {
             // Do not silently submit a second independent invocation or
             // represent it as steering. Keep the user's pending draft intact.
-            chat.shell.footer.set_text("Task active · draft retained · Esc to interrupt");
+            chat.shell
+                .footer
+                .set_text("Task active · draft retained · Esc to interrupt");
             return;
         }
         if chat.invocations >= MAX_INVOCATIONS {
-            chat.shell.footer.set_text("Pilot history limit · restart to continue");
+            chat.shell
+                .footer
+                .set_text("Pilot history limit · restart to continue");
             return;
         }
         let Some(route) = chat.host.route.clone() else {
@@ -253,7 +278,9 @@ impl Chat {
         };
         let goal = chat.shell.draft.text();
         if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
-            chat.shell.footer.set_text("Enter a nonempty, bounded message");
+            chat.shell
+                .footer
+                .set_text("Enter a nonempty, bounded message");
             return;
         }
         let workspace = chat.host.workspace.clone();
@@ -261,19 +288,21 @@ impl Chat {
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
         let worker_goal = goal.clone();
-        let worker = thread::Builder::new().name("opentui-host".into()).spawn(move || {
-            let result = run_tui_session_message_events(
-                &workspace,
-                &route,
-                &worker_goal,
-                &worker_control,
-                &mut |event| {
-                    tx.send(Update::Event(event))
-                        .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-                },
-            );
-            let _ = tx.send(Update::Finished(result));
-        });
+        let worker = thread::Builder::new()
+            .name("opentui-host".into())
+            .spawn(move || {
+                let result = run_tui_session_message_events(
+                    &workspace,
+                    &route,
+                    &worker_goal,
+                    &worker_control,
+                    &mut |event| {
+                        tx.send(Update::Event(event))
+                            .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+                    },
+                );
+                let _ = tx.send(Update::Finished(result));
+            });
         let Ok(worker) = worker else {
             chat.shell.footer.set_text("Could not start task worker");
             return;
@@ -300,6 +329,10 @@ impl Chat {
             activity,
             submitted: Some(goal),
             projection: Projection::default(),
+            assistant: None,
+            assistant_visible: false,
+            assistant_blocked: false,
+            assistant_decision: None,
         });
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
@@ -310,6 +343,7 @@ impl Chat {
     fn cancel(&mut self, app: &App) {
         if let Some(running) = &self.running {
             running.cancellation.request();
+            self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
             self.shell
                 .footer
@@ -329,6 +363,12 @@ impl Chat {
                     }
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
+                            if let Some(mut prior) = running.assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                            running.assistant_visible = false;
+                            running.assistant_blocked = false;
+                            running.assistant_decision = None;
                             running.submitted.take();
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
@@ -339,15 +379,46 @@ impl Chat {
                             self.shell.resize(app.size().0, app.size().1);
                         }
                         StreamEvent::TaskPhaseChanged { phase, .. } => {
-                            if !running.cancellation.requested() {
+                            if !running.cancellation.requested() && !running.assistant_visible {
                                 self.shell.status.update(app, phase_label(&phase), true);
                             }
                         }
+                        StreamEvent::AssistantTextDelta { text, decision, .. } => {
+                            if running.cancellation.requested() || running.assistant_blocked {
+                                continue;
+                            }
+                            if text.len() > MAX_REPLY_BYTES
+                                || safe_text(&text) != text
+                                || running
+                                    .assistant_decision
+                                    .is_some_and(|prior| prior != decision)
+                            {
+                                // Preserve only the contiguous accepted prefix; an
+                                // authoritative final reply may still replace it.
+                                running.assistant_blocked = true;
+                                continue;
+                            }
+                            running.assistant_decision = Some(decision);
+                            let message = running.assistant.get_or_insert_with(|| {
+                                AssistantMessage::mount(
+                                    app,
+                                    &self.shell.transcript,
+                                    MAX_REPLY_BYTES,
+                                )
+                            });
+                            // The 16-KiB total limit is below the 32-KiB paint queue.
+                            // The sync_channel provides bounded host backpressure.
+                            running.assistant_blocked = message.append(&text).is_err();
+                        }
                         StreamEvent::TaskActivityRecorded { .. } => {
-                            running.activity.set_text(format!(
-                                "• {} activities · {}",
-                                running.projection.activity_count, running.projection.last_activity
-                            )).visible(true);
+                            running
+                                .activity
+                                .set_text(format!(
+                                    "• {} activities · {}",
+                                    running.projection.activity_count,
+                                    running.projection.last_activity
+                                ))
+                                .visible(true);
                         }
                         StreamEvent::TaskOutcome { .. } => {
                             self.shell.status.stop(app);
@@ -356,7 +427,11 @@ impl Chat {
                         _ => {
                             if !running.cancellation.requested() {
                                 self.shell.footer.set_text(
-                                    running.projection.usage.as_deref().unwrap_or("Usage unavailable")
+                                    running
+                                        .projection
+                                        .usage
+                                        .as_deref()
+                                        .unwrap_or("Usage unavailable"),
                                 );
                             }
                         }
@@ -366,10 +441,25 @@ impl Chat {
                     self.finish(app, Some(result));
                     return;
                 }
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.finish(app, None);
                     return;
+                }
+            }
+        }
+        if let Some(running) = self.running.as_mut() {
+            if let Some(message) = running.assistant.as_mut() {
+                if message.has_pending()
+                    && message.paint_tick() == Ok(true)
+                    && !running.assistant_visible
+                {
+                    running.assistant_visible = true;
+                    if !running.cancellation.requested() {
+                        // Keep the indicator until transcript output actually paints.
+                        self.shell.status.stop(app);
+                        self.shell.resize(app.size().0, app.size().1);
+                    }
                 }
             }
         }
@@ -384,6 +474,7 @@ impl Chat {
         }
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
+        let mut assistant = running.assistant;
         let projection = running.projection;
         let submitted = running.submitted;
         drop(running.rx);
@@ -399,9 +490,16 @@ impl Chat {
                         reply_matches(&projection, reply, delivery_incomplete)
                             && !reply.text.trim().is_empty()
                     }) {
-                        let mut message =
-                            AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES);
+                        if projection.turn.as_deref() != Some(reply.turn_id.to_string().as_str()) {
+                            if let Some(mut prior) = assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                        }
+                        let message = assistant.get_or_insert_with(|| {
+                            AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES)
+                        });
                         label = if message.complete(&reply.text).is_ok() {
+                            assistant.take();
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
                             } else {
@@ -419,6 +517,9 @@ impl Chat {
                 (Some(TaskInvocationOutcome::Failed), _) => label = "Failed",
                 _ => {}
             }
+        }
+        if let Some(mut partial) = assistant {
+            let _ = partial.interrupt();
         }
         // A missing start is not proof of setup failure if event delivery
         // itself failed. Do not suggest replaying an already executed goal.
@@ -500,7 +601,11 @@ fn reply_matches(
 ) -> bool {
     let task = reply.task_id.to_string();
     let turn = reply.turn_id.to_string();
-    if projection.task.as_ref().is_some_and(|observed| observed != &task) {
+    if projection
+        .task
+        .as_ref()
+        .is_some_and(|observed| observed != &task)
+    {
         return false;
     }
     match &projection.terminal {
@@ -523,6 +628,39 @@ fn safe_text(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_deltas_require_active_turn_and_decision() {
+        let mut p = Projection::default();
+        let delta = |turn: &str, decision, text: &str| StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: turn.into(),
+            decision,
+            text: text.into(),
+        };
+        assert!(!p.accept(&delta("turn", 1, "before")));
+        assert!(p.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(!p.accept(&delta("turn", 1, "before decision")));
+        assert!(p.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        assert!(!p.accept(&delta("other", 1, "wrong turn")));
+        assert!(!p.accept(&delta("turn", 2, "wrong decision")));
+        assert!(p.accept(&delta("turn", 1, "one")));
+        assert!(p.accept(&delta("turn", 1, "two")));
+        assert!(p.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Cancelled,
+        }));
+        assert!(!p.accept(&delta("turn", 1, "late")));
+    }
 
     #[test]
     fn projection_rejects_preview_foreign_and_stale_usage_and_stops_on_outcome() {
