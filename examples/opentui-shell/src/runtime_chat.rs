@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
-const TICK: Duration = Duration::from_millis(32);
+const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
 const MAX_INVOCATIONS: usize = 32;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -322,6 +322,8 @@ impl Chat {
         chat.shell.transcript.add(&activity);
         chat.shell.draft.set_text("");
         chat.shell.footer.set_text("Starting task…");
+        chat.shell.status.start_loading(app);
+        chat.shell.resize(app.size().0, app.size().1);
         chat.running = Some(Running {
             rx,
             cancellation,

@@ -10,16 +10,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-pub(crate) const FRAME_INTERVAL: Duration = Duration::from_millis(32);
-const DOT_PERIOD_MS: u128 = 2000;
-const BLINK_HALF_MS: u128 = 600;
-const HEADING_DELAY: Duration = Duration::from_millis(600);
+use crate::motion::{preferences, scheduler, shimmer, spinner};
 
 #[derive(Clone, Copy)]
 struct Phase {
     started: Instant,
     heading_since: Instant,
     heading: &'static str,
+    outgoing: Option<&'static str>,
+    loading: bool,
     interruptible: bool,
 }
 
@@ -36,7 +35,11 @@ pub(crate) struct WorkingStatus {
 
 impl WorkingStatus {
     pub(crate) fn new(app: &App) -> Self {
-        Self::with_motion(app, true, terminal_has_truecolor())
+        Self::with_motion(
+            app,
+            preferences::animations_enabled(),
+            preferences::terminal_has_truecolor(),
+        )
     }
 
     fn with_motion(app: &App, motion: bool, truecolor: bool) -> Self {
@@ -67,24 +70,36 @@ impl WorkingStatus {
     /// Only call on an authoritative start/resume, never just because a
     /// draft was typed. Repeated starts keep the existing clock.
     pub(crate) fn start(&self, app: &App) {
-        if self.phase.borrow().is_some() {
+        if self.phase.borrow().as_ref().is_some_and(|phase| !phase.loading) {
             return;
+        }
+        self.begin(app, false);
+    }
+
+    /// Loading represents an actual submitted worker, not an active turn.
+    pub(crate) fn start_loading(&self, app: &App) {
+        if self.phase.borrow().is_none() {
+            self.begin(app, true);
+        }
+    }
+
+    fn begin(&self, app: &App, loading: bool) {
+        if let Some(timer) = self.timer.take() {
+            app.cancel_timer(timer);
         }
         let now = app.now();
         *self.phase.borrow_mut() = Some(Phase {
             started: now,
             heading_since: now,
-            heading: "Working",
+            heading: if loading { "Starting task" } else { "Working" },
+            outgoing: None,
+            loading,
             interruptible: true,
         });
         self.set_room(self.room.get());
         self.paint(app);
         let status = self.clone();
-        let interval = if self.motion {
-            FRAME_INTERVAL
-        } else {
-            Duration::from_secs(1)
-        };
+        let interval = scheduler::status_interval(self.motion);
         self.timer.set(Some(app.set_interval(interval, move |cx| {
             status.paint(cx.app());
         })));
@@ -95,6 +110,8 @@ impl WorkingStatus {
     pub(crate) fn update(&self, app: &App, heading: &'static str, interruptible: bool) {
         if let Some(phase) = self.phase.borrow_mut().as_mut() {
             if phase.heading != heading {
+                // Cancellation must be visible immediately, never faded out.
+                phase.outgoing = interruptible.then_some(phase.heading);
                 phase.heading = heading;
                 phase.heading_since = app.now();
             }
@@ -122,6 +139,14 @@ impl WorkingStatus {
         let now = app.now();
         let palette = app.palette().and_then(|p| p.foreground.zip(p.background));
         let colors = if self.truecolor { palette } else { None };
+        if phase.loading {
+            let glyph = spinner::loading_glyph(
+                now.saturating_duration_since(phase.started),
+                self.motion,
+            );
+            self.row.set_text(format!("{glyph} {}", phase.heading));
+            return;
+        }
         let spans = status_spans(
             phase.heading,
             now.saturating_duration_since(phase.started),
@@ -131,34 +156,10 @@ impl WorkingStatus {
             self.motion,
             self.truecolor,
             colors,
+            phase.outgoing,
         );
         self.row.set_text(spans);
     }
-}
-
-fn terminal_has_truecolor() -> bool {
-    std::env::var("COLORTERM")
-        .ok()
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "truecolor" | "24bit"))
-        || std::env::var("TERM")
-            .ok()
-            .is_some_and(|value| value.ends_with("-direct") || value.ends_with("-truecolor"))
-}
-
-fn blend(foreground: Color, background: Color, weight: f64) -> Color {
-    let channel = |fg: u8, bg: u8| {
-        (f64::from(bg) + (f64::from(fg) - f64::from(bg)) * weight.clamp(0.0, 1.0)) as u8
-    };
-    Color::rgb(
-        channel(foreground.r, background.r),
-        channel(foreground.g, background.g),
-        channel(foreground.b, background.b),
-    )
-}
-
-fn light_band(distance: f64) -> f64 {
-    let x = distance.clamp(0.0, 1.0);
-    (1.0 + (std::f64::consts::PI * x).cos()) / 2.0
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -171,48 +172,17 @@ fn status_spans(
     motion: bool,
     truecolor: bool,
     colors: Option<(Color, Color)>,
+    outgoing: Option<&'static str>,
 ) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     if motion {
-        let dot = if truecolor {
-            // The reference uses a two-second sweep across a single bullet,
-            // with ten columns of travel padding on either side.
-            let sweep = (pulse_elapsed.as_millis() % DOT_PERIOD_MS) as f64 / 2000.0;
-            let center = (21.0 * sweep).floor();
-            let intensity = light_band((center - 10.0).abs() / 5.0);
-            let (fg, bg) = colors.unwrap_or((
-                Color::rgb(128, 128, 128),
-                Color::rgb(255, 255, 255),
-            ));
-            Span::styled("• ", Style::new().fg(blend(bg, fg, 0.9 * intensity)).bold())
-        } else if (elapsed.as_millis() / BLINK_HALF_MS) % 2 == 0 {
-            Span::raw("• ")
-        } else {
-            Span::styled("◦ ", Style::new().dim())
-        };
-        spans.push(dot);
+        spans.push(spinner::activity_dot(
+            elapsed, pulse_elapsed, truecolor, colors,
+        ));
     }
-    if !motion {
-        spans.push(Span::raw(heading));
-    } else if let Some((fg, bg)) = colors.filter(|_| heading.is_ascii()) {
-        // Fixed ASCII host labels are one terminal cell per character.
-        // One-second sweep every four seconds after the initial delay.
-        let width = heading.len() as f64;
-        let band = (width / 4.0).max(3.0);
-        let travel = (width * 1.75).max(width + 2.0 * band);
-        let seconds = heading_elapsed.saturating_sub(HEADING_DELAY).as_secs_f64();
-        let center = (seconds % 4.0).min(1.0) * travel - band;
-        for (column, ch) in heading.chars().enumerate() {
-            let distance = (column as f64 + 0.5 - center).abs() / band;
-            let shade = 0.5 + 0.5 * light_band(distance);
-            spans.push(Span::styled(
-                ch.to_string(),
-                Style::new().fg(blend(fg, bg, shade)),
-            ));
-        }
-    } else {
-        spans.push(Span::styled(heading, Style::new().dim()));
-    }
+    spans.extend(shimmer::heading_spans(
+        heading, heading_elapsed, motion, colors, outgoing,
+    ));
 
     let time = elapsed_label(elapsed.as_secs());
     let suffix = if interruptible {
@@ -239,6 +209,23 @@ fn elapsed_label(seconds: u64) -> String {
 mod tests {
     use super::*;
     use opentui::testing::TestApp;
+
+    #[test]
+    fn loading_hands_off_to_authoritative_turn_and_stops() {
+        let app = TestApp::new(80, 24);
+        let status = WorkingStatus::with_motion(&app, true, false);
+        app.root().add(status.widget());
+        status.start_loading(&app);
+        assert!(status.widget().text().starts_with("⠋ Starting task"));
+        app.advance(Duration::from_millis(128));
+        assert!(status.widget().text().starts_with("⠙ Starting task"));
+        status.start(&app);
+        assert!(status.widget().text().starts_with("• Working (0s"));
+        status.stop(&app);
+        app.advance(Duration::from_secs(1));
+        assert!(status.widget().text().is_empty());
+        assert!(status.timer.get().is_none());
+    }
 
     #[test]
     fn fallback_dot_changes_at_reference_boundary_and_reduced_motion_hides_it() {
@@ -274,7 +261,15 @@ mod tests {
         let sample = |millis| {
             let elapsed = Duration::from_millis(millis);
             status_spans(
-                "Working", elapsed, elapsed, elapsed, true, true, true, Some((fg, bg)),
+                "Working",
+                elapsed,
+                elapsed,
+                elapsed,
+                true,
+                true,
+                true,
+                Some((fg, bg)),
+                None,
             )
         };
         let first = sample(0);
@@ -286,7 +281,15 @@ mod tests {
         // Compare during a sweep when the highlighted cells favor foreground.
         let elapsed = Duration::from_millis(1000);
         let light = status_spans(
-            "Working", elapsed, elapsed, elapsed, true, true, true, Some((bg, fg)),
+            "Working",
+            elapsed,
+            elapsed,
+            elapsed,
+            true,
+            true,
+            true,
+            Some((bg, fg)),
+            None,
         );
         assert_ne!(later[3].style.fg, light[3].style.fg);
     }

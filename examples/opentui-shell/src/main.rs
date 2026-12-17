@@ -7,6 +7,8 @@ mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
 #[allow(dead_code)]
 mod working_status;
+#[allow(dead_code)]
+mod motion;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
 
