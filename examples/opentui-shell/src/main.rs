@@ -1,4 +1,4 @@
-//! Native renderer qualification shell. No provider calls or simulated agent output.
+//! Native renderer qualification shell with an explicit experimental host mode.
 
 // Qualified in isolation until the authoritative chat adapter is connected.
 // Do not mount fixture messages or imply a connected runtime.
@@ -7,6 +7,8 @@ mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
 #[allow(dead_code)]
 mod working_status;
+#[cfg(feature = "runtime-host")]
+mod runtime_chat;
 
 use opentui::prelude::*;
 use std::io::{self, IsTerminal};
@@ -18,6 +20,7 @@ const OUTER_VERTICAL: u16 = 1;
 const MAX_DRAFT_ROWS: u16 = 6;
 const DRAFT_PLACEHOLDER: &str = "Write a draft...";
 
+#[derive(Clone)]
 struct Shell {
     root: View,
     workspace: Text,
@@ -237,6 +240,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .into());
     }
     let workspace = std::env::current_dir()?;
+    let runtime_requested = std::env::args_os().skip(1).any(|arg| arg == "--runtime-chat");
+    #[cfg(not(feature = "runtime-host"))]
+    if runtime_requested {
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "build with runtime-host").into());
+    }
+    #[cfg(feature = "runtime-host")]
+    let host = if runtime_requested {
+        Some(runtime_chat::Host::capture(&workspace)?)
+    } else {
+        None
+    };
     // Read terminal colors for the activity pulse and heading shimmer.
     let app = App::new(AppOptions {
         palette_size: 1,
@@ -244,8 +258,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     })?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
+    #[cfg(feature = "runtime-host")]
+    let chat = host.map(|host| runtime_chat::Chat::install(&app, shell.clone(), host));
     app.on_resize(move |_cx, cols, rows| shell.resize(cols, rows));
-    app.run()?;
+    let result = app.run();
+    #[cfg(feature = "runtime-host")]
+    if let Some(chat) = chat {
+        chat.borrow_mut().shutdown(&app);
+    }
+    result?;
     Ok(())
 }
 

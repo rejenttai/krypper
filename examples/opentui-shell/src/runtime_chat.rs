@@ -1,0 +1,433 @@
+//! Opt-in local chat pilot. All task effects stay in the existing authorized
+//! host; the UI receives its typed metadata and correlated canonical answer.
+//! This is not multi-turn model memory, raw provider preview or a second loop.
+
+use crate::{streaming_presentation::AssistantMessage, Shell};
+use opentui::prelude::*;
+use rejentt::cli::{
+    run_tui_session_message_events, session_model_default, LocalReadCancellation,
+    LocalReadWorkspace, TuiMessageTurn,
+};
+use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
+use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskActivityKind, TaskInvocationOutcome};
+use std::cell::RefCell;
+use std::io;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+const CHANNEL_CAPACITY: usize = 16;
+const EVENTS_PER_TICK: usize = 8;
+const TICK: Duration = Duration::from_millis(32);
+const MAX_INVOCATIONS: usize = 32;
+const MAX_REPLY_BYTES: usize = 16 * 1024;
+
+pub(crate) struct Host {
+    workspace: LocalReadWorkspace,
+    route: Option<SessionModelRoute>,
+}
+
+impl Host {
+    pub(crate) fn capture(workspace: &Path) -> io::Result<Self> {
+        let route = match session_model_default()? {
+            SessionModelDefault::Manual(route) => Some(route),
+            SessionModelDefault::Unconfigured | SessionModelDefault::Automatic => None,
+        };
+        Ok(Self {
+            workspace: LocalReadWorkspace::capture(workspace)?,
+            route,
+        })
+    }
+}
+
+enum Update {
+    Event(StreamEnvelope),
+    Finished(io::Result<TuiMessageTurn>),
+}
+
+struct Running {
+    rx: Receiver<Update>,
+    cancellation: LocalReadCancellation,
+    worker: JoinHandle<()>,
+    activity: Text,
+    projection: Projection,
+}
+
+#[derive(Default)]
+struct Projection {
+    task: Option<String>,
+    turn: Option<String>,
+    terminal: Option<(String, TaskInvocationOutcome)>,
+    last_decision: Option<u64>,
+    usage: Option<String>,
+    activity_count: u64,
+    last_activity: &'static str,
+}
+
+impl Projection {
+    fn accept(&mut self, event: &StreamEvent) -> bool {
+        if self.terminal.is_some() {
+            return false;
+        }
+        match event {
+            StreamEvent::TurnStarted { task_id, turn_id } => {
+                if self.task.as_ref().is_some_and(|task| task != task_id) {
+                    return false;
+                }
+                self.task = Some(task_id.clone());
+                if self.turn.as_ref() != Some(turn_id) {
+                    self.turn = Some(turn_id.clone());
+                    self.last_decision = None;
+                    self.usage = None;
+                }
+                true
+            }
+            StreamEvent::TaskActivityRecorded { task_id, kind, .. }
+                if self.task.as_ref() == Some(task_id) =>
+            {
+                self.activity_count = self.activity_count.saturating_add(1);
+                self.last_activity = activity_label(kind.clone());
+                true
+            }
+            StreamEvent::TaskOutcome { task_id, turn_id, outcome }
+                if self.task.as_ref() == Some(task_id) =>
+            {
+                self.terminal = Some((turn_id.clone(), *outcome));
+                true
+            }
+            _ => {
+                let Some(usage) = event.final_model_usage() else {
+                    // Never render raw provider decision text as an answer.
+                    return false;
+                };
+                if self.task.as_deref() != Some(usage.task_id)
+                    || self.turn.as_deref() != Some(usage.turn_id)
+                    || usage.attempt != 1
+                    || self.last_decision.is_some_and(|last| usage.decision <= last)
+                {
+                    return false;
+                }
+                self.last_decision = Some(usage.decision);
+                self.usage = usage.has_aggregate_counts().then(|| {
+                    let count = |n: Option<u64>| n.map_or_else(|| "?".into(), |v| v.to_string());
+                    format!(
+                        "Last decision: in {} · out {} · total {}",
+                        count(usage.prompt_tokens),
+                        count(usage.completion_tokens),
+                        count(usage.total_tokens),
+                    )
+                });
+                true
+            }
+        }
+    }
+}
+
+fn activity_label(kind: TaskActivityKind) -> &'static str {
+    match kind {
+        TaskActivityKind::FileRead | TaskActivityKind::FileRangeRead => "File read",
+        TaskActivityKind::DirectoryListed => "Directory listed",
+        TaskActivityKind::TextSearched | TaskActivityKind::TreeTextSearched => "Text search",
+        TaskActivityKind::ActionFailed => "Action failed",
+        TaskActivityKind::BudgetExhausted => "Action budget exhausted",
+        _ => "Activity recorded",
+    }
+}
+
+pub(crate) struct Chat {
+    shell: Shell,
+    host: Host,
+    running: Option<Running>,
+    timer: Option<TimerId>,
+    invocations: usize,
+}
+
+impl Chat {
+    pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
+        let state = Rc::new(RefCell::new(Self {
+            shell,
+            host,
+            running: None,
+            timer: None,
+            invocations: 0,
+        }));
+        state.borrow().idle_footer();
+        let keys = state.clone();
+        app.on_key_capture(move |cx, key| {
+            if key.matches("enter") && keys.borrow().shell.draft.is_focused() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                Self::submit(&keys, cx.app());
+            } else if (key.matches("esc") || key.matches("ctrl+c"))
+                && keys.borrow().running.is_some()
+            {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().cancel(cx.app());
+            }
+        });
+        state
+    }
+
+    fn idle_footer(&self) {
+        let label = self.host.route.as_ref().map_or_else(
+            || "Manual model required · Ctrl+C exit".to_owned(),
+            |route| {
+                format!(
+                    "{} · {} · Ask / read-only · Enter to submit",
+                    safe_text(&route.provider),
+                    safe_text(&route.model),
+                )
+            },
+        );
+        self.shell.footer.set_text(label);
+    }
+
+    fn submit(state: &Rc<RefCell<Self>>, app: &App) {
+        let mut chat = state.borrow_mut();
+        if chat.running.is_some() {
+            // Draft remains editable; never discard it or queue a second task.
+            return;
+        }
+        if chat.invocations >= MAX_INVOCATIONS {
+            chat.shell.footer.set_text("Pilot history limit · restart to continue");
+            return;
+        }
+        let Some(route) = chat.host.route.clone() else {
+            chat.idle_footer();
+            return;
+        };
+        let goal = chat.shell.draft.text();
+        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
+            chat.shell.footer.set_text("Enter a nonempty, bounded message");
+            return;
+        }
+        let workspace = chat.host.workspace.clone();
+        let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
+        let cancellation = LocalReadCancellation::default();
+        let worker_control = cancellation.clone();
+        let worker_goal = goal.clone();
+        let worker = thread::Builder::new().name("opentui-host".into()).spawn(move || {
+            let result = run_tui_session_message_events(
+                &workspace,
+                &route,
+                &worker_goal,
+                &worker_control,
+                &mut |event| {
+                    tx.send(Update::Event(event)).map_err(|_| {
+                        worker_control.request();
+                        io::Error::from(io::ErrorKind::BrokenPipe)
+                    })
+                },
+            );
+            let _ = tx.send(Update::Finished(result));
+        });
+        let Ok(worker) = worker else {
+            chat.shell.footer.set_text("Could not start task worker");
+            return;
+        };
+        chat.invocations += 1;
+        let prompt = Text::new(app, format!("❯ {goal}"))
+            .wrap(WrapMode::Word)
+            .shrink(0.0);
+        chat.shell.transcript.add(&prompt);
+        let activity = Text::new(app, "")
+            .fg(app.theme().muted)
+            .height(1)
+            .truncate(true)
+            .shrink(0.0)
+            .visible(false);
+        chat.shell.transcript.add(&activity);
+        chat.shell.draft.set_text("");
+        chat.shell.footer.set_text("Starting task…");
+        chat.running = Some(Running {
+            rx,
+            cancellation,
+            worker,
+            activity,
+            projection: Projection::default(),
+        });
+        let tick = state.clone();
+        chat.timer = Some(app.set_interval(TICK, move |cx| {
+            tick.borrow_mut().drain(cx.app());
+        }));
+    }
+
+    fn cancel(&mut self, app: &App) {
+        if let Some(running) = &self.running {
+            running.cancellation.request();
+            self.shell.status.update(app, "Cancelling", false);
+            self.shell.footer.set_text("Cancellation requested…");
+        }
+    }
+
+    fn drain(&mut self, app: &App) {
+        for _ in 0..EVENTS_PER_TICK {
+            let Some(running) = &mut self.running else {
+                return;
+            };
+            match running.rx.try_recv() {
+                Ok(Update::Event(envelope)) => {
+                    if !running.projection.accept(&envelope.event) {
+                        continue;
+                    }
+                    match envelope.event {
+                        StreamEvent::TurnStarted { .. } => {
+                            self.shell.status.start(app);
+                            if running.cancellation.requested() {
+                                self.shell.status.update(app, "Cancelling", false);
+                            }
+                            self.shell.resize(app.size().0, app.size().1);
+                        }
+                        StreamEvent::TaskActivityRecorded { .. } => {
+                            running.activity.set_text(format!(
+                                "• {} activities · {}",
+                                running.projection.activity_count, running.projection.last_activity
+                            )).visible(true);
+                        }
+                        StreamEvent::TaskOutcome { .. } => {
+                            self.shell.status.stop(app);
+                            self.shell.resize(app.size().0, app.size().1);
+                        }
+                        _ => {
+                            if !running.cancellation.requested() {
+                                self.shell.footer.set_text(
+                                    running.projection.usage.as_deref().unwrap_or("Usage unavailable")
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(Update::Finished(result)) => {
+                    self.finish(app, Some(result));
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.finish(app, None);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+        let Some(running) = self.running.take() else {
+            return;
+        };
+        if let Some(timer) = self.timer.take() {
+            app.cancel_timer(timer);
+        }
+        self.shell.status.stop(app);
+        self.shell.resize(app.size().0, app.size().1);
+        let projection = running.projection;
+        drop(running.rx);
+        let joined = running.worker.join().is_ok();
+        let mut label = "Task result unavailable";
+        if let (true, Some(Ok(result)), Some((turn, outcome))) =
+            (joined, result, projection.terminal)
+        {
+            match (outcome, result.exit_code) {
+                (TaskInvocationOutcome::Succeeded, 0) => {
+                    if let Some(reply) = result.final_message.filter(|reply| {
+                        projection.task.as_deref() == Some(reply.task_id.to_string().as_str())
+                            && turn == reply.turn_id.to_string()
+                    }) {
+                        let mut message =
+                            AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES);
+                        label = if message.complete(&reply.text).is_ok() {
+                            "Completed"
+                        } else {
+                            "Reply could not be displayed"
+                        };
+                    } else {
+                        label = "Completed without a displayable reply";
+                    }
+                }
+                (TaskInvocationOutcome::Cancelled, 130) => label = "Cancelled",
+                (TaskInvocationOutcome::Paused, 0) => label = "Paused",
+                (TaskInvocationOutcome::Failed, _) => label = "Failed",
+                _ => {}
+            }
+        }
+        let summary = match projection.usage {
+            Some(usage) => format!("{label} · {usage}"),
+            None => label.to_owned(),
+        };
+        self.shell.footer.set_text(summary);
+    }
+
+    pub(crate) fn shutdown(&mut self, app: &App) {
+        if let Some(timer) = self.timer.take() {
+            app.cancel_timer(timer);
+        }
+        self.shell.status.stop(app);
+        if let Some(running) = self.running.take() {
+            running.cancellation.request();
+            // Release a blocked bounded send before waiting for host cleanup.
+            drop(running.rx);
+            let _ = running.worker.join();
+        }
+    }
+}
+
+fn safe_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            (!ch.is_control() || matches!(*ch, '\n' | '\t'))
+                && !matches!(*ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projection_rejects_preview_foreign_and_stale_usage_and_stops_on_outcome() {
+        let mut projection = Projection::default();
+        assert!(!projection.accept(&StreamEvent::TextDelta {
+            item_id: "decision".into(),
+            text: "not an assistant reply".into(),
+        }));
+        assert!(projection.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        let report = |task: &str, decision| StreamEvent::TaskModelUsageFinal {
+            task_id: task.into(),
+            turn_id: "turn".into(),
+            decision,
+            attempt: 1,
+            provider: "fixture".into(),
+            model: "fixture".into(),
+            prompt_tokens: Some(0),
+            completion_tokens: None,
+            total_tokens: None,
+            cached_prompt_tokens: None,
+            reasoning_completion_tokens: None,
+        };
+        assert!(!projection.accept(&report("other", 9)));
+        assert!(projection.accept(&report("task", 2)));
+        assert_eq!(
+            projection.usage.as_deref(),
+            Some("Last decision: in 0 · out ? · total ?")
+        );
+        assert!(!projection.accept(&report("task", 1)));
+        assert!(projection.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Cancelled,
+        }));
+        assert!(!projection.accept(&report("task", 3)));
+    }
+
+    #[test]
+    fn terminal_text_is_filtered_without_changing_normal_unicode() {
+        assert_eq!(safe_text("ภาษาไทย\nok"), "ภาษาไทย\nok");
+        assert_eq!(safe_text("bad\x1b[0m\u{202e}"), "bad[0m");
+    }
+}

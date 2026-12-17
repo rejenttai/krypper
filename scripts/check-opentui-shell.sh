@@ -35,6 +35,9 @@ test -f "$OPENTUI_LIB_DIR/libopentui.a"
 mkdir -p "$stage/shell"
 cp -R "$root/examples/opentui-shell/." "$stage/shell/"
 manifest="$stage/shell/Cargo.toml"
+# Keep both the runtime checkout and the isolated manifest unmodified.
+ln -s "$root" "$stage/runtime"
+sed -i 's|path = "../.."|path = "../runtime"|; s|path = "../../vendor/|path = "../runtime/vendor/|' "$manifest"
 export CARGO_TARGET_DIR="$stage/target"
 rustc --version
 cargo --version
@@ -43,8 +46,8 @@ if [[ ! -f "$stage/shell/Cargo.lock" ]]; then
   printf '%s\n' 'Resolving initial qualification lockfile; production adoption requires a reviewed committed lockfile.'
   cargo generate-lockfile --manifest-path "$manifest"
 fi
-cargo test --locked --manifest-path "$manifest"
-cargo build --locked --manifest-path "$manifest"
+cargo test --locked --manifest-path "$manifest" --features runtime-host
+cargo build --locked --manifest-path "$manifest" --features runtime-host
 binary="$CARGO_TARGET_DIR/debug/rejentt-opentui-shell"
 test -x "$binary"
 # The static renderer should not require a separate OpenTUI shared object.

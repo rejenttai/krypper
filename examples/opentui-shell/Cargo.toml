@@ -11,5 +11,14 @@ publish = false
 [workspace]
 resolver = "2"
 
+[features]
+runtime-host = ["dep:rejentt"]
+
 [dependencies]
 opentui = "=0.9.18"
+# Reuse the existing authorized frontend host. The old renderer is not
+# launched. This remains an isolated, opt-in qualification executable.
+rejentt = { path = "../..", features = ["tui"], optional = true }
+
+[patch.crates-io]
+crossterm = { path = "../../vendor/crossterm-0.29.0" }
