@@ -72,7 +72,7 @@ def prepare_registry_view():
     lock = manifest.with_name("Cargo.lock")
     manifest_text = manifest.read_text(encoding="utf-8")
     lock_text = lock.read_text(encoding="utf-8")
-    replacement = f'crossterm = {{ path = "../../vendor/{PACKAGE}",'
+    replacement = f'crossterm = {{ version = "=0.29.0", path = "../../vendor/{PACKAGE}",'
     stanza = '[[package]]\nname = "crossterm"\nversion = "0.29.0"\ndependencies = ['
     identity = f'source = "{REGISTRY}"\nchecksum = "{CHECKSUM}"\n'
     if manifest_text.count(replacement) != 1 or lock_text.count(stanza) != 1:
