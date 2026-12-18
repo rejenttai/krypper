@@ -27,11 +27,11 @@ are verified. Abandoning this proposal must leave existing execution unchanged.
   unrestricted host execution.
 - Preserve Rejentt authorization, execution contracts, resource budgets,
   bounded output, cancellation, process-tree supervision, cleanup/recovery holds
-  and existing execution profiles. Explicitly authorized Full Access remains
+  and existing compatible execution profiles. `danger-full-access` remains
   separate.
 - Retain existing enforcement and regression tests until equivalent or stronger
-  replacement behavior has been demonstrated. Do not keep a permanent duplicate
-  backend.
+  replacement behavior has been demonstrated. Remove superseded fixed-profile
+  internals after that evidence passes; do not keep a permanent duplicate backend.
 
 ## Acceptance
 
@@ -69,18 +69,19 @@ implementation independently.
   granular and never approval behavior, command rules, scoped permission
   requests, approved escalation and retry. Never equate no approval prompts with
   unrestricted access.
-- Match read-only, workspace-write, explicitly authorized full-access and
+- Match read-only, workspace-write, explicitly authorized `danger-full-access` and
   external-sandbox semantics; writable roots, protected paths, filesystem and
   network permissions; general shell/direct argv, interactive PTY, background
   sessions, yield/resume and cancellation. Preserve one trusted authorization
   boundary.
 - Match applicable timeout, output buffering/truncation, session and process
-  lifetime behavior. Preserve Rejentt's host-owned resource and supervision
-  requirements. Do not silently remove fixed profiles, CPU/RAM/PID limits,
-  systemd or cgroup requirements; if they conflict with the reference behavior,
-  record the mismatch and surface it for an explicit decision. A conflicting or
-  unavailable scenario is not parity, and no path may fall back to unrestricted
-  execution.
+  lifetime behavior. Keep approval, sandbox and resource policies independent.
+  Do not make systemd, cgroups, Landlock or extra CPU/RAM/PID ceilings mandatory
+  on the parity path unless the pinned reference or a binding security policy
+  requires them. Preserve stricter host-owned settings as separate policy where
+  selected. If a binding safety requirement conflicts with reference behavior,
+  record the exact discrepancy and obtain a decision; no path may fall back to
+  unrestricted execution.
 - Match native host selection, supported helper versions and platform
   prerequisites. Verify allowed and denied effects, interactive and long-running
   commands, resource exhaustion, failure, cancellation and recovery against the

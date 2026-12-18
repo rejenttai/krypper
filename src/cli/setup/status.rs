@@ -77,7 +77,7 @@ fn show_status_with_readiness(
             writeln!(output, "Permission mode: ask (default)")?;
             writeln!(
                 output,
-                "Full Access: Linux/macOS only; each task requires terminal confirmation"
+                "danger-full-access: Linux/macOS only; each task requires terminal confirmation"
             )?;
             return Ok(0);
         }
@@ -264,7 +264,7 @@ fn show_status_with_readiness(
     )?;
     writeln!(
         output,
-        "Full Access: Linux/macOS direct-argv host process; per-task terminal confirmation required"
+        "danger-full-access: Linux/macOS direct-argv host process; per-task terminal confirmation required"
     )?;
     match readiness {
         Some(readiness) => writeln!(

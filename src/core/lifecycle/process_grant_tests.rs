@@ -90,12 +90,7 @@ fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     );
     assert_eq!(
         session
-            .run_full_access_host_process_with_output_observer(
-                task_id,
-                turn_id,
-                &host_request,
-                &mut observer,
-            )
+            .run_exec_command_with_output_observer(task_id, turn_id, &host_request, &mut observer,)
             .unwrap()
             .outcome,
         crate::ProcessOutcome::Denied

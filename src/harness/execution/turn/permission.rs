@@ -216,18 +216,6 @@ impl<'a> ActionPermissionGate<'a> {
                 action: workspace_action_name(action),
             });
         }
-        if matches!(action, WorkspaceAction::FullAccessHostProcess { .. }) {
-            if self.policy.sandbox != crate::tools::permission_policy::SandboxMode::DangerFullAccess
-                || !session.task_has_confirmed_full_access(task_id)
-            {
-                return Err(GoalTurnError::PermissionUnavailable {
-                    action: workspace_action_name(action),
-                });
-            }
-            return self
-                .authorize(task_id, turn_id, action, extensions)
-                .map(|()| None);
-        }
         if let WorkspaceAction::ExecCommand { request } = action {
             if session.task_sandbox_mode(task_id)
                 == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess)
@@ -425,11 +413,6 @@ impl<'a> ActionPermissionGate<'a> {
                             action: action_name,
                         });
                     }
-                    PermissionDecision::Unavailable => {
-                        return Err(GoalTurnError::PermissionUnavailable {
-                            action: action_name,
-                        });
-                    }
                     PermissionDecision::Allow if auto_risk == Some(AutoWorkspaceEditRisk::Low) => {
                         return Ok(false);
                     }
@@ -486,9 +469,6 @@ impl<'a> ActionPermissionGate<'a> {
             PermissionDecision::Deny => Err(GoalTurnError::PermissionDenied {
                 action: action_name,
             }),
-            PermissionDecision::Unavailable => Err(GoalTurnError::PermissionUnavailable {
-                action: action_name,
-            }),
             PermissionDecision::Ask => {
                 let prompt = self.prompt.as_deref_mut().ok_or(
                     GoalTurnError::PermissionPromptUnavailable {
@@ -517,7 +497,6 @@ impl<'a> ActionPermissionGate<'a> {
             }
             match effect {
                 EffectClass::SandboxedProcess
-                | EffectClass::FullAccessHostProcess
                 | EffectClass::SandboxEscalation
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript

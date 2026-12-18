@@ -140,6 +140,38 @@ impl HostProcessRequest {
         })
     }
 
+    /// Return the complete command intent for a local approval surface.
+    /// Callers must not log or forward this value to a model or remote service.
+    pub fn approval_summary(&self) -> String {
+        let invocation = match &self.invocation {
+            HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            } => format!(
+                "argv: {:?}",
+                std::iter::once(executable)
+                    .chain(arguments)
+                    .collect::<Vec<_>>()
+            ),
+            HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            } => format!(
+                "shell: {}; login: {}; command: {:?}",
+                shell.as_deref().unwrap_or("default"),
+                login.unwrap_or(true),
+                command
+            ),
+        };
+        format!(
+            "{invocation}; workdir: {:?}",
+            self.working_directory
+                .as_deref()
+                .unwrap_or_else(|| std::path::Path::new("workspace"))
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn executable(&self) -> &str {
         match &self.invocation {
@@ -154,12 +186,6 @@ impl HostProcessRequest {
             HostProcessInvocation::DirectArgv { arguments, .. } => arguments,
             HostProcessInvocation::ShellCommand { .. } => &[],
         }
-    }
-
-    #[cfg(any(test, unix))]
-    #[cfg(test)]
-    pub(crate) fn working_directory(&self) -> Option<&PathBuf> {
-        self.working_directory.as_ref()
     }
 
     pub(crate) fn resolve_working_directory(&self, workspace_root: &std::path::Path) -> Self {
@@ -828,13 +854,15 @@ fn terminate_process_group(
     child: &mut Child,
     leader_exited: bool,
 ) -> (Option<ExitStatus>, bool) {
-    let signal_ok = signal_process_group(process_group, libc::SIGKILL).is_ok();
-    if !signal_ok && !leader_exited {
-        // Do not block forever if a host policy prevented signalling a still-running process.
-        return (None, false);
+    let group_signal = signal_process_group(process_group, libc::SIGKILL);
+    let mut status = child.try_wait().ok().flatten();
+    if !leader_exited && !matches!(group_signal, Ok(true)) && status.is_none() {
+        // The watchdog may have killed the group first, making the repeated group signal return
+        // ESRCH. If the leader is still alive outside the requested group, kill only this exact
+        // Child handle; group and pipe checks below still decide whether cleanup is confirmed.
+        let _ = child.kill();
     }
     let deadline = Instant::now() + CLEANUP_WAIT;
-    let mut status = None;
     loop {
         if status.is_none() {
             status = child.try_wait().ok().flatten();
@@ -844,7 +872,7 @@ fn terminate_process_group(
         let exists = signal_process_group(process_group, 0).unwrap_or(true);
         if !exists {
             let waited = status.is_some();
-            return (status, signal_ok && waited);
+            return (status, waited);
         }
         if Instant::now() >= deadline {
             return (status, false);
@@ -1051,6 +1079,33 @@ mod tests {
         MAX_HOST_EXEC_ARGUMENT_BYTES,
     };
     use crate::contracts::process_execution::ProcessOutcome;
+
+    #[test]
+    fn approval_summary_carries_the_full_invocation_and_working_directory() {
+        let direct = HostProcessRequest::new(
+            "/usr/bin/printf".into(),
+            vec!["literal; text".into()],
+            "/tmp/work space".into(),
+        )
+        .unwrap()
+        .approval_summary();
+        assert!(direct.contains("/usr/bin/printf"));
+        assert!(direct.contains("literal; text"));
+        assert!(direct.contains("/tmp/work space"));
+
+        let shell = HostProcessRequest::new_shell(
+            "printf 'hello world'".into(),
+            Some("workspace/subdir".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .unwrap()
+        .approval_summary();
+        assert!(shell.contains("/bin/sh"));
+        assert!(shell.contains("login: false"));
+        assert!(shell.contains("printf 'hello world'"));
+        assert!(shell.contains("workspace/subdir"));
+    }
 
     #[cfg(target_os = "linux")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
@@ -1311,7 +1366,7 @@ mod tests {
 
         assert_eq!(
             result.profile,
-            crate::ProcessExecutionProfile::FullAccessHostProcessV1
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
         );
         assert!(!result.cleanup_confirmed);
         assert!(result.recovery_hold);
@@ -1453,7 +1508,7 @@ mod tests {
         assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert_eq!(
             result.profile,
-            crate::ProcessExecutionProfile::FullAccessHostProcessV1
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
         );
         assert_eq!(result.stdout.trim(), directory.path().to_string_lossy());
         assert!(result.cleanup_confirmed);

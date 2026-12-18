@@ -55,8 +55,8 @@ pub enum ProcessExecutionProfile {
     RestrictedEgressReadOnlyExecV1,
     /// Offline direct argv with writes confined to a disposable workspace copy.
     OfflineBoundedWorkspaceExecV1,
-    /// Direct host process execution after task-level Full Access confirmation.
-    FullAccessHostProcessV1,
+    /// `exec_command` launched without filesystem/network sandboxing after explicit task consent.
+    DangerFullAccessExecCommandV1,
     /// General command execution within a selected native sandbox profile.
     SandboxedExecCommandV1,
 }
@@ -169,7 +169,7 @@ impl ProcessResult {
 
     pub(crate) fn denied_host_process() -> Self {
         let mut result = Self::empty(ProcessOutcome::Denied);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic =
             Some("host execution requires an explicitly confirmed Full Access task".into());
         result
@@ -208,7 +208,7 @@ impl ProcessResult {
 
     pub(crate) fn empty_host_process(outcome: ProcessOutcome) -> Self {
         let mut result = Self::empty(outcome);
-        result.profile = ProcessExecutionProfile::FullAccessHostProcessV1;
+        result.profile = ProcessExecutionProfile::DangerFullAccessExecCommandV1;
         result.diagnostic = Some(
             "direct host execution has no Rejentt sandbox, workspace fence, or egress restriction; process-group cleanup covers only the original group and captured pipes, so escaped descendants may remain undetected; outer OS policy still applies".into(),
         );

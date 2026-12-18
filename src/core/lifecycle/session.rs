@@ -155,9 +155,8 @@ impl TaskSession {
 
     /// Installs the host-selected, task-local permission snapshot.
     ///
-    /// The Full Access confirmation is intentionally ephemeral and must be supplied by a
-    /// trusted host interaction for this task. Restored checkpoints have no snapshot and must
-    /// be configured again by the host.
+    /// Legacy approval presets do not configure sandbox access. Restored checkpoints have no
+    /// task policy snapshot and must be configured again by the host.
     #[allow(dead_code)] // Compatibility adapter used by internal legacy callers and tests.
     pub(crate) fn set_task_permission_mode(
         &self,
@@ -173,7 +172,7 @@ impl TaskSession {
     }
 
     /// Installs the shared task policy. Sandbox, approval, network and resource controls stay
-    /// independent; Full Access confirmation remains an ephemeral host-owned authorization.
+    /// independent; danger-full-access confirmation remains ephemeral host authorization.
     pub(crate) fn set_task_execution_policy(
         &self,
         task_id: Uuid,
@@ -187,7 +186,7 @@ impl TaskSession {
         let requests_danger_full_access =
             policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess;
         if requests_danger_full_access != full_access_confirmed {
-            return Err("Full Access requires a trusted per-task confirmation");
+            return Err("danger-full-access requires a trusted per-task confirmation");
         }
         let mut snapshots = self
             .permission_modes
@@ -1134,24 +1133,9 @@ impl TaskSession {
         ))
     }
 
-    /// Runs one direct-argv host process under the task's explicitly confirmed Full Access mode.
-    /// The task permission snapshot is checked before the runner and again at the spawn boundary.
-    pub fn run_full_access_host_process(
-        &self,
-        task_id: Uuid,
-        turn_id: Uuid,
-        request: &crate::tools::process::HostProcessRequest,
-    ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        self.run_full_access_host_process_with_output_observer(
-            task_id,
-            turn_id,
-            request,
-            &mut crate::tools::process::discard_process_output,
-        )
-    }
-
-    /// Runs one Full Access process and synchronously forwards its bounded output chunks.
-    pub fn run_full_access_host_process_with_output_observer(
+    /// Runs one danger-full-access `exec_command` and synchronously forwards bounded output.
+    /// Host consent and task generation are checked before the runner and again at spawn.
+    fn run_danger_full_access_exec_command_with_output_observer(
         &self,
         task_id: Uuid,
         turn_id: Uuid,
@@ -1249,7 +1233,7 @@ impl TaskSession {
                 .map(|snapshot| snapshot.policy.sandbox)
         });
         if mode == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess) {
-            return self.run_full_access_host_process_with_output_observer(
+            return self.run_danger_full_access_exec_command_with_output_observer(
                 task_id, turn_id, request, observer,
             );
         }

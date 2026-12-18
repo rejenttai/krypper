@@ -63,24 +63,6 @@ pub(super) fn execute_action_with_revision(
                 ActionExecution::Failed { observation, error }
             })
         }
-        WorkspaceAction::FullAccessHostProcess { request } => {
-            let result = session
-                .run_full_access_host_process(task_id, turn_id, request)
-                .map_err(GoalTurnError::WorkspaceRead)?;
-            let error = GoalTurnError::Process(result.outcome);
-            let succeeded = result.succeeded();
-            let observation = WorkspaceObservation::ProcessFinished { result };
-            let cancelled = matches!(
-                &observation,
-                WorkspaceObservation::ProcessFinished { result }
-                    if result.outcome == crate::ProcessOutcome::Cancelled
-            ) && session.task_cancellation_requested(task_id);
-            Ok(if cancelled || succeeded {
-                ActionExecution::Observation(observation)
-            } else {
-                ActionExecution::Failed { observation, error }
-            })
-        }
         WorkspaceAction::ExecCommand { request } => {
             let result = session
                 .run_exec_command(task_id, turn_id, request)

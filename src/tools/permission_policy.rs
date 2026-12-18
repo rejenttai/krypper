@@ -10,8 +10,6 @@ pub(crate) enum PermissionMode {
     Ask,
     /// Automatically allow bounded workspace effects and the fixed offline process profile.
     RiskBased,
-    /// Direct host process execution after explicit, task-level user confirmation.
-    FullAccess,
 }
 
 // The architecture guard does not inspect the enum's `#[default]` variant attribute.
@@ -27,7 +25,6 @@ impl PermissionMode {
         match self {
             Self::Ask => "ask",
             Self::RiskBased => "risk-based",
-            Self::FullAccess => "full-access",
         }
     }
 
@@ -35,18 +32,15 @@ impl PermissionMode {
         match self {
             Self::Ask => "Ask",
             Self::RiskBased => "Risk-based approval",
-            Self::FullAccess => "Full Access",
         }
     }
 
-    /// Parse a user-visible permission name. Full Access is a saved preference only;
-    /// each task must obtain its own trusted confirmation before provider startup.
+    /// Parse the remaining legacy approval presets. Sandbox selection is configured separately.
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "ask" => Ok(Self::Ask),
             "risk-based" => Ok(Self::RiskBased),
-            "full-access" => Ok(Self::FullAccess),
-            _ => Err("permission mode must be ask, risk-based, or full-access"),
+            _ => Err("permission mode must be ask or risk-based; select danger-full-access with --sandbox-mode"),
         }
     }
 }
@@ -94,7 +88,7 @@ impl ApprovalPolicy {
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "untrusted" => Ok(Self::UnlessTrusted),
-            "on-request" => Ok(Self::OnRequest),
+            "on-request" | "on-failure" => Ok(Self::OnRequest),
             "never" => Ok(Self::Never),
             "granular" => Ok(Self::ALL[2]),
             "granular:none" => Ok(Self::Granular(GranularApprovalPolicy::default())),
@@ -247,6 +241,16 @@ impl Default for TaskExecutionPolicy {
 }
 
 impl TaskExecutionPolicy {
+    #[cfg(test)]
+    pub(crate) fn danger_full_access(approval: ApprovalPolicy) -> Self {
+        Self {
+            approval,
+            sandbox: SandboxMode::DangerFullAccess,
+            network: NetworkPolicy::Enabled,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        }
+    }
+
     pub(crate) fn from_legacy_mode(mode: PermissionMode) -> Self {
         let (approval, sandbox) = match mode {
             PermissionMode::Ask => (ApprovalPolicy::OnRequest, SandboxMode::WorkspaceWrite),
@@ -254,9 +258,6 @@ impl TaskExecutionPolicy {
                 ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                 SandboxMode::WorkspaceWrite,
             ),
-            PermissionMode::FullAccess => {
-                (ApprovalPolicy::OnRequest, SandboxMode::DangerFullAccess)
-            }
         };
         Self {
             approval,
@@ -299,18 +300,17 @@ pub(crate) fn decide_with_execution_policy(
     trusted_project: bool,
 ) -> PermissionDecision {
     match effect {
-        EffectClass::Workspace | EffectClass::SandboxedProcess | EffectClass::TaskControl => {
-            PermissionDecision::Allow
-        }
+        EffectClass::Workspace | EffectClass::TaskControl => PermissionDecision::Allow,
         EffectClass::WorkspaceMutation if policy.sandbox == SandboxMode::ReadOnly => {
             PermissionDecision::Deny
         }
-        EffectClass::WorkspaceMutation => PermissionDecision::Allow,
-        EffectClass::FullAccessHostProcess if policy.sandbox == SandboxMode::DangerFullAccess => {
-            PermissionDecision::Allow
+        EffectClass::WorkspaceMutation | EffectClass::SandboxedProcess => {
+            sandboxed_effect_decision(policy.approval, trusted_project)
         }
-        EffectClass::FullAccessHostProcess => PermissionDecision::Unavailable,
-        EffectClass::FixedOfflineProcess | EffectClass::SandboxEscalation => {
+        EffectClass::FixedOfflineProcess => {
+            granular_decision(policy.approval, trusted_project, |p| p.sandbox_approval)
+        }
+        EffectClass::SandboxEscalation => {
             granular_decision(policy.approval, trusted_project, |p| p.sandbox_approval)
         }
         EffectClass::RulePrompt => granular_decision(policy.approval, trusted_project, |p| p.rules),
@@ -329,6 +329,22 @@ pub(crate) fn decide_with_execution_policy(
             })
         }
         EffectClass::Unsupported => PermissionDecision::Deny,
+    }
+}
+
+/// Codex runs ordinary operations inside the selected sandbox without asking
+/// under on-request, granular, or never. Untrusted projects ask for each effect
+/// unless an explicit host rule or trust grant applies.
+fn sandboxed_effect_decision(
+    approval: ApprovalPolicy,
+    trusted_project: bool,
+) -> PermissionDecision {
+    match approval {
+        ApprovalPolicy::UnlessTrusted if trusted_project => PermissionDecision::Allow,
+        ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
+        ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
+            PermissionDecision::Allow
+        }
     }
 }
 
@@ -353,7 +369,6 @@ pub(crate) enum EffectClass {
     WorkspaceMutation,
     FixedOfflineProcess,
     SandboxedProcess,
-    FullAccessHostProcess,
     ExternalOrUnclassified,
     SandboxEscalation,
     RulePrompt,
@@ -369,7 +384,6 @@ pub(crate) enum PermissionDecision {
     Allow,
     Ask,
     Deny,
-    Unavailable,
 }
 
 /// Resolve registered CLI operations through the same host-owned registry metadata used by
@@ -386,7 +400,6 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
             | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec
             | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
         ) => EffectClass::ExternalOrUnclassified,
-        Some(RegisteredEffect::FullAccessHostProcess) => EffectClass::FullAccessHostProcess,
         Some(RegisteredEffect::ExecCommand) => EffectClass::SandboxedProcess,
         None => EffectClass::ExternalOrUnclassified,
     }
@@ -399,13 +412,6 @@ pub(crate) fn decide(mode: PermissionMode, effect: EffectClass) -> PermissionDec
         | EffectClass::WorkspaceMutation
         | EffectClass::SandboxedProcess
         | EffectClass::TaskControl => PermissionDecision::Allow,
-        EffectClass::FullAccessHostProcess if mode == PermissionMode::FullAccess => {
-            PermissionDecision::Allow
-        }
-        EffectClass::FullAccessHostProcess => PermissionDecision::Unavailable,
-        EffectClass::ExternalOrUnclassified if mode == PermissionMode::FullAccess => {
-            PermissionDecision::Unavailable
-        }
         EffectClass::FixedOfflineProcess if mode == PermissionMode::RiskBased => {
             PermissionDecision::Allow
         }
@@ -490,18 +496,22 @@ mod tests {
         assert_eq!(policy.sandbox, SandboxMode::WorkspaceWrite);
         assert_eq!(policy.network, NetworkPolicy::Restricted);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
+        assert_eq!(
+            ApprovalPolicy::parse("on-failure"),
+            Ok(ApprovalPolicy::OnRequest)
+        );
     }
 
     #[test]
-    fn legacy_full_access_is_an_explicit_danger_full_access_sandbox_with_on_request_approval() {
-        let policy = TaskExecutionPolicy::from_legacy_mode(PermissionMode::FullAccess);
+    fn danger_full_access_is_selected_only_through_the_sandbox_axis() {
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
 
         assert_eq!(policy.approval, ApprovalPolicy::OnRequest);
         assert_eq!(policy.sandbox, SandboxMode::DangerFullAccess);
         assert_eq!(policy.network, NetworkPolicy::Enabled);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FullAccessHostProcess, false,),
+            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false,),
             PermissionDecision::Allow,
             "the task session still requires its separate trusted confirmation"
         );
@@ -523,9 +533,67 @@ mod tests {
             super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
             PermissionDecision::Deny
         );
+    }
+
+    #[test]
+    fn codex_approval_modes_apply_to_sandboxed_effects_and_escalations() {
+        let sandbox = TaskExecutionPolicy {
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..TaskExecutionPolicy::default()
+        };
+        let granular = ApprovalPolicy::Granular(GranularApprovalPolicy {
+            sandbox_approval: true,
+            ..GranularApprovalPolicy::default()
+        });
+        for approval in [ApprovalPolicy::OnRequest, granular, ApprovalPolicy::Never] {
+            let policy = TaskExecutionPolicy {
+                approval,
+                ..sandbox
+            };
+            assert_eq!(
+                super::decide_with_execution_policy(policy, EffectClass::WorkspaceMutation, false),
+                PermissionDecision::Allow,
+                "contained writes are decided by the workspace sandbox"
+            );
+            assert_eq!(
+                super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
+                PermissionDecision::Allow,
+                "contained processes run without prompting"
+            );
+        }
+        let untrusted = TaskExecutionPolicy {
+            approval: ApprovalPolicy::UnlessTrusted,
+            ..sandbox
+        };
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FullAccessHostProcess, false),
-            PermissionDecision::Unavailable
+            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess, false),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation, false),
+            PermissionDecision::Ask
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy {
+                    approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                    ..sandbox
+                },
+                EffectClass::SandboxEscalation,
+                false
+            ),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy {
+                    approval: ApprovalPolicy::Never,
+                    ..sandbox
+                },
+                EffectClass::SandboxEscalation,
+                false
+            ),
+            PermissionDecision::Deny
         );
     }
 
@@ -621,42 +689,34 @@ mod tests {
             decide(PermissionMode::RiskBased, effect),
             PermissionDecision::Ask
         );
-        assert_eq!(
-            decide(PermissionMode::FullAccess, effect),
-            PermissionDecision::Unavailable
-        );
     }
 
     #[test]
-    fn full_access_allows_registered_workspace_and_host_effects_but_keeps_unknowns_closed() {
+    fn danger_full_access_does_not_change_the_approval_axis() {
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
+
         assert_eq!(
-            decide(PermissionMode::FullAccess, EffectClass::Workspace),
+            super::decide_with_execution_policy(policy, EffectClass::Workspace, false),
             PermissionDecision::Allow
         );
         assert_eq!(
-            decide(PermissionMode::FullAccess, EffectClass::TaskControl),
+            super::decide_with_execution_policy(policy, EffectClass::TaskControl, false),
             PermissionDecision::Allow
         );
         assert_eq!(
-            decide(
-                PermissionMode::FullAccess,
-                EffectClass::FullAccessHostProcess
-            ),
+            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
             PermissionDecision::Allow
         );
         assert_eq!(
-            decide(PermissionMode::FullAccess, EffectClass::FixedOfflineProcess),
+            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
             PermissionDecision::Ask
         );
         assert_eq!(
-            decide(
-                PermissionMode::FullAccess,
-                EffectClass::ExternalOrUnclassified
-            ),
-            PermissionDecision::Unavailable
+            super::decide_with_execution_policy(policy, EffectClass::ExternalOrUnclassified, false),
+            PermissionDecision::Ask
         );
         assert_eq!(
-            decide(PermissionMode::FullAccess, EffectClass::Unsupported),
+            super::decide_with_execution_policy(policy, EffectClass::Unsupported, false),
             PermissionDecision::Deny
         );
         assert_eq!(
@@ -666,10 +726,10 @@ mod tests {
     }
 
     #[test]
-    fn full_access_preference_does_not_replace_task_confirmation() {
+    fn full_access_is_not_a_permission_mode_alias() {
         assert_eq!(
             PermissionMode::parse("full-access"),
-            Ok(PermissionMode::FullAccess)
+            Err("permission mode must be ask or risk-based; select danger-full-access with --sandbox-mode")
         );
         assert_eq!(PermissionMode::parse("ask"), Ok(PermissionMode::Ask));
         assert_eq!(
@@ -679,11 +739,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_command_is_not_classified_as_host_only_process_execution() {
-        assert_ne!(
+    fn exec_command_uses_the_single_registered_process_effect() {
+        assert_eq!(
             classify_registered_operation("exec_command"),
-            EffectClass::FullAccessHostProcess,
-            "exec_command must be eligible for a sandboxed execution profile"
+            EffectClass::SandboxedProcess,
+            "exec_command uses the common approval and selected sandbox policy"
         );
     }
 
@@ -706,23 +766,20 @@ mod tests {
             EffectClass::ExternalOrUnclassified
         );
         assert_eq!(
-            classify_registered_operation("full_access_host_process"),
-            EffectClass::FullAccessHostProcess
-        );
-        assert_eq!(
             classify_registered_operation("exec_command"),
             EffectClass::SandboxedProcess
         );
     }
 
     #[test]
-    fn full_access_does_not_change_existing_offline_process_authorization() {
+    fn danger_full_access_sandbox_does_not_change_offline_process_authorization() {
+        let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
         assert_eq!(
             classify_registered_operation("offline_cargo_test"),
             EffectClass::FixedOfflineProcess
         );
         assert_eq!(
-            decide(PermissionMode::FullAccess, EffectClass::FixedOfflineProcess),
+            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -730,11 +787,12 @@ mod tests {
             EffectClass::ExternalOrUnclassified
         );
         assert_eq!(
-            decide(
-                PermissionMode::FullAccess,
-                classify_registered_operation("offline_read_only_exec")
+            super::decide_with_execution_policy(
+                policy,
+                classify_registered_operation("offline_read_only_exec"),
+                false
             ),
-            PermissionDecision::Unavailable
+            PermissionDecision::Ask
         );
     }
 }

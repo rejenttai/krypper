@@ -110,11 +110,7 @@ pub(super) fn set_permission_mode(
     error: &mut dyn Write,
 ) -> io::Result<i32> {
     if arguments.len() != 2 || arguments[0] != "--permission-mode" {
-        return usage_error(
-            error,
-            Some("setup"),
-            "use --permission-mode ask|risk-based|full-access",
-        );
+        return usage_error(error, Some("setup"), "use --permission-mode ask|risk-based");
     }
     let Some(value) = arguments[1].to_str() else {
         return usage_error(error, Some("setup"), "permission mode must be valid UTF-8");
@@ -138,12 +134,6 @@ pub(super) fn set_permission_mode(
         "Saved {} permission mode for this user.",
         mode.as_str()
     )?;
-    if mode == PermissionMode::FullAccess {
-        writeln!(
-            output,
-            "This is only a per-user preference. Each Linux task still needs an explicit controlling-terminal confirmation before its provider starts."
-        )?;
-    }
     Ok(0)
 }
 

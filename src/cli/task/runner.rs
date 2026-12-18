@@ -99,14 +99,13 @@ where
             return usage_error(
                 error,
                 Some("task"),
-                "Full Access host execution is currently available only on Linux and macOS; no task was started",
+                "danger-full-access host execution is currently available only on Linux and macOS; no task was started",
             );
         }
         if host.pinned_session.is_some() {
             if !host.frontend_full_access_confirmed
                 || host.workspace_reads_only
                 || host.auto_workspace_build
-                || host.workspace_build_prompt.is_some()
                 || !matches!(
                     resolved.arguments.provider,
                     Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
@@ -114,7 +113,7 @@ where
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Full Access requires a trusted confirmation for the pinned local turn",
+                    "danger-full-access requires a trusted confirmation for the pinned local turn",
                 ));
             }
             true
@@ -125,7 +124,7 @@ where
                     return usage_error(
                         error,
                         Some("task"),
-                        "Full Access was not confirmed; no task was started",
+                        "danger-full-access was not confirmed; no task was started",
                     );
                 }
                 Err(cause) => {
@@ -133,7 +132,7 @@ where
                     error,
                     Some("task"),
                     &format!(
-                        "Full Access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
+                        "danger-full-access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
                     ),
                 );
                 }
@@ -595,7 +594,7 @@ where
     if full_access_confirmed {
         writeln!(
             writers.human(),
-            "Full Access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
+            "danger-full-access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
         )?;
     }
     let TaskTurnRun {

@@ -3,7 +3,6 @@ use super::{
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{TaskState, TurnState};
-use crate::tools::permission_policy::PermissionMode;
 use crate::tools::permission_policy::{
     ApprovalPolicy, NetworkPolicy, SandboxMode, TaskExecutionPolicy,
 };
@@ -12,6 +11,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
+
+fn danger_full_access_policy() -> TaskExecutionPolicy {
+    TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest)
+}
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
@@ -30,7 +33,7 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
         turn_id
     };
     session
-        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
+        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
         .expect("confirmed Full Access mode");
     let request = crate::tools::process::HostProcessRequest::new(
         "/bin/pwd".into(),
@@ -40,13 +43,13 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
     .expect("direct host request");
 
     let result = session
-        .run_full_access_host_process(task_id, turn_id, &request)
+        .run_exec_command(task_id, turn_id, &request)
         .expect("host process dispatch");
 
     assert_eq!(result.outcome, crate::ProcessOutcome::Exited(0));
     assert_eq!(
         result.profile,
-        crate::ProcessExecutionProfile::FullAccessHostProcessV1
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1
     );
     assert_eq!(
         result.stdout.trim(),
@@ -76,14 +79,14 @@ fn direct_argv_relative_working_directory_keeps_host_current_directory_semantics
         turn_id
     };
     session
-        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
+        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
         .expect("confirmed Full Access mode");
     let request =
         crate::tools::process::HostProcessRequest::new("/bin/pwd".into(), Vec::new(), ".".into())
             .expect("relative direct-argv cwd");
 
     let result = session
-        .run_full_access_host_process(task_id, turn_id, &request)
+        .run_exec_command(task_id, turn_id, &request)
         .expect("host process dispatch");
 
     assert_eq!(result.outcome, crate::ProcessOutcome::Exited(0));
@@ -126,7 +129,7 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
     let mut session = super::TaskSession::new();
     let task_id = session.create_task("mode change").id();
     session
-        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
+        .set_task_execution_policy(task_id, danger_full_access_policy(), true)
         .unwrap();
     let cancellation = Arc::new(AtomicBool::new(false));
     let initial_generation = {
@@ -137,13 +140,13 @@ fn changing_task_mode_cancels_and_invalidates_the_active_host_authorization() {
     };
 
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .set_task_execution_policy(task_id, TaskExecutionPolicy::default(), false)
         .unwrap();
 
     let snapshots = session.permission_modes.lock().unwrap();
     let snapshot = snapshots.get(&task_id).unwrap();
     assert!(cancellation.load(Ordering::SeqCst));
-    assert_eq!(snapshot.policy.sandbox, SandboxMode::WorkspaceWrite);
+    assert_eq!(snapshot.policy.sandbox, SandboxMode::ReadOnly);
     assert!(!snapshot.full_access_confirmed);
     assert_eq!(snapshot.generation, initial_generation + 1);
     assert!(snapshot
@@ -165,7 +168,7 @@ fn danger_full_access_policy_requires_and_records_task_scoped_confirmation() {
 
     assert_eq!(
         session.set_task_execution_policy(task_id, policy, false),
-        Err("Full Access requires a trusted per-task confirmation")
+        Err("danger-full-access requires a trusted per-task confirmation")
     );
     assert!(!session.task_has_confirmed_full_access(task_id));
 

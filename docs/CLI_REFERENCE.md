@@ -99,7 +99,6 @@ for one task:
 ```sh
 rejentt setup --permission-mode ask
 rejentt setup --permission-mode risk-based
-rejentt setup --permission-mode full-access
 rejentt setup --offline-process --toolchain-root /opt/rejentt/toolchain --registry-root /opt/rejentt/cargo/registry
 rejentt task --goal "Review this workspace" --max-actions 5 --permission-mode ask
 rejentt task --goal "Review and test this workspace" --max-actions 5 --sandbox-profile offline
@@ -108,14 +107,16 @@ rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy o
 
 Task-level `--approval-policy untrusted|on-request|granular|never`,
 `--sandbox-mode read-only|workspace-write|danger-full-access`, and
-`--network-policy restricted|enabled` select independent policy axes. An
-explicit axis overrides only that part of the legacy permission preference.
-`--permission-mode full-access` is a compatibility preset mapping to on-request
-approval, `danger-full-access`, and enabled network access; prefer the separate
-Codex-style policy flags when selecting the axes independently. The trusted
-per-task confirmation remains required.
-`--approval-policy never` never grants Full Access or bypasses that
-confirmation. `granular` enables all five Codex approval categories;
+`--network-policy restricted|enabled` select independent policy axes. The old
+`full-access` permission-mode preset has been removed; select
+`--sandbox-mode danger-full-access` directly when that sandbox mode is intended.
+An existing saved `full-access` preference is rejected until it is replaced with
+`rejentt setup --permission-mode ask` or `risk-based`.
+The trusted per-task confirmation remains required before unsandboxed host
+execution.
+`--approval-policy never` does not change the sandbox mode or bypass the
+separate confirmation required for danger-full-access host execution.
+`granular` enables all five Codex approval categories;
 `granular:none` disables their prompts, and
 `granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
 selects individual categories. Use a comma-separated subset of those exact
@@ -132,7 +133,7 @@ Both Ask and Risk-based keep the existing workspace boundary for file actions.
 The host policy asks before process or external effects in Ask mode. Risk-based
 automatically permits bounded workspace actions and the fixed offline Cargo
 profile only when its trusted host configuration is present. Ask requires a
-trusted exact-action prompt where an effect supports one; unknown Full Access
+trusted exact-action prompt where an effect supports one; unknown external
 effects remain unavailable. Offline process tools stay unavailable unless the
 task opts in with `--sandbox-profile offline`. Configure private user-level
 toolchain and offline registry roots with `rejentt setup --offline-process
@@ -160,30 +161,32 @@ workspace-relative working directory. Ask and Risk-based both require a fresh
 controlling-terminal `yes` for each direct-argv action. The fixed
 `offline_cargo_test` keeps its mode behavior: Ask prompts for that exact filter,
 while Risk-based permits only the fixed offline profile when the user roots
-are configured. Missing TTY or denied approval prevents dispatch. Full Access
-does not auto-grant either sandbox process action: fixed Cargo still requires
-its exact per-action prompt, and offline direct argv remains unavailable in Full Access.
+are configured. Missing TTY or denied approval prevents dispatch.
+`danger-full-access` does not auto-grant either offline process action: fixed
+Cargo still requires its exact per-action prompt, and offline direct argv still
+requires its configured profile and exact host approval.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
 continues to report the selected permission mode and Unix host-process path.
 
-Full Access direct-argv and `exec_command` shell paths are implemented and
-Linux-supported for the CLI. The macOS code path is implemented, but native
-macOS process execution has not yet been verified. The TUI additionally
+The `danger-full-access` direct-argv and `exec_command` shell paths are
+implemented and Linux-supported for the CLI. The macOS code path is implemented,
+but native macOS process execution has not yet been verified. The TUI additionally
 requires its built-in local Ollama route. Before provider startup, the CLI displays the risk and requires
-the user to type `yes` in the controlling terminal for that task. A saved
-preference or `--permission-mode full-access` alone is not authorization. If
+the user to type `yes` in the controlling terminal for that task. Selecting
+`--sandbox-mode danger-full-access` alone is not authorization. If
 the terminal is unavailable or the user declines, the task stops before the
 provider starts. These host actions run as the current OS user with inherited
 environment, filesystem and network access; Rejentt provides no process
 sandbox, workspace boundary, or egress restriction for it. Outer OS/container
-policy still applies, and Full Access does not grant root. Checkpoint restore
-does not restore this confirmation; resume prompts again.
+policy still applies, and `danger-full-access` does not grant root. Checkpoint
+restore does not restore this confirmation; resume prompts again.
 The reported `process_group_cleanup` value checks only the original process
 group and captured output pipes; detached descendants can escape that check.
 
-Offline Cargo keeps its existing separate host authorization. The Full Access
-selection does not widen it or the bounded offline read-only profile.
+Offline Cargo keeps its existing separate host authorization. Selecting
+danger-full-access does not widen that profile or the bounded offline
+read-only profile.
 Captured host-process output may be sent to the selected AI provider in the
 next request, so commands that read local secrets can expose them to that
 provider or over the process's unrestricted network access.

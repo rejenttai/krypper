@@ -137,9 +137,7 @@ pub(super) fn parse_task_arguments(
                     return Err(Cow::Borrowed("--permission-mode may be provided only once"));
                 }
                 let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
-                    return Err(Cow::Borrowed(
-                        "--permission-mode needs ask, risk-based, or full-access",
-                    ));
+                    return Err(Cow::Borrowed("--permission-mode needs ask or risk-based"));
                 };
                 requested_permission_mode = match PermissionMode::parse(value) {
                     Ok(mode) => Some(mode),
@@ -608,6 +606,7 @@ mod usage_tests {
                 "restricted",
             ],
             vec!["--sandbox-mode", "full-access"],
+            vec!["--permission-mode", "full-access"],
         ] {
             assert!(
                 parse_task_arguments(&args.iter().map(OsString::from).collect::<Vec<_>>()).is_err(),

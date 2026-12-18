@@ -712,8 +712,8 @@ fn task_history_resume_starts_after_a_verified_saved_prefix() {
             &workspace,
             &[
                 "task",
-                "--permission-mode",
-                "full-access",
+                "--sandbox-mode",
+                "danger-full-access",
                 "--json",
                 "--task-history-events",
                 "--no-config",

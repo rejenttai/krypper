@@ -1,4 +1,4 @@
-//! Windows implementation of the existing Full Access host-process supervisor.
+//! Windows implementation of the selected danger-full-access command supervisor.
 //!
 //! Process-tree containment and cleanup adapt `codex-rs/utils/pty/src/win/job.rs` at pinned
 //! Codex commit `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). Rejentt starts the

@@ -241,7 +241,6 @@ pub(super) fn execute_workspace_action_with_revision(
         WorkspaceAction::OfflineCargoTest { .. }
         | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
         | WorkspaceAction::OfflineReadOnlyExec { .. }
-        | WorkspaceAction::FullAccessHostProcess { .. }
         | WorkspaceAction::ExecCommand { .. }
         | WorkspaceAction::Complete { .. }
         | WorkspaceAction::Continue

@@ -7,7 +7,6 @@ enum WorkspaceOperation {
     OfflineReadOnlyExec,
     IsolatedLoopbackReadOnlyExec,
     ManagedConnectReadOnlyExec,
-    FullAccessHostProcess,
     ExecCommand,
     ReadFile,
     ReadRange,
@@ -27,7 +26,6 @@ impl WorkspaceOperation {
             Self::OfflineReadOnlyExec => "offline_read_only_exec",
             Self::IsolatedLoopbackReadOnlyExec => "isolated_loopback_read_only_exec",
             Self::ManagedConnectReadOnlyExec => "managed_connect_read_only_exec",
-            Self::FullAccessHostProcess => "full_access_host_process",
             Self::ExecCommand => "exec_command",
             Self::ReadFile => "read_file",
             Self::ReadRange => "read_range",
@@ -50,7 +48,6 @@ pub(crate) enum EffectClass {
     SandboxedOfflineReadOnlyExec,
     SandboxedIsolatedLoopbackReadOnlyExec,
     SandboxedManagedConnectReadOnlyExec,
-    FullAccessHostProcess,
     ExecCommand,
 }
 
@@ -69,9 +66,6 @@ impl EffectClass {
             Self::SandboxedManagedConnectReadOnlyExec => {
                 "bounded sandboxed direct-argv execution with one exact hostname and TCP port through a host-managed CONNECT route; direct egress and other destinations are denied"
             }
-            Self::FullAccessHostProcess => {
-                "direct-argv host process with current-user filesystem and network access"
-            }
             Self::ExecCommand => {
                 "shell command routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
             }
@@ -83,7 +77,6 @@ impl EffectClass {
 pub(crate) enum AuthorizationPrerequisite {
     TaskScoped,
     Confined,
-    FullAccessConfirmed,
 }
 
 impl AuthorizationPrerequisite {
@@ -92,9 +85,6 @@ impl AuthorizationPrerequisite {
             Self::TaskScoped => "usable only within the existing task authorization",
             Self::Confined => {
                 "usable only within the existing task authorization and additionally requires the existing host authorization and verified Linux confinement"
-            }
-            Self::FullAccessConfirmed => {
-                "usable only within a task explicitly confirmed for Full Access before provider startup"
             }
         }
     }
@@ -282,24 +272,6 @@ const fn bounded_string_array(
     }
 }
 
-const fn bounded_string_array_allow_empty_items(
-    name: &'static str,
-    min_items: usize,
-    max_items: usize,
-    max_item_length: usize,
-) -> ArgumentDefinition {
-    ArgumentDefinition {
-        name,
-        schema: ArgumentSchema::BoundedStringArray {
-            min_items,
-            max_items,
-            min_item_length: 0,
-            max_item_length,
-        },
-        required: true,
-    }
-}
-
 const fn optional_bounded_string(name: &'static str, max_length: usize) -> ArgumentDefinition {
     ArgumentDefinition {
         name,
@@ -332,7 +304,7 @@ const fn optional_boolean(name: &'static str) -> ArgumentDefinition {
     }
 }
 
-const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
+const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     OperationDefinition {
         operation: WorkspaceOperation::ReadFile,
         description: "Read one safe UTF-8 workspace file.",
@@ -469,23 +441,6 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
         ],
     },
     OperationDefinition {
-        operation: WorkspaceOperation::FullAccessHostProcess,
-        description: "Run one bounded direct-argv host process as the current OS user, from the requested host working directory, with inherited environment, filesystem and network access. This has no Rejentt sandbox, workspace fence, or egress restriction; use only in a task explicitly confirmed for Full Access.",
-        effect_class: EffectClass::FullAccessHostProcess,
-        authorization_prerequisite:
-            AuthorizationPrerequisite::FullAccessConfirmed,
-        arguments: &[
-            bounded_string("executable", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
-            bounded_string_array_allow_empty_items(
-                "argv",
-                0,
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENTS,
-                crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES,
-            ),
-            bounded_string("working_directory", crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES),
-        ],
-    },
-    OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
         description: "Run one shell command using the selected or default user shell. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
         effect_class: EffectClass::ExecCommand,
@@ -596,11 +551,6 @@ mod tests {
                     AuthorizationPrerequisite::Confined,
                 ),
                 (
-                    "full_access_host_process",
-                    EffectClass::FullAccessHostProcess,
-                    AuthorizationPrerequisite::FullAccessConfirmed,
-                ),
-                (
                     "exec_command",
                     EffectClass::ExecCommand,
                     AuthorizationPrerequisite::TaskScoped,
@@ -693,30 +643,11 @@ mod tests {
     }
 
     #[test]
-    fn full_access_host_process_schema_has_only_direct_argv_fields() {
-        let operation = workspace_operations()
+    fn full_access_process_has_no_duplicate_provider_tool() {
+        assert!(workspace_operations()
             .iter()
-            .find(|operation| operation.name() == "full_access_host_process")
-            .expect("host process is registered");
-
-        assert_eq!(
-            operation.parameters(),
-            serde_json::json!({
-                "type":"object",
-                "properties":{
-                    "executable":{"type":"string", "minLength":1, "maxLength":crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES},
-                    "argv":{
-                        "type":"array",
-                        "minItems":0,
-                        "maxItems":crate::tools::process::MAX_HOST_EXEC_ARGUMENTS,
-                        "items":{"type":"string", "maxLength":crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES}
-                    },
-                    "working_directory":{"type":"string", "minLength":1, "maxLength":crate::tools::process::MAX_HOST_EXEC_TEXT_BYTES}
-                },
-                "required":["argv", "executable", "working_directory"],
-                "additionalProperties":false
-            })
-        );
+            .all(|operation| operation.name() != "full_access_host_process"));
+        assert_eq!(effect_class_for("full_access_host_process"), None);
     }
 
     #[test]

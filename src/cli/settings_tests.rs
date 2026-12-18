@@ -249,11 +249,11 @@ fn permission_mode_is_per_user_and_defaults_to_ask() {
         PermissionMode::RiskBased
     );
 
-    save_permission_mode(&path, PermissionMode::FullAccess).unwrap();
-    assert_eq!(
-        load_permission_mode(&path).unwrap(),
-        PermissionMode::FullAccess
-    );
+    std::fs::write(&path, b"full-access\n").unwrap();
+    assert!(matches!(
+        load_permission_mode(&path),
+        Err(PermissionModeSettingsError::InvalidValue { .. })
+    ));
 }
 
 #[test]

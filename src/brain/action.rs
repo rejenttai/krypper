@@ -471,58 +471,21 @@ mod offline_read_only_exec_action_tests {
 }
 
 #[cfg(test)]
-mod full_access_host_process_action_tests {
+mod full_access_exec_command_contract_tests {
     use super::{action_from_call, ModelError, WorkspaceAction};
     use crate::brain::tool_set::AdvertisedToolNames;
     use serde_json::json;
 
-    fn parse(arguments: serde_json::Value) -> Result<WorkspaceAction, ModelError> {
-        action_from_call(
-            "full_access_host_process",
-            &arguments,
-            &AdvertisedToolNames::all_builtins(),
-        )
-    }
-
     #[test]
-    fn host_process_preserves_direct_argv_without_shell_interpretation() {
-        let literal = "$(touch marker); still-one-argument";
-        let action = parse(json!({
-            "executable":"/usr/bin/printf",
-            "argv":["%s", literal],
-            "working_directory":"/tmp"
-        }))
-        .unwrap();
-
-        let WorkspaceAction::FullAccessHostProcess { request } = action else {
-            panic!("expected a typed direct-argv host action");
-        };
-        assert_eq!(request.executable(), "/usr/bin/printf");
-        assert_eq!(request.arguments(), &["%s", literal]);
-        assert_eq!(
-            request.working_directory(),
-            Some(&std::path::PathBuf::from("/tmp"))
-        );
-    }
-
-    #[test]
-    fn shell_and_environment_fields_are_rejected() {
-        for extra in [json!({"shell":"sh -c id"}), json!({"env":{"PATH":"/tmp"}})] {
-            let mut arguments = json!({
-                "executable":"/usr/bin/true",
-                "argv":[],
-                "working_directory":"/tmp"
-            });
-            arguments
-                .as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-
-            assert!(matches!(
-                parse(arguments),
-                Err(ModelError::InvalidArguments(_))
-            ));
-        }
+    fn removed_full_access_tool_is_rejected_as_unadvertised() {
+        assert!(matches!(
+            action_from_call(
+                "full_access_host_process",
+                &json!({"executable":"/usr/bin/true", "argv":[], "working_directory":"/tmp"}),
+                &AdvertisedToolNames::all_builtins(),
+            ),
+            Err(ModelError::InvalidToolCall("tool was not advertised"))
+        ));
     }
 
     #[test]

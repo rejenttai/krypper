@@ -191,12 +191,12 @@ and workspace checks. The CLI asks on the controlling terminal
 for each exact direct-argv intent in Ask and Risk-based modes, then
 installs a fresh one-shot TaskSession grant. Missing TTY, decline, invalid
 settings or unsupported Linux controls fail closed. Checkpoint resume needs the
-explicit profile flag again and starts with no restored grants. Full Access
+explicit profile flag again and starts with no restored grants. `danger-full-access`
 does not grant authority to the bounded offline direct-argv actions described
 here. Its [separate Unix host-process action](process-execution-safety.md#unix-full-access-host-process-update)
 requires task-scoped user confirmation and runs outside those sandboxed
-profiles. The fixed Cargo action retains its exact per-action prompt in Full
-Access.
+profiles. The fixed Cargo action retains its exact per-action prompt in
+`danger-full-access`.
 The offline profile confines Rejentt process actions only; it does not disable
 or isolate model/provider requests, which still use the selected provider and
 may send task data.
@@ -282,7 +282,7 @@ next run until host cleanup is established.
 ## Bounded process-output streaming
 
 `TaskSession` provides opt-in observer variants for the fixed Cargo test,
-offline direct-argv, and Full Access host-process profiles. Each invocation
+offline direct-argv, and `danger-full-access` host-process profiles. Each invocation
 still performs its existing task, turn, grant, approval, and spawn checks. The
 observer receives raw stdout/stderr chunks of at most 8 KiB, in the order the
 supervisor reads them, with a run ID and a sequence shared by both streams.
@@ -300,7 +300,7 @@ caller. A failed sink may have written part of an event, so delivery is not
 atomic. Consumers must handle a possible final partial prefix and must not
 interpret output as instructions or trusted diagnostics.
 An observer that blocks also blocks its calling `TaskSession` thread and
-cannot be interrupted through the sink interface. Full Access uses an
+cannot be interrupted through the sink interface. `danger-full-access` uses an
 independent process-group watchdog to enforce its wall deadline and task
 cancellation while delivery is blocked; the result and cleanup confirmation
 are returned only after the observer resumes. The sandbox payload retains its
@@ -312,7 +312,7 @@ control-free, and at most 128 bytes. Event metadata therefore has a fixed size
 bound alongside the 8 KiB output chunk cap.
 
 Process output is not added to task history, activity records, or checkpoints.
-The CLI does not opt into these observer methods. Full Access retains its
+The CLI does not opt into these observer methods. `danger-full-access` retains its
 existing limitation that cleanup evidence covers the original process group
 and captured pipes, not a descendant that escapes that group.
 

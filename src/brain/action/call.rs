@@ -129,42 +129,6 @@ pub(crate) fn action_from_call(
             })?;
             Ok(WorkspaceAction::OfflineReadOnlyExec { request })
         }
-        "full_access_host_process" => {
-            let arguments = checked_arguments(
-                arguments,
-                &["executable", "argv", "working_directory"],
-                &["executable", "argv", "working_directory"],
-            )?;
-            let executable = string_argument(arguments, "executable")?.to_owned();
-            let argv = arguments
-                .get("argv")
-                .and_then(Value::as_array)
-                .filter(|argv| argv.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENTS)
-                .ok_or(ModelError::InvalidArguments(
-                    "argv must contain at most 32 strings",
-                ))?;
-            let mut checked_argv = Vec::with_capacity(argv.len());
-            for argument in argv {
-                let argument = argument
-                    .as_str()
-                    .filter(|argument| {
-                        argument.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES
-                            && !argument.chars().any(char::is_control)
-                    })
-                    .ok_or(ModelError::InvalidArguments(
-                        "argv items must be bounded strings without control characters",
-                    ))?;
-                checked_argv.push(argument.to_owned());
-            }
-            let working_directory = string_argument(arguments, "working_directory")?.to_owned();
-            let request = crate::tools::process::HostProcessRequest::new(
-                executable,
-                checked_argv,
-                working_directory,
-            )
-            .map_err(ModelError::InvalidArguments)?;
-            Ok(WorkspaceAction::FullAccessHostProcess { request })
-        }
         "exec_command" => {
             let arguments =
                 checked_arguments(arguments, &["cmd", "shell", "login", "workdir"], &["cmd"])?;
