@@ -21,3 +21,11 @@ No duplicate provider registry, credential store, or runtime is introduced.
 OpenTUI Rust 0.9.18 remains the only renderer for this experimental shell.
 Exact-head CI, terminal evidence, provider integration and independent
 review are required before delivery. No release or live access is claimed.
+
+Search prompts identify the active menu without a duplicated title. Highlighting
+a row previews what it does beneath the list when space permits; only selection
+applies a change. Back returns to the previous list, query and highlight.
+Committed modes, permissions and reasoning choices are marked separately from
+the highlight; configured model metadata is catalog information, not live
+verification. Workspace permissions and provider capabilities remain owned by
+the existing Runtime/host, and the Full Access disclosure remains mandatory.

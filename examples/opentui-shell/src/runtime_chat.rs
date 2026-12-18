@@ -293,7 +293,8 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
-        let menu = ProviderMenu::mount(app, &shell);
+        let mut menu = ProviderMenu::mount(app, &shell);
+        menu.set_active_model(host.route.clone());
         let slash = SlashMenu::mount(app, &shell);
         let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
@@ -514,6 +515,7 @@ impl Chat {
                         self.reasoning.clear();
                         self.shown_reasoning = None;
                     }
+                    self.menu.set_active_model(Some(route.clone()));
                     self.host.route = Some(route);
                     self.refresh_full_access_availability();
                     self.shell.set_tokens(None);
