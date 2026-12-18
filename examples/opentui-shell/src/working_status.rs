@@ -180,10 +180,7 @@ fn status_spans(
             let sweep = (pulse_elapsed.as_millis() % DOT_PERIOD_MS) as f64 / 2000.0;
             let center = (21.0 * sweep).floor();
             let intensity = light_band((center - 10.0).abs() / 5.0);
-            let (fg, bg) = colors.unwrap_or((
-                Color::rgb(128, 128, 128),
-                Color::rgb(255, 255, 255),
-            ));
+            let (fg, bg) = colors.unwrap_or((Color::rgb(128, 128, 128), Color::rgb(255, 255, 255)));
             Span::styled("• ", Style::new().fg(blend(bg, fg, 0.9 * intensity)).bold())
         } else if (elapsed.as_millis() / BLINK_HALF_MS) % 2 == 0 {
             Span::raw("• ")
@@ -274,7 +271,14 @@ mod tests {
         let sample = |millis| {
             let elapsed = Duration::from_millis(millis);
             status_spans(
-                "Working", elapsed, elapsed, elapsed, true, true, true, Some((fg, bg)),
+                "Working",
+                elapsed,
+                elapsed,
+                elapsed,
+                true,
+                true,
+                true,
+                Some((fg, bg)),
             )
         };
         let first = sample(0);
@@ -286,7 +290,14 @@ mod tests {
         // Compare during a sweep when the highlighted cells favor foreground.
         let elapsed = Duration::from_millis(1000);
         let light = status_spans(
-            "Working", elapsed, elapsed, elapsed, true, true, true, Some((bg, fg)),
+            "Working",
+            elapsed,
+            elapsed,
+            elapsed,
+            true,
+            true,
+            true,
+            Some((bg, fg)),
         );
         assert_ne!(later[3].style.fg, light[3].style.fg);
     }

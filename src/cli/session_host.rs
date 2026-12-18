@@ -87,6 +87,16 @@ impl LocalReadCancellation {
             .requested
     }
 
+    /// Whether the host bound a prepared task to this invocation. Check after
+    /// the host returns to distinguish rejected admission from lost UI events.
+    pub fn task_was_bound(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .task_flag
+            .is_some()
+    }
+
     fn bind(&self, flag: Arc<AtomicBool>) -> io::Result<()> {
         let mut state = self
             .0
@@ -259,7 +269,6 @@ pub fn run_tui_session_turn(
         events,
         cancellation,
         false,
-        false,
     )?;
     Ok(SessionTurn {
         exit_code: turn.exit_code,
@@ -288,7 +297,6 @@ pub fn run_tui_session_message_turn(
         events,
         cancellation,
         true,
-        false,
     )
 }
 
@@ -449,7 +457,7 @@ pub fn run_session_input_events(
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<MessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
-    run_session_message_turn(workspace, route, input, &mut sink, cancellation, true, true)
+    run_session_message_turn(workspace, route, input, &mut sink, cancellation, true)
 }
 
 // JsonlSink writes one encoded envelope and flushes it. Adapt that existing
@@ -523,7 +531,6 @@ fn run_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
     report_usage: bool,
-    require_model_capability: bool,
 ) -> io::Result<MessageTurn> {
     use crate::brain::ModelProvider;
 
@@ -537,9 +544,8 @@ fn run_session_message_turn(
         .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if require_model_capability
-        && !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-            .map_err(io::Error::other)?
+    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
+        .map_err(io::Error::other)?
     {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -796,6 +802,31 @@ mod tests {
             .is_empty());
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn native_session_rejects_known_audio_only_model_before_worker_binding() {
+        let root = crate::test_support::TempDir::with_prefix("rejentt-tui-audio-only-");
+        let workspace = LocalReadWorkspace::capture(root.path()).unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "gemini".to_owned(),
+            model: "gemini-3.1-flash-tts-preview".to_owned(),
+        };
+        let control = LocalReadCancellation::default();
+        let mut output = Vec::new();
+        let error = run_tui_session_turn(&workspace, &route, "Fixture goal", &mut output, &control)
+            .err()
+            .expect("audio-only model cannot start a text-and-tool session");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            error
+                .get_ref()
+                .and_then(|error| error.downcast_ref::<InputError>()),
+            Some(&InputError::IncompatibleTextToolModel),
+        );
+        assert!(output.is_empty());
+        assert!(control.0.lock().unwrap().task_flag.is_none());
+    }
+
     #[test]
     fn session_turns_use_metadata_events_even_for_stream_capable_routes() {
         for provider in ["openai", "xai", "anthropic", "ollama"] {
@@ -840,8 +871,10 @@ mod tests {
         let control = LocalReadCancellation::default();
         let request_handle = control.clone();
         let active = Arc::new(AtomicBool::new(false));
+        assert!(!control.task_was_bound());
         control.bind(Arc::clone(&active)).unwrap();
         assert!(!control.requested());
+        assert!(control.task_was_bound());
         assert!(!active.load(Ordering::SeqCst));
 
         request_handle.request();

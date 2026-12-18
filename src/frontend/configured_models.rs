@@ -1,7 +1,9 @@
 //! Offline catalog candidates for an explicit model picker, not automatic routing.
 
 use crate::brain::provider_descriptors;
-use crate::catalog_data::{embedded_model_index, ModelCatalogIndex, ModelSpec};
+use crate::catalog_data::{
+    embedded_model_index, model_is_session_selectable, ModelCatalogIndex, ModelSpec,
+};
 use crate::routing::ProviderReadiness;
 use std::collections::BTreeMap;
 
@@ -54,6 +56,7 @@ fn project<'a>(
                 models.entry(model.id.as_str()).or_insert(model);
             }
         }
+        models.retain(|_, model| model_is_session_selectable(model));
         if !models.is_empty() {
             groups.push(ConfiguredModelGroup {
                 provider_id: descriptor.selector,
@@ -65,6 +68,9 @@ fn project<'a>(
     groups.sort_unstable_by_key(|group| group.provider_id);
     groups
 }
+
+#[cfg(feature = "tui")]
+pub use crate::catalog_data::builtin_text_tool_session_supported as builtin_session_model_allowed;
 
 #[cfg(test)]
 mod tests {
@@ -78,6 +84,26 @@ mod tests {
             configured: true,
             verification: CapabilityVerification::Unknown,
         }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn native_picker_and_host_agree_on_known_gemini_audio_model() {
+        let groups = browse(&BTreeMap::from([("gemini", configured())])).unwrap();
+        let models = &groups
+            .iter()
+            .find(|g| g.provider_id == "gemini")
+            .unwrap()
+            .models;
+        let audio = "gemini-3.1-flash-tts-preview";
+        assert!(embedded_model_index()
+            .unwrap()
+            .get("google", audio)
+            .is_some());
+        assert!(!models.iter().any(|row| row.id == audio));
+        assert!(!builtin_session_model_allowed("gemini", audio).unwrap());
+        assert!(builtin_session_model_allowed("gemini", "uncatalogued-model-for-fixture").unwrap());
+        assert!(models.iter().any(|row| row.id == "gemini-2.5-flash"));
     }
 
     #[test]
