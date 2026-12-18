@@ -34,8 +34,33 @@ impl AssistantMessage {
     /// Mount only after an authoritative assistant item has started.
     /// The caller supplies the existing message/presentation byte budget.
     pub(crate) fn mount(app: &App, transcript: &ScrollBox, max_bytes: usize) -> Self {
-        let document = Markdown::new(app).streaming(true).shrink(0.0);
+        let document = Markdown::new(app)
+            .streaming(true)
+            .shrink(0.0)
+            .margin_edge(Edge::Top, 1);
+        crate::transcript_layout::align_message(app, &document);
         transcript.add(&document);
+        Self {
+            document,
+            pending: String::new(),
+            max_bytes,
+            closed: false,
+        }
+    }
+
+    #[cfg(feature = "runtime-host")]
+    pub(crate) fn mount_timed(
+        app: &App,
+        transcript: &ScrollBox,
+        max_bytes: usize,
+        time: Option<&Text>,
+    ) -> Self {
+        let Some(time) = time else {
+            return Self::mount(app, transcript, max_bytes);
+        };
+        let document = Markdown::new(app).streaming(true);
+        transcript
+            .add(&crate::message_clock::row(app, &document, Some(time)).margin_edge(Edge::Top, 1));
         Self {
             document,
             pending: String::new(),
@@ -158,6 +183,49 @@ mod tests {
     use crate::Shell;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn wrapping_geometry_is_shared_by_preview_and_final_through_scrollbar_and_resize() {
+        let app = TestApp::new(140, 44);
+        let shell = Shell::mount(app.app(), Path::new("/workspace"), None);
+        let mut message = AssistantMessage::mount(app.app(), &shell.transcript, 4096);
+        let first =
+            "Shared body span followed by enough ordinary words to wrap at a narrow terminal.";
+        message.append(first).unwrap();
+        message.paint_tick().unwrap();
+        let wide = app.render();
+        assert!(wide
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
+        assert_eq!(message.document.rect().width, 136.0);
+
+        app.resize(47, 16);
+        shell.resize(47, 16);
+        let compact = app.render();
+        assert!(compact
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
+        assert!(compact
+            .text()
+            .lines()
+            .filter(|line| line.starts_with("     "))
+            .all(|line| line.trim_end().chars().count() <= 42));
+        assert_eq!(message.document.rect().width, 43.0);
+
+        let final_text = format!("{first}{}", "\n\nLong enough to overflow.".repeat(20));
+        message.complete(&final_text).unwrap();
+        app.render();
+        shell.transcript.scroll_to(0.0, 0.0);
+        let complete = app.render();
+        assert!(complete
+            .text()
+            .lines()
+            .any(|line| line.starts_with("     Shared body span")));
+        assert_eq!(message.document.rect().width, 43.0);
+        assert_eq!(message.document.markdown(), final_text);
+    }
 
     #[test]
     fn native_stream_reconciles_canonical_markdown_without_duplicate_text() {
