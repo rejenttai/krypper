@@ -226,7 +226,6 @@ struct Row {
 struct RowWidgets {
     line: usize,
     container: View,
-    marker: Text,
     label: Text,
     detail: Text,
 }
@@ -306,7 +305,6 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
-            let marker = Text::new(app, " ").width(1).shrink(0.0);
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
                 .grow(1.0)
@@ -330,7 +328,7 @@ impl Browser {
                 .shrink(0.0)
                 .width(Length::percent(100.0))
                 .gap(1)
-                .child(&marker)
+                .padding_edge(Edge::Left, 2)
                 .child(&label)
                 .child(&detail);
             let weak = Rc::downgrade(state);
@@ -377,7 +375,6 @@ impl Browser {
             browser.items.push(RowWidgets {
                 line,
                 container: item,
-                marker,
                 label,
                 detail,
             });
@@ -414,18 +411,9 @@ impl Browser {
             } else {
                 theme.foreground
             };
-            let weight = if active {
-                Attributes::BOLD
-            } else {
-                Attributes::NONE
-            };
-            item.label.attributes(weight);
-            item.detail.attributes(weight);
+            item.label.attributes(Attributes::NONE);
+            item.detail.attributes(Attributes::NONE);
             item.container.bg(background);
-            item.marker
-                .set_text(if active { "▏" } else { " " })
-                .fg(theme.accent)
-                .bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
                 .fg(if active { foreground } else { theme.muted })
@@ -1553,7 +1541,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_current_slash_row_is_bold() {
+    fn slash_selection_uses_only_the_background() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut slash = SlashMenu::mount(&app, &shell);
@@ -1564,12 +1552,25 @@ mod tests {
             let frame = app.render();
             let browser = slash.browser.borrow();
             for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        app.theme().highlight_bg
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
                 for widget in [&row.label, &row.detail] {
                     let rect = widget.rect();
                     let cell = frame
                         .cell(rect.screen_x as u32, rect.screen_y as u32)
                         .unwrap();
-                    assert_eq!(cell.attributes.contains(Attributes::BOLD), index == active);
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
                 }
             }
             drop(browser);
@@ -1582,7 +1583,7 @@ mod tests {
     }
 
     #[test]
-    fn centered_menu_uses_the_same_selection_weight_as_slash() {
+    fn centered_menu_uses_the_same_background_only_selection() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
@@ -1597,11 +1598,24 @@ mod tests {
             let browser = menu.browser.borrow();
             assert!(browser.items.len() >= 2);
             for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        app.theme().highlight_bg
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
                 let rect = row.label.rect();
                 let cell = frame
                     .cell(rect.screen_x as u32, rect.screen_y as u32)
                     .unwrap();
-                assert_eq!(cell.attributes.contains(Attributes::BOLD), active == index);
+                assert!(!cell.attributes.contains(Attributes::BOLD));
             }
             drop(browser);
             if active == 0 {
