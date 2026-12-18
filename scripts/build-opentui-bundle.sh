@@ -61,15 +61,15 @@ for graph in renderer cli; do
     exit 1
   fi
 done
-build_args=()
-if [[ "$profile" == release ]]; then
-  build_args+=(--release)
-else
+# macOS ships Bash 3.2, which treats an empty array as unbound under set -u.
+cargo_profile=release
+if [[ "$profile" == debug ]]; then
+  cargo_profile=dev
   cargo test --locked --manifest-path "$manifest" --features runtime-host
 fi
-cargo build --locked --manifest-path "$manifest" --features runtime-host "${build_args[@]}"
+cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
 cargo build --locked --manifest-path "$root/Cargo.toml" \
-  --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner "${build_args[@]}"
+  --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
 if [[ "$platform" == darwin-arm64 ]]; then
   linked="$(otool -L "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell")"
 else
