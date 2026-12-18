@@ -173,6 +173,16 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 1
         run: python scripts/smoke-portable-bundle.py target/debug/rejentt.exe target/debug/rejentt-tui.exe --check-workspace-unavailable
+      - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
+        if: runner.os == 'Windows'
+        timeout-minutes: 20
+        run: |
+          rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-bundle'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable --windows-opentui-preview
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test the installed OpenTUI ZIP and native PTY on macOS ARM64
         if: runner.os == 'macOS'
         timeout-minutes: 15

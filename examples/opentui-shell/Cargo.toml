@@ -12,7 +12,7 @@ publish = false
 resolver = "2"
 
 [features]
-runtime-host = ["dep:rejentt", "dep:time"]
+runtime-host = ["dep:rejentt", "dep:time", "dep:crossterm"]
 
 [dependencies]
 opentui = "=0.9.18"
@@ -22,3 +22,8 @@ rejentt = { path = "../..", features = ["interactive-host"], optional = true }
 
 [dev-dependencies]
 tempfile = "3.27"
+
+# Windows uses the same verified event decoder as the outgoing native TUI.
+# No Ratatui or secondary renderer is linked.
+[target.'cfg(windows)'.dependencies]
+crossterm = { path = "../../vendor/crossterm-0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"], optional = true }

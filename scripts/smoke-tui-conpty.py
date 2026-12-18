@@ -246,6 +246,25 @@ def exercise_compact_palette(c):
     exit_with_escape(c)
 
 
+def exercise_opentui_compact_palette(c):
+    c.output.expect(b"preview")
+    c.write(b"draft")
+    c.output.expect(b"draft", allow_cursor_visibility=True)
+    c.write(b"\x1b[D\x1b[D\x10")
+    c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
+    c.write(b"z")
+    c.output.expect(b"No results found", allow_cursor_visibility=True)
+    c.write(b"\r\x10X")
+    c.output.expect(b"Xft", allow_cursor_visibility=True)
+    c.write(b"\x1b[H" + b"\x1b[3~" * 6 + b"/help\r")
+    c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
+    c.write(b"End\r")
+    c.write(b"freshpalette\r")
+    c.output.expect(b"running")
+    c.output.expect(b"succeeded")
+    exit_with_escape(c)
+
+
 def exercise_compact_thai(c):
     c.output.expect(b"preview")
     # Wait for the base to be painted before delivering the tone-mark key.
@@ -358,7 +377,7 @@ def capture_thai_input(k, source, output, original):
         require(k.SetConsoleMode(source, original))
 
 
-def run_console_child(binary, *, no_echo=False, thai_control=False):
+def run_console_child(binary, *, no_echo=False, thai_control=False, opentui_preview=False):
     # A process can be attached to ConPTY while inheriting the CI runner's
     # redirected standard streams. Open the attached console devices explicitly
     # for the TUI; keep its production is_terminal() checks intact.
@@ -370,6 +389,8 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
         devices.callback(os.close, console_out)
         kernel = configure_kernel()
         handle = console_handle(console_in)
+        output_handle = console_handle(console_out)
+        original_output = input_mode(kernel, output_handle) if opentui_preview else None
         original = input_mode(kernel, handle)
         expected = original
         if no_echo:
@@ -379,7 +400,6 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
             if thai_control:
                 # Compare with the Win32 console API directly, without input
                 # processing or the TUI renderer in the path.
-                output_handle = console_handle(console_out)
                 write_console(kernel, output_handle, THAI_OUTPUT_CONTROL + "\r\n")
                 capture_thai_input(kernel, handle, output_handle, expected)
             if input_mode(kernel, handle) != expected:
@@ -397,13 +417,19 @@ def run_console_child(binary, *, no_echo=False, thai_control=False):
                 raise AssertionError(
                     f"ConPTY input mode changed after exit: expected {expected:#x}, got {actual:#x}"
                 )
+            if original_output is not None:
+                actual_output = input_mode(kernel, output_handle)
+                if actual_output != original_output:
+                    raise AssertionError(
+                        f"ConPTY output mode changed after exit: expected {original_output:#x}, got {actual_output:#x}"
+                    )
             return result.returncode
         finally:
             if no_echo:
                 require(kernel.SetConsoleMode(handle, original))
 
 
-def attach_process(k, binary, hpc, resources, *, no_echo, thai_control):
+def attach_process(k, binary, hpc, resources, *, no_echo, thai_control, opentui_preview):
     size = C.c_size_t()
     k.InitializeProcThreadAttributeList(None, 1, 0, C.byref(size))
     if not size.value:
@@ -423,6 +449,8 @@ def attach_process(k, binary, hpc, resources, *, no_echo, thai_control):
         launcher.append("--no-echo")
     if thai_control:
         launcher.append("--thai-console-control")
+    if opentui_preview:
+        launcher.append("--opentui-preview")
     command = C.create_unicode_buffer(subprocess.list2cmdline(launcher))
     require(k.CreateProcessW(sys.executable, command, None, None, False,
                              EXTENDED_STARTUPINFO_PRESENT, None, None,
@@ -459,7 +487,7 @@ def drain_pipe(k, handle, output, draining):
             output.chunks.put_nowait(OSError("ConPTY output queue overflow at EOF"))
 
 
-def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False):
+def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
     kernel = configure_kernel()
     output = Output()
     draining = Event()
@@ -487,7 +515,7 @@ def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai
                 kernel.CloseHandle(copy)
                 copy.value = None
             process = attach_process(kernel, binary, hpc, resources, no_echo=no_echo,
-                                     thai_control=thai_control)
+                                     thai_control=thai_control, opentui_preview=opentui_preview)
             console = Console(kernel, input_write, hpc, process, output)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
@@ -522,6 +550,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--keyboard-probe", type=Path)
+    parser.add_argument("--opentui-preview", action="store_true", help="verify the isolated OpenTUI companion")
     parser.add_argument("--console-child", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--no-echo", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--thai-console-control", action="store_true", help=argparse.SUPPRESS)
@@ -531,7 +560,8 @@ def main():
     binary = args.binary.resolve(strict=True)
     if args.console_child:
         raise SystemExit(run_console_child(binary, no_echo=args.no_echo,
-                                           thai_control=args.thai_console_control))
+                                           thai_control=args.thai_console_control,
+                                           opentui_preview=args.opentui_preview))
     if args.keyboard_probe is not None:
         def check_keyboard_probe(c):
             c.output.expect(b"Windows keyboard records verified")
@@ -540,17 +570,21 @@ def main():
 
         run(args.keyboard_probe.resolve(strict=True), check_keyboard_probe, no_echo=True)
         print("Windows Win32: Unicode, AltGr, shortcuts, and no duplicate key-up text verified")
-    run(binary)
+    native = {"opentui_preview": args.opentui_preview}
+    run(binary, **native)
     print("Windows ConPTY: streaming, Ctrl+C cancellation, resize, and Escape exit verified")
-    run(binary, exercise_compact, cols=32, rows=9, no_echo=True)
+    run(binary, exercise_compact, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: ready, running, succeeded, cancelled and Escape exit verified")
     print("Windows ConPTY 32x9: multiline draft stays editable before submission")
     print("Windows ConPTY: original default and echo-disabled input modes restored exactly")
-    run(binary, exercise_compact_palette, cols=32, rows=9, no_echo=True)
+    if args.opentui_preview:
+        print("Windows ConPTY: original output mode restored exactly")
+    palette = exercise_opentui_compact_palette if args.opentui_preview else exercise_compact_palette
+    run(binary, palette, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: palette filtering and draft/caret restoration verified")
-    run(binary, exercise_compact_thai, cols=32, rows=9, no_echo=True, thai_control=True)
+    run(binary, exercise_compact_thai, cols=32, rows=9, no_echo=True, thai_control=True, **native)
     print("Windows ConPTY: Thai draft and caret survive widening before grapheme deletion")
-    run(binary, exercise_compact_resize, cols=32, rows=9, no_echo=True)
+    run(binary, exercise_compact_resize, cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: draft and caret preserved after shrinking to five rows and back")
 
 

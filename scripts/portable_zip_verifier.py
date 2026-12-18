@@ -62,8 +62,9 @@ def verified_snapshot(archive, expected_digest, target):
         with ZipFile(snapshot) as bundle:
             members = bundle.infolist()
             actual = {m.orig_filename for m in members}
-            if target == "macos" and actual & NATIVE_NOTICE_FILES:
-                del names["notices/crossterm/LICENSE"]
+            if actual & NATIVE_NOTICE_FILES:
+                if target == "macos":
+                    del names["notices/crossterm/LICENSE"]
                 names.update(dict.fromkeys(NATIVE_NOTICE_FILES, MIB))
             if len(members) != len(names) or actual != set(names):
                 raise ValueError("unexpected, duplicate or missing bundle members")

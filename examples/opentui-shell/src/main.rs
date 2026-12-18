@@ -5,7 +5,10 @@
 #[allow(dead_code)]
 mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
-#[cfg(feature = "runtime-host")]
+#[cfg(all(
+    feature = "runtime-host",
+    any(target_os = "linux", target_os = "macos")
+))]
 mod companion_modes;
 #[cfg(all(
     feature = "runtime-host",
@@ -23,6 +26,10 @@ mod motion;
 mod provider_menu;
 #[cfg(feature = "runtime-host")]
 mod runtime_chat;
+#[cfg(all(feature = "runtime-host", windows))]
+mod windows_console;
+#[cfg(all(feature = "runtime-host", windows))]
+mod windows_preview;
 #[allow(dead_code)]
 mod working_status;
 
@@ -560,6 +567,36 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             )?;
             return Ok(());
         }
+    }
+    #[cfg(all(feature = "runtime-host", windows))]
+    match args.as_slice() {
+        [flag] if flag == "--take-terminal" => {
+            if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "OpenTUI shell requires an interactive terminal",
+                )
+                .into());
+            }
+            return windows_preview::run();
+        }
+        [flag] if flag == "--runtime-chat" => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "interactive chat is not available on this platform",
+            )
+            .into());
+        }
+        [flag, mode, _]
+            if flag == "--take-terminal" && (mode == "--chat" || mode == "--read-local") =>
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "interactive workspace operations are unavailable on this platform",
+            )
+            .into());
+        }
+        _ => {}
     }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(

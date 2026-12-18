@@ -232,10 +232,14 @@ def main():
                         help="verify the extracted CLI rejects writes on an unsupported backend")
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
     parser.add_argument("--opentui-notices", type=Path,
-                        help="native macOS notice directory from the pinned build")
+                        help="native OpenTUI notice directory from the pinned build")
+    parser.add_argument("--windows-opentui-preview", action="store_true",
+                        help="run installed OpenTUI preview in native ConPTY")
     args = parser.parse_args()
-    if args.opentui_notices and sys.platform != "darwin":
-        parser.error("--opentui-notices requires macOS")
+    if args.windows_opentui_preview and (os.name != "nt" or not args.opentui_notices):
+        parser.error("--windows-opentui-preview requires Windows and native notices")
+    if args.opentui_notices and sys.platform not in ("darwin", "win32"):
+        parser.error("--opentui-notices requires macOS or Windows")
     if args.native_pty and sys.platform not in ("linux", "darwin"):
         parser.error("--native-pty requires Linux or macOS")
     suffix = ".exe" if os.name == "nt" else ""
@@ -251,7 +255,8 @@ def main():
     }
 
     if args.opentui_notices:
-        del inputs["notices/crossterm/LICENSE"]
+        if sys.platform == "darwin":
+            del inputs["notices/crossterm/LICENSE"]
         inputs.update({name: args.opentui_notices / Path(name).name for name in NATIVE_NOTICE_FILES})
 
     revision = checkout_revision()
@@ -336,6 +341,20 @@ def main():
         )
         if args.check_workspace_unavailable:
             check_workspace_unavailable(cli, work)
+        if args.windows_opentui_preview:
+            for option in (("--runtime-chat",), ("--take-terminal", "--chat", str(work)),
+                           ("--take-terminal", "--read-local", str(work))):
+                result = subprocess.run(
+                    [str(tui), *option], cwd=work, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=10, check=False, text=True,
+                )
+                if result.returncode == 0 or result.stdout or "Unsupported" not in result.stderr:
+                    raise RuntimeError(f"installed Windows companion did not deny {option[0]}")
+            subprocess.run(
+                [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
+                 "--opentui-preview"],
+                cwd=work, check=True, timeout=150,
+            )
         if args.native_pty:
             if args.opentui_notices:
                 subprocess.run(
