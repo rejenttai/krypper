@@ -132,9 +132,7 @@ fn layout_browse(
     rows: u16,
 ) {
     let geometry = browse_geometry(heading, browser, cols, rows);
-    if let Some(detail) = &browser.selection_detail {
-        detail.visible(browser.detail_fits(cols, rows));
-    }
+    browser.show_selected_description(cols, rows);
     panel
         .position(Edge::Left, geometry.left)
         .position(Edge::Top, geometry.top)
@@ -324,38 +322,28 @@ struct Row {
 impl Row {
     fn selection_explanation(&self) -> &str {
         match &self.target {
-            Target::Command(Command::Models) => "Browse models from configured connections.",
-            Target::Command(Command::Connect) => "Browse providers and their setup availability.",
-            Target::Command(Command::Settings) => "Open preferences without losing your draft.",
-            Target::Command(Command::Mode) => "Choose whether this session can make changes.",
-            Target::Command(Command::Reasoning) => {
-                "Check which reasoning options this model supports."
-            }
-            Target::Command(Command::Permissions) => "Choose when Build asks for approval.",
-            Target::Connect => "Browse connections to find a provider for this session.",
-            Target::FollowUpSettings => "Choose what happens to input sent during active work.",
+            Target::Command(Command::Models) => "Choose a configured model.",
+            Target::Command(Command::Connect) => "Check provider setup options.",
+            Target::Command(Command::Settings) => "Open session preferences.",
+            Target::Command(Command::Mode) => "Switch between Build and Plan.",
+            Target::Command(Command::Reasoning) => "See model-supported reasoning.",
+            Target::Command(Command::Permissions) => "Set when Build asks for approval.",
+            Target::Connect => "Find a provider to connect.",
+            Target::FollowUpSettings => "Set how follow-up input is handled.",
             Target::FollowUp(_) => &self.description,
-            Target::WorkMode(TuiWorkMode::Build) => {
-                "Work can modify files under your Build permission."
-            }
-            Target::WorkMode(TuiWorkMode::Plan) => "Explore and plan without modifying files.",
-            Target::WorkspacePermission(TuiWorkspacePermission::Ask) => {
-                "Ask before making a file edit."
-            }
-            Target::WorkspacePermission(TuiWorkspacePermission::Auto) => {
-                "Allow workspace edits; ask when risk requires it."
-            }
+            Target::WorkMode(TuiWorkMode::Build) => "Use your Build permission.",
+            Target::WorkMode(TuiWorkMode::Plan) => "Plan without editing files.",
+            Target::WorkspacePermission(TuiWorkspacePermission::Ask) => "Ask before file edits.",
+            Target::WorkspacePermission(TuiWorkspacePermission::Auto) => "Edit here; ask on risk.",
             Target::WorkspacePermission(TuiWorkspacePermission::FullAccess) => {
-                "Allow this session to run without a sandbox."
+                "Run unsandboxed for this session."
             }
             Target::WorkspacePermission(TuiWorkspacePermission::ReadOnly) => {
-                "Allow inspection, not file changes."
+                "Read without editing."
             }
-            Target::Reasoning(TuiReasoning::Default) => {
-                "Keep the model's default reasoning behavior."
-            }
-            Target::Reasoning(TuiReasoning::Off) => "Ask the model to disable reasoning.",
-            Target::Reasoning(TuiReasoning::Thinking) => "Ask the model to enable reasoning.",
+            Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
+            Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
+            Target::Reasoning(TuiReasoning::Thinking) => "Enable model reasoning.",
             Target::Provider(_) | Target::Model(_) => &self.description,
         }
     }
@@ -366,6 +354,7 @@ struct RowWidgets {
     container: View,
     label: Text,
     detail: Text,
+    is_setting_value: bool,
 }
 
 type Activation = Rc<dyn Fn(&App)>;
@@ -392,6 +381,23 @@ impl Browser {
             && rows >= if self.full_disclosure { 18 } else { 12 }
             && self.selection_detail.is_some()
             && self.selected_row(self.selected_index).is_some()
+    }
+
+    fn show_selected_description(&self, cols: u16, rows: u16) {
+        let has_footer = self.detail_fits(cols, rows);
+        if let Some(detail) = &self.selection_detail {
+            detail.visible(has_footer);
+        }
+        for (index, item) in self.items.iter().enumerate() {
+            // A settings value is not an explanation. Keep it discoverable
+            // while only the focused option gets descriptive text.
+            item.detail.visible(
+                item.is_setting_value
+                    || (!has_footer
+                        && index == self.selected_index
+                        && self.selected_row(index).is_some()),
+            );
+        }
     }
 
     // Render real category headings separately from selectable rows. Use
@@ -467,7 +473,12 @@ impl Browser {
                 .grow(if slash { 1.0 } else { 0.0 })
                 .shrink(if slash { 1.0 } else { 0.0 })
                 .truncate(true);
-            let detail = Text::new(app, row.description.clone())
+            let inline_detail = if slash || setting {
+                row.description.as_str()
+            } else {
+                row.selection_explanation()
+            };
+            let detail = Text::new(app, inline_detail)
                 .fg(crate::RejenttDark::SECONDARY)
                 .min_width(0)
                 .grow(if slash { 0.0 } else { 1.0 })
@@ -534,6 +545,7 @@ impl Browser {
                 container: item,
                 label,
                 detail,
+                is_setting_value: setting,
             });
             line += 1;
         }
@@ -547,6 +559,7 @@ impl Browser {
         }
         list.scroll_to(0.0, 0.0);
         browser.select(app, list, selected);
+        browser.show_selected_description(app.size().0, app.size().1);
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
@@ -581,6 +594,7 @@ impl Browser {
                 })
                 .bg(background);
         }
+        self.show_selected_description(app.size().0, app.size().1);
         self.keep_selection_visible(list);
     }
 
@@ -2118,17 +2132,22 @@ mod tests {
             false,
         );
         let frame = app.render().text();
-        assert!(frame.contains("Switch model Choose a model"));
+        assert!(frame.contains("Switch model"));
+        assert!(frame.contains("Choose a configured model."));
+        assert!(!frame.contains("Check provider setup options."));
         assert!(frame.contains("PgUp/PgDn"));
         assert!(frame.contains("Enter select"));
         assert!(!frame.contains("/models"));
-        let browser = menu.browser.borrow();
-        let item = &browser.items[0];
-        let label = item.label.rect();
-        assert_eq!(
-            item.detail.rect().screen_x,
-            label.screen_x + f64::from(label.width) + 1.0
-        );
+        assert!(menu
+            .browser
+            .borrow()
+            .items
+            .iter()
+            .all(|item| !item.detail.is_visible()));
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(frame.contains("Check provider setup options."));
+        assert!(!frame.contains("Choose a configured model."));
     }
 
     #[test]
@@ -2144,7 +2163,8 @@ mod tests {
         assert!(search < menu.list.rect().screen_y);
         let frame = app.render().text();
         assert!(!frame.contains("Permissions"));
-        assert!(frame.contains("Confirm each file edit"));
+        assert!(frame.contains("Ask before file edits."));
+        assert!(!frame.contains("Edit here; ask on risk."));
         assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
         assert!(menu.input.is_focused());
         menu.open_mode(&app);
@@ -2154,6 +2174,32 @@ mod tests {
         assert!(menu.open_build_approval(&app, "example pending edit"));
         app.render();
         assert!(menu.heading.rect().screen_y < menu.input.rect().screen_y);
+    }
+
+    #[test]
+    fn compact_permissions_put_only_one_description_on_the_highlighted_row() {
+        let app = TestApp::new(47, 16);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        let frame = app.render().text();
+        assert!(frame.contains("Ask before file edits."));
+        assert!(!menu.selection_detail.is_visible());
+        assert_eq!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count(),
+            1
+        );
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(!frame.contains("Ask before file edits."));
+        assert!(frame.contains("Edit here; ask on risk."));
+        assert!(frame.contains("Full runs without a sandbox."));
     }
 
     #[test]
@@ -2200,12 +2246,12 @@ mod tests {
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         let frame = app.render().text();
         assert!(frame.contains("Search permissions"));
-        assert!(frame.contains("Ask before making a file edit."));
+        assert!(frame.contains("Ask before file edits."));
         assert!(!frame.contains("Search commands"));
 
         menu.move_selection(&app, true);
         let frame = app.render().text();
-        assert!(frame.contains("Allow workspace edits; ask when risk requires it."));
+        assert!(frame.contains("Edit here; ask on risk."));
         assert!(frame.contains("✓ Ask"));
         assert_eq!(menu.build_permission, TuiWorkspacePermission::Ask);
 
@@ -2263,7 +2309,7 @@ mod tests {
         let frame = app.render().text();
         assert!(frame.contains("Search reasoning options"));
         assert!(frame.contains("✓ Thinking"));
-        assert!(frame.contains("Ask the model to enable reasoning."));
+        assert!(frame.contains("Enable model reasoning."));
         assert!(!frame.contains("Off"));
     }
 
@@ -2380,6 +2426,18 @@ mod tests {
         assert_eq!(slash.selected(), Some(Command::Connect));
         slash.move_selection(&app, true);
         assert_eq!(slash.selected(), Some(Command::Models));
+        assert_eq!(
+            slash
+                .browser
+                .borrow()
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.detail.is_visible())
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         shell.draft.set_text("/set");
         slash.refresh(&app, "/set", false);
         assert_eq!(slash.selected(), Some(Command::Settings));
