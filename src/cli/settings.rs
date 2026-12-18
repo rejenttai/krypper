@@ -1663,6 +1663,20 @@ fn remove_noncredential_settings(
 }
 
 fn remove_noncredential_files(paths: &UserSettingsPaths) -> Result<(), SettingsResetError> {
+    // Advisory metadata cleanup is independent of the existing reset ordering.
+    // Report its failure without preventing the established cleanup sequence.
+    let legacy = remove_ordinary_noncredential_files(paths);
+    let links = remove_file_if_present(
+        &super::provider_profiles::catalog_links_path(&paths.provider_profiles),
+        "provider catalog links",
+    )
+    .map_err(SettingsResetError::File);
+    SettingsResetError::combine(legacy, links)
+}
+
+fn remove_ordinary_noncredential_files(
+    paths: &UserSettingsPaths,
+) -> Result<(), SettingsResetError> {
     for (path, description) in [
         (paths.provider_profiles.as_path(), "provider profiles"),
         (&paths.model_evidence, "provider evidence"),

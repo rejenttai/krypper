@@ -5,7 +5,7 @@ use ratatui::text::{Line, Text};
 #[cfg(not(test))]
 use rejentt::cli::run_tui_session_turn;
 use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
-use rejentt::frontend::session_model::SessionModelSelection;
+use rejentt::frontend::session_model::{SessionConnectionChanged, SessionModelSelection};
 use rejentt::streaming::{
     JsonlEventReader, StreamEvent, TaskInvocationOutcome, TaskLifecycleTransition,
 };
@@ -196,7 +196,7 @@ impl LocalTask {
                         cancellation,
                     ) {
                         Ok(code) => code,
-                        Err(_) => return unknown(),
+                        Err(error) => return session_admission_failure(&error),
                     };
                     if turn.exit_code == 2 && frames.bytes.is_empty() {
                         return ReadResult {
@@ -448,6 +448,19 @@ fn present_with_empty_result(frames: &[u8], code: i32, allow_empty: bool) -> Opt
     })
 }
 
+fn session_admission_failure(error: &io::Error) -> ReadResult {
+    if let Some(changed) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<SessionConnectionChanged>())
+    {
+        return ReadResult {
+            text: changed.to_string(),
+            state: None,
+        };
+    }
+    unknown()
+}
+
 fn unknown() -> ReadResult {
     ReadResult {
         text: "No task outcome available.".into(),
@@ -527,6 +540,25 @@ mod tests {
         assert!(!pulse.update(later + PULSE_INTERVAL, false));
         assert!(pulse.update(later + PULSE_INTERVAL, true));
         assert_eq!(pulse.bright(), Some(true));
+    }
+
+    #[test]
+    fn worker_keeps_typed_reselection_hint_without_showing_unrelated_errors() {
+        for (error, expected) in [
+            (
+                io::Error::new(io::ErrorKind::InvalidInput, SessionConnectionChanged),
+                "Provider connection changed; reselect the model in /model.",
+            ),
+            (
+                io::Error::new(io::ErrorKind::InvalidInput, "unrelated internal detail"),
+                "No task outcome available.",
+            ),
+        ] {
+            let worker = RunningRead::spawn(move |_, _| session_admission_failure(&error)).unwrap();
+            let result = worker.result.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(result.state, None);
+            assert_eq!(result.text, expected);
+        }
     }
 
     #[test]

@@ -11,22 +11,22 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::{Frame, Terminal};
-use rejentt::frontend::configured_models::ConfiguredModelGroup;
+use rejentt::frontend::configured_models::SessionModelGroup;
 use std::io::{self, IsTerminal, Write};
 use std::process::ExitCode;
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
-type Groups = Vec<ConfiguredModelGroup<'static>>;
+type Groups = Vec<SessionModelGroup<'static>>;
 
 enum Outcome {
     Exit(ExitCode),
-    Selected(&'static str, &'static str),
+    Selected(String, &'static str),
 }
 
 enum Entry {
     Model {
-        provider: &'static str,
+        provider: String,
         model: &'static str,
     },
     Provider {
@@ -58,7 +58,7 @@ impl Entry {
 
     fn label_width(&self) -> u16 {
         let (provider, model_or_method) = match self {
-            Self::Model { provider, model } => (*provider, *model),
+            Self::Model { provider, model } => (provider.as_str(), *model),
             Self::Provider { source, choice } => {
                 (source.id.as_str(), Self::method_label(source, *choice))
             }
@@ -78,9 +78,9 @@ impl Entry {
         }
     }
 
-    fn target(&self) -> Option<(&'static str, &'static str)> {
+    fn target(&self) -> Option<(&str, &'static str)> {
         match self {
-            Self::Model { provider, model } => Some((*provider, *model)),
+            Self::Model { provider, model } => Some((provider.as_str(), *model)),
             Self::Provider { choice, .. } => *choice,
         }
     }
@@ -138,7 +138,7 @@ pub(super) enum MenuEffect {
     Notice(&'static str),
     Redraw,
     Close,
-    Select(&'static str, &'static str),
+    Select(String, &'static str),
 }
 
 pub(super) struct ModelMenu {
@@ -172,7 +172,7 @@ impl ModelMenu {
                 let groups = if connect {
                     connect::directory()
                 } else {
-                    rejentt::cli::configured_model_groups_for_current_user()
+                    rejentt::cli::configured_session_model_groups_for_current_user()
                         .map(Snapshot::Configured)
                 };
                 let _ = sender.send(groups);
@@ -190,7 +190,7 @@ impl ModelMenu {
         })
     }
 
-    pub(super) fn groups(&self) -> &[ConfiguredModelGroup<'static>] {
+    pub(super) fn groups(&self) -> &[SessionModelGroup<'static>] {
         self.groups.as_deref().unwrap_or(&[])
     }
 
@@ -419,8 +419,9 @@ impl ModelMenu {
                                 let Some((provider, model)) = entry.target() else {
                                     return MenuEffect::Unchanged;
                                 };
+                                let provider = provider.to_owned();
                                 if self.connection.is_some() {
-                                    return self.connect_select(provider, model);
+                                    return self.connect_select(&provider, model);
                                 }
                                 return MenuEffect::Select(provider, model);
                             }
@@ -503,7 +504,7 @@ fn interact(
     }
 }
 
-fn rows(groups: &[ConfiguredModelGroup<'static>]) -> Vec<Entry> {
+fn rows(groups: &[SessionModelGroup<'static>]) -> Vec<Entry> {
     groups
         .iter()
         .flat_map(|group| {
@@ -515,7 +516,7 @@ fn rows(groups: &[ConfiguredModelGroup<'static>]) -> Vec<Entry> {
                             || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
                     }))
                 .then_some(Entry::Model {
-                    provider: group.provider_id,
+                    provider: group.provider_id.clone(),
                     model: model.id.as_str(),
                 })
             })
@@ -539,7 +540,7 @@ mod tests {
     #[test]
     fn selection_requires_a_complete_frame_at_the_current_size() {
         let entry = Entry::Model {
-            provider: "openai",
+            provider: "openai".into(),
             model: "gpt-4.1",
         };
 
@@ -562,7 +563,7 @@ mod tests {
             connection: None,
             groups: Some(Vec::new()),
             entries: vec![Entry::Model {
-                provider: "ollama",
+                provider: "ollama".into(),
                 model: "fixture",
             }],
             search: Editor::default(),
@@ -585,18 +586,18 @@ mod tests {
         assert_eq!(initial_size, menu.rendered_size);
         assert!(matches!(
             menu.handle_in_chat(enter(), (82, 24)),
-            MenuEffect::Select("ollama", "fixture")
+            MenuEffect::Select(provider, "fixture") if provider == "ollama"
         ));
     }
 
     #[test]
     fn picker_search_preserves_distinct_connection_identity_and_stops_at_tiny_width() {
         let direct = Entry::Model {
-            provider: "cloudflare",
+            provider: "cloudflare".into(),
             model: "@cf/fixture",
         };
         let gateway = Entry::Model {
-            provider: "cloudflare-ai-gateway",
+            provider: "cloudflare-ai-gateway".into(),
             model: "@cf/fixture",
         };
         assert!(direct.matches("fixture") && gateway.matches("fixture"));

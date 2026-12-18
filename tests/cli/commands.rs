@@ -142,12 +142,18 @@ fn providers_browse_offline_without_using_account_settings() {
         .flat_map(|row| row["catalog_ids"].as_array().unwrap())
         .map(|id| id.as_str().unwrap())
         .collect();
+    let excluded = ["opencode", "opencode-zen", "opencode-go"];
     for model in rejentt::catalog_data::models().unwrap() {
-        assert!(
+        assert_eq!(
             represented.contains(model.provider.as_str()),
+            !excluded.contains(&model.provider.as_str()),
             "{}",
             model.provider
         );
+    }
+    for id in excluded {
+        assert!(!represented.contains(id));
+        assert!(rows.iter().all(|row| row["id"] != id));
     }
     assert_eq!(
         entry("nvidia_nim")["connection_methods"],
@@ -181,6 +187,9 @@ fn providers_filter_by_catalog_id_and_reject_unknown_or_duplicate_options() {
     assert_eq!(rows[0]["id"], "gemini");
     for args in [
         &["providers", "--provider", "not-a-listed-provider"][..],
+        &["providers", "--provider", "opencode"][..],
+        &["providers", "--provider", "opencode-zen"][..],
+        &["providers", "--provider", "opencode-go"][..],
         &["providers", "--provider", "--json"][..],
         &["providers", "--json", "--json"][..],
     ] {

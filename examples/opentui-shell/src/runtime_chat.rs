@@ -702,6 +702,9 @@ impl Chat {
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
         let mut chat = state.borrow_mut();
         let goal = chat.shell.draft.text();
+        if goal.trim().is_empty() {
+            return;
+        }
         if let Some(command) = Command::parse(&goal) {
             chat.open_command(app, command);
             return;
@@ -723,7 +726,7 @@ impl Chat {
             chat.idle_footer();
             return;
         };
-        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
+        if goal.len() > 4096 || safe_text(&goal) != goal {
             chat.notice(app, "Enter a nonempty, bounded message");
             return;
         }
@@ -852,7 +855,7 @@ impl Chat {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
                             self.shell.set_tokens(None);
-                            running.started = Some(received_at);
+                            running.started.get_or_insert(received_at);
                             running.elapsed_success = None;
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
@@ -966,6 +969,16 @@ impl Chat {
             && projection.task.is_none()
             && !running.cancellation.task_was_bound();
         let mut label = "Task result unavailable";
+        let connection_changed = joined
+            && result.as_ref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|error| {
+                        error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
+                    })
+            });
         if let (true, Some(Ok(result))) = (joined, result) {
             let outcome = terminal_outcome(&projection, &result);
             match (outcome, result.exit_code) {
@@ -1014,14 +1027,22 @@ impl Chat {
                 if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
-                    label = "Task not started · check model connection · draft restored";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · draft restored"
+                    } else {
+                        "Task not started · check model connection · draft restored"
+                    };
                 } else {
                     // Preserve recovery without allowing repeated rejections
                     // to bypass the history bound using provisional widgets.
                     if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
                         previous.detach();
                     }
-                    label = "Task not started · check model connection · submitted text in history";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · submitted text in history"
+                    } else {
+                        "Task not started · check model connection · submitted text in history"
+                    };
                 }
             }
         }
@@ -1177,6 +1198,7 @@ mod tests {
         chat.host.route = Some(SessionModelRoute {
             provider: "gemini".into(),
             model: "gemini-3.1-flash-tts-preview".into(),
+            connection_binding: None,
         });
     }
 
@@ -1199,6 +1221,7 @@ mod tests {
         chat.host.route = Some(SessionModelRoute {
             provider: "ollama".into(),
             model: "qwen3:0.6b".into(),
+            connection_binding: None,
         });
         chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.idle_footer();
@@ -1484,6 +1507,57 @@ mod tests {
     }
 
     #[test]
+    fn worked_duration_keeps_the_first_accepted_start_across_continued_turns() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let first = Instant::now();
+        for (sequence, seconds, event) in [
+            (
+                1,
+                0,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "first".into(),
+                },
+            ),
+            (
+                2,
+                8,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                },
+            ),
+            (
+                3,
+                12,
+                StreamEvent::TaskOutcome {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                    outcome: TaskInvocationOutcome::Succeeded,
+                },
+            ),
+        ] {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                first + Duration::from_secs(seconds),
+            ))
+            .unwrap();
+        }
+        chat.drain(&app);
+        let running = chat.running.as_ref().unwrap();
+        assert_eq!(running.elapsed_success, Some(Duration::from_secs(12)));
+        assert_eq!(running.started, Some(first));
+    }
+
+    #[test]
     fn worked_line_has_one_blank_row_and_preserves_transcript_inset() {
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();
@@ -1606,6 +1680,27 @@ mod tests {
     }
 
     #[test]
+    fn enter_on_blank_drafts_is_a_noop_with_a_configured_model() {
+        for rows in [7, 24] {
+            let (app, chat) = test_chat(rows);
+            select_audio_only_fixture(&mut chat.borrow_mut());
+            for draft in ["", "   \n\t"] {
+                chat.borrow().shell.draft.set_text(draft);
+                let before = app.render().text();
+                let history_rows = chat.borrow().shell.transcript.children().len();
+                app.press("enter");
+                assert_eq!(app.render().text(), before);
+                let current = chat.borrow();
+                assert_eq!(current.shell.draft.text(), draft);
+                assert_eq!(current.shell.transcript.children().len(), history_rows);
+                assert_eq!(current.invocations, 0);
+                assert!(current.running.is_none());
+                assert!(!current.shell.status.widget().is_visible());
+            }
+        }
+    }
+
+    #[test]
     fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();
@@ -1617,8 +1712,14 @@ mod tests {
         assert!(warning.contains(&old_footer));
         let status = chat.shell.status.widget().rect();
         assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 7);
         chat.shell.resize(80, 7);
-        assert!(!chat.shell.status.widget().is_visible());
+        let compact = app.render().text();
+        assert_eq!(compact.matches("Reply could not be displayed").count(), 1);
+        assert!(compact.contains(&old_footer));
+        let status = chat.shell.status.widget().rect();
+        assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 24);
         chat.shell.resize(80, 24);
         app.render();
         assert!(chat.shell.status.widget().is_visible());

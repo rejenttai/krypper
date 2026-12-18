@@ -276,7 +276,10 @@ impl Shell {
         let gap = if chrome { vertical } else { 0 };
         self.workspace_header.margin_edge(Edge::Bottom, gap);
         self.footer_row.margin_edge(Edge::Top, gap);
-        let border = cols >= 5 && rows >= 3;
+        // Keep a notice above the editor even in compact terminals. Drop
+        // the editor border only if it would crowd out the notice.
+        let notice_room = self.status.has_notice() && rows >= 2 && cols > 0;
+        let border = cols >= 5 && rows >= 3 + u16::from(notice_room);
         self.workspace_header.visible(chrome);
         self.footer_row.visible(chrome);
         self.footer.visible(chrome);
@@ -306,7 +309,8 @@ impl Shell {
 
         self.token_room.set(chrome && cols >= 60);
         self.layout_tokens();
-        self.status.set_room(rows >= 8 && cols >= 12);
+        self.status
+            .set_room(notice_room || (rows >= 8 && cols >= 12));
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2
             + gap * 2
@@ -458,14 +462,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // Read terminal colors for the activity pulse and heading shimmer.
-    let app = App::new(
-        AppOptions {
-            palette_size: 1,
-            ..AppOptions::default()
-        }
-        .with_theme(RejenttDark::theme()),
-    )?;
+    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
