@@ -1,7 +1,7 @@
 //! Opt-in terminal preview, local read pilot, and read-only event views.
 
-mod adapter;
 use rejentt::frontend::event_viewer::capture;
+use rejentt::frontend::scripted_preview::Run;
 mod editor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use rejentt::frontend::event_viewer::live;
@@ -18,7 +18,6 @@ mod view;
 #[cfg(windows)]
 mod windows_input;
 
-use adapter::Run;
 use capture::{EventCapture, EventStatus};
 use crossterm::cursor::Show;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};

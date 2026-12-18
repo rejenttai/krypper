@@ -137,6 +137,29 @@ def smoke_local_read(binary, workspace, env):
     print("PASS: local read via native OpenTUI, no file mutation or content disclosure")
 
 
+def smoke_companion(binary, workspace, env):
+    companion = str(Path(binary).with_name("rejentt-tui"))
+    with native_terminal(companion, ["--take-terminal"], workspace, env) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Scripted preview")
+        os.write(fd, b"test preview\r")
+        read_until(fd, data, b"Offline fixture")
+        read_until(fd, data, b"No model or tool was called.")
+        os.write(fd, b"\x1b")
+        read_until(fd, data, b"\x1b[?1049l")
+    with native_terminal(companion, ["--take-terminal", "--pick-model"], workspace, env) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Search models")
+        os.write(fd, b"\x1b")
+        read_until(fd, data, b"\x1b[?1049l")
+    with native_terminal(companion, ["--take-terminal", "--chat", workspace], workspace, env) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Ctrl+P")
+        os.write(fd, b"\x03")
+        read_until(fd, data, b"\x1b[?1049l")
+    print("PASS: standalone OpenTUI preview, model picker, and explicit workspace chat")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
@@ -162,6 +185,7 @@ def main():
             read_until(fd, data, b"\x1b[?1049l")
         smoke_viewers(binary, workspace, env)
         smoke_local_read(binary, workspace, env)
+        smoke_companion(binary, workspace, env)
     print("PASS: bare rejentt opened OpenTUI, echoed a draft, and restored the terminal")
 
 

@@ -1,13 +1,13 @@
 //! Adapter for a credential-free scripted task, not a second agent runtime.
 
-use rejentt::frontend::{
+use crate::frontend::{
     FrontendProtocol, FrontendTaskSnapshot, FRONTEND_PROTOCOL_VERSION, TASK_HISTORY_CAPABILITY,
     TASK_SNAPSHOT_CAPABILITY, TASK_TERMINAL_OUTCOME_CAPABILITY,
 };
-use rejentt::streaming::{
+use crate::streaming::{
     EventSink, StreamEmitter, StreamEnvelope, StreamEvent, TaskHistoryCursor, TaskInvocationOutcome,
 };
-use rejentt::task_lifecycle::{TaskSession, TaskState, TurnOutcome, TurnState};
+use crate::task_lifecycle::{TaskSession, TaskState, TurnOutcome, TurnState};
 use std::cell::{Ref, RefCell};
 use std::fmt::Display;
 use std::io;
@@ -81,7 +81,7 @@ impl EventSink for Transcript {
     }
 }
 
-pub(super) struct Run {
+pub struct Run {
     session: TaskSession,
     task_id: Uuid,
     turn_id: Uuid,
@@ -93,7 +93,7 @@ pub(super) struct Run {
 }
 
 impl Run {
-    pub(super) fn start() -> io::Result<Self> {
+    pub fn start() -> io::Result<Self> {
         let protocol = FrontendProtocol::negotiate(
             FRONTEND_PROTOCOL_VERSION,
             &[
@@ -127,17 +127,17 @@ impl Run {
         Ok(run)
     }
 
-    pub(super) fn snapshot(&self) -> io::Result<FrontendTaskSnapshot> {
+    pub fn snapshot(&self) -> io::Result<FrontendTaskSnapshot> {
         self.protocol
             .task_snapshot(&self.session, self.task_id)
             .map_err(contract_error)
     }
 
-    pub(super) fn running(&self) -> io::Result<bool> {
+    pub fn running(&self) -> io::Result<bool> {
         Ok(self.snapshot()?.state == TaskState::Running)
     }
 
-    pub(super) fn step(&mut self) -> io::Result<()> {
+    pub fn step(&mut self) -> io::Result<()> {
         if !self.running()? {
             return Ok(());
         }
@@ -169,7 +169,7 @@ impl Run {
         Ok(())
     }
 
-    pub(super) fn cancel(&mut self) -> io::Result<()> {
+    pub fn cancel(&mut self) -> io::Result<()> {
         if self.running()? {
             self.session
                 .get_task_mut(self.task_id)
@@ -181,7 +181,7 @@ impl Run {
         Ok(())
     }
 
-    pub(super) fn text(&self) -> Ref<'_, str> {
+    pub fn text(&self) -> Ref<'_, str> {
         Ref::map(self.transcript.0.borrow(), |presented| {
             presented.text.as_str()
         })

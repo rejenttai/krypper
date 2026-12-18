@@ -1,10 +1,12 @@
-//! Native renderer qualification shell with an explicit experimental host mode.
+//! Native Rejentt terminal renderer.
 
 // Qualified in isolation until the authoritative chat adapter is connected.
 // Do not mount fixture messages or imply a connected runtime.
 #[allow(dead_code)]
 mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
+#[cfg(feature = "runtime-host")]
+mod companion_modes;
 #[cfg(all(
     feature = "runtime-host",
     any(target_os = "linux", target_os = "macos")
@@ -527,6 +529,29 @@ fn short_directory(name: &str) -> &str {
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(feature = "runtime-host")]
+    if let [option] = args.as_slice() {
+        if option == "--version" {
+            println!("rejentt-tui {}", rejentt::VERSION);
+            return Ok(());
+        }
+        if option == "--help" || option == "-h" {
+            println!(concat!(
+                "Rejentt TUI (OpenTUI)\n\n",
+                "  rejentt-tui --help\n",
+                "  rejentt-tui --version\n",
+                "  rejentt-tui --take-terminal\n",
+                "  rejentt-tui --take-terminal --chat WORKSPACE\n",
+                "  rejentt-tui --take-terminal --pick-model\n",
+                "  rejentt-tui --take-terminal --read-local WORKSPACE\n",
+                "  rejentt-tui --take-terminal --view-events-fd FD [--recover-incomplete-tail]\n",
+                "  rejentt-tui --take-terminal --follow-events-fd FD [--ready-fd FD]\n",
+                "  rejentt-tui --inspect-checkpoint FILE\n\n",
+                "Without a mode, --take-terminal opens a scripted preview without a model."
+            ));
+            return Ok(());
+        }
+    }
+    #[cfg(feature = "runtime-host")]
     if let [option, path] = args.as_slice() {
         if option == "--inspect-checkpoint" {
             rejentt::cli::write_saved_task_inspection(
@@ -548,6 +573,17 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         any(target_os = "linux", target_os = "macos")
     ))]
     if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        if args.len() == 1 {
+            return companion_modes::preview();
+        }
+        if args.len() == 2 && args[1] == "--pick-model" {
+            return companion_modes::pick_model();
+        }
+        if let [_, mode, workspace] = args.as_slice() {
+            if mode == "--chat" {
+                return open_shell(std::path::PathBuf::from(workspace), true);
+            }
+        }
         if let [_, mode, workspace] = args.as_slice() {
             if mode == "--read-local" {
                 return local_read_view::run(std::path::Path::new(workspace));
@@ -566,7 +602,13 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             .into())
         }
     };
-    let workspace = std::env::current_dir()?;
+    open_shell(std::env::current_dir()?, runtime_requested)
+}
+
+fn open_shell(
+    workspace: PathBuf,
+    runtime_requested: bool,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(feature = "runtime-host"))]
     if runtime_requested {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "build with runtime-host").into());

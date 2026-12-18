@@ -184,7 +184,10 @@ local install only, not a release package or live provider compatibility.
 To exercise a prebuilt package without Cargo on the runtime PATH, follow the
 [local Linux binary bundle smoke test](docs/local-cli-binary-smoke.md).
 
-### Install and remove the opt-in TUI alongside the CLI on Linux
+### Install and remove the compatibility TUI alongside the CLI on Linux
+
+For a normal OpenTUI bundle on Linux x86-64, use the [bundle rehearsal](docs/local-cli-binary-smoke.md).
+The source-install check below only exercises the compatibility renderer.
 
 Use the same checked source archive, but install both binaries into a new
 temporary root. This is a local source-install check, not a published package.

@@ -223,6 +223,7 @@ def rehearse_local_install(archive, expected_digest, work, platform_name, script
 
 def main():
     from portable_zip_verifier import verified_snapshot
+    from opentui_notices import NATIVE_NOTICE_FILES
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
@@ -230,7 +231,11 @@ def main():
     parser.add_argument("--check-workspace-unavailable", action="store_true",
                         help="verify the extracted CLI rejects writes on an unsupported backend")
     parser.add_argument("--native-pty", action="store_true", help="run the existing Unix PTY smoke after extraction")
+    parser.add_argument("--opentui-notices", type=Path,
+                        help="native macOS notice directory from the pinned build")
     args = parser.parse_args()
+    if args.opentui_notices and sys.platform != "darwin":
+        parser.error("--opentui-notices requires macOS")
     if args.native_pty and sys.platform not in ("linux", "darwin"):
         parser.error("--native-pty requires Linux or macOS")
     suffix = ".exe" if os.name == "nt" else ""
@@ -244,6 +249,10 @@ def main():
         "notices/models-dev/LICENSE": ROOT / "snapshots/models-dev/LICENSE",
         "notices/models-dev/metadata.json": ROOT / "snapshots/models-dev/metadata.json",
     }
+
+    if args.opentui_notices:
+        del inputs["notices/crossterm/LICENSE"]
+        inputs.update({name: args.opentui_notices / Path(name).name for name in NATIVE_NOTICE_FILES})
 
     revision = checkout_revision()
 
@@ -328,7 +337,13 @@ def main():
         if args.check_workspace_unavailable:
             check_workspace_unavailable(cli, work)
         if args.native_pty:
-            native_pty_smoke(cli, tui, work)
+            if args.opentui_notices:
+                subprocess.run(
+                    [sys.executable, str(ROOT / "scripts/smoke-opentui-entrypoint.py"), str(cli)],
+                    cwd=work, check=True, timeout=120,
+                )
+            else:
+                native_pty_smoke(cli, tui, work)
 
 
 if __name__ == "__main__":

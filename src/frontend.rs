@@ -7,6 +7,8 @@ pub mod configured_models;
 #[cfg(feature = "interactive-host")]
 pub mod event_viewer;
 pub mod provider_directory;
+#[cfg(feature = "interactive-host")]
+pub mod scripted_preview;
 pub mod session_model;
 pub mod turn_control;
 

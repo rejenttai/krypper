@@ -18,9 +18,11 @@ fn main() {
                     arg == "--view-events-fd"
                         || arg == "--follow-events-fd"
                         || arg == "--read-local"
+                        || arg == "--chat"
+                        || arg == "--pick-model"
                 }));
         if viewer {
-            if let Err(error) = launch_chat("rejentt-opentui-shell", &args, None) {
+            if let Err(error) = launch_chat("rejentt-tui", &args, None) {
                 eprintln!("rejentt: {error}");
                 std::process::exit(1);
             }
@@ -51,7 +53,7 @@ fn main() {
     )
 ))]
 fn open_chat() -> io::Result<()> {
-    launch_chat("rejentt-opentui-shell", &["--runtime-chat"], None)
+    launch_chat("rejentt-tui", &["--runtime-chat"], None)
 }
 
 #[cfg(all(

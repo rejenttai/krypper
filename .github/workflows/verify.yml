@@ -151,12 +151,11 @@ jobs:
           PYTHON
           )
           python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
-      - name: Build CLI and TUI for native Unix tests
-        if: runner.os != 'Windows'
-        run: cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
-        run: bash scripts/smoke-linux-binary-bundle.sh target/debug
+        run: |
+          bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-bundle" debug
+          bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
       - name: Exercise the opt-in TUI in a native Windows pseudoconsole
         if: runner.os == 'Windows'
         timeout-minutes: 3
@@ -170,13 +169,13 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 1
         run: python scripts/smoke-portable-bundle.py target/debug/rejentt.exe target/debug/rejentt-tui.exe --check-workspace-unavailable
-      - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
-        if: runner.os == 'macOS'
-        run: python3 scripts/smoke-portable-bundle.py target/debug/rejentt target/debug/rejentt-tui --native-pty
-      - name: Qualify the OpenTUI candidate bundle on macOS ARM64
+      - name: Smoke-test the installed OpenTUI ZIP and native PTY on macOS ARM64
         if: runner.os == 'macOS'
         timeout-minutes: 15
-        run: bash scripts/check-opentui-shell.sh
+        run: |
+          bundle="$RUNNER_TEMP/opentui-bundle"
+          bash scripts/build-opentui-bundle.sh "$bundle" debug
+          python3 scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui"             --opentui-notices "$bundle/notices/opentui" --native-pty
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked

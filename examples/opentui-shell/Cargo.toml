@@ -6,8 +6,8 @@ rust-version = "1.89"
 license = "Apache-2.0"
 publish = false
 
-# Isolated renderer qualification executable, not a shipped Rejentt binary.
-# Keep the existing workspace, lockfile and default installation untouched.
+# Isolate the native renderer and static library from headless CLI builds.
+# The normal OpenTUI bundle installs this executable as rejentt-tui.
 [workspace]
 resolver = "2"
 
@@ -17,8 +17,7 @@ runtime-host = ["dep:rejentt", "dep:time"]
 [dependencies]
 opentui = "=0.9.18"
 time = { version = "=0.3.55", features = ["local-offset"], optional = true }
-# Reuse the existing authorized frontend host. The old renderer is not
-# launched. This remains an isolated, opt-in qualification executable.
+# Reuse the existing authorized frontend host without the compatibility renderer.
 rejentt = { path = "../..", features = ["interactive-host"], optional = true }
 
 [dev-dependencies]

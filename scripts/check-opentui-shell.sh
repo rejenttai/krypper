@@ -57,6 +57,7 @@ cargo build --locked --manifest-path "$root/Cargo.toml" \
 mkdir -p "$stage/bundle/notices/opentui" "$stage/extracted"
 cp "$CARGO_TARGET_DIR/debug/rejentt" "$binary" \
   "$CARGO_TARGET_DIR/debug/rejentt-sandbox-runner" "$stage/bundle/"
+mv "$stage/bundle/rejentt-opentui-shell" "$stage/bundle/rejentt-tui"
 cp "$root/LICENSE" "$stage/bundle/"
 # Retain the notices shipped with the verified native input in the candidate.
 # This smoke does not authorize public distribution of the bundle.
