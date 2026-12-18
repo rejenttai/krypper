@@ -1,5 +1,6 @@
 //! Bounded assembly of OpenAI-compatible chat-completion SSE with provider-specific framing.
 
+use super::result::ResultText;
 use crate::brain::limits::MAX_STREAMED_TOOL_ARGUMENT_BYTES;
 use crate::brain::{ModelError, ModelProvider, OpenAiCompatibleProvider};
 use crate::contracts::sse::SseFrame;
@@ -59,6 +60,8 @@ pub(in crate::brain::providers) struct CompatibleStream {
     framing: Framing,
     name: String,
     arguments: String,
+    answer: ResultText,
+    answer_offset: usize,
     call_id: Option<String>,
     saw_call: bool,
     saw_function_type: bool,
@@ -192,6 +195,17 @@ impl CompatibleStream {
         Ok(())
     }
 
+    /// Decode the new suffix of a provisionally identified completion.
+    /// Final execution still requires the entire validated stream.
+    pub(in crate::brain::providers) fn observe_completion(&mut self) -> Option<String> {
+        if self.name != "complete_task" || !self.saw_function_type || self.call_id.is_none() {
+            return None;
+        }
+        let fragment = self.arguments.get(self.answer_offset..)?;
+        self.answer_offset = self.arguments.len();
+        self.answer.push(fragment)
+    }
+
     fn consume_groq_metadata(
         &mut self,
         chunk: &serde_json::Map<String, Value>,
@@ -298,6 +312,14 @@ impl CompatibleStream {
                 let name = name
                     .as_str()
                     .ok_or_else(|| framing.invalid_call("invalid streamed function name"))?;
+                // Some providers fragment the function name and arguments
+                // concurrently. Accept those fragments until a completion
+                // could be displayed; never change that completion afterward.
+                if !name.is_empty() && self.name == "complete_task" && !self.arguments.is_empty() {
+                    return Err(
+                        framing.invalid_call("streamed function name changed after arguments")
+                    );
+                }
                 self.name.push_str(name);
             }
             if let Some(arguments) = function
@@ -345,6 +367,54 @@ mod tests {
             call["id"] = Value::String(id.to_owned());
         }
         json!({"choices":[{"index":0,"delta":{"tool_calls":[call]},"finish_reason":null}]})
+    }
+
+    #[test]
+    fn completion_projection_shares_decoder_across_compatible_framings() {
+        for mut stream in [
+            CompatibleStream::default(),
+            CompatibleStream::deepseek(),
+            CompatibleStream::nvidia_nim(),
+        ] {
+            stream
+                .push(frame(call_delta(
+                    Some("call_fixture"),
+                    json!(r#"{"result":"ไทย "#),
+                )))
+                .unwrap();
+            assert_eq!(stream.observe_completion().as_deref(), Some("ไทย "));
+            assert_eq!(stream.observe_completion(), None);
+            let mut tail = call_delta(None, json!(r#"done"}"#));
+            tail["choices"][0]["delta"]["tool_calls"][0]["function"]
+                .as_object_mut()
+                .unwrap()
+                .remove("name");
+            stream.push(frame(tail)).unwrap();
+            assert_eq!(stream.observe_completion().as_deref(), Some("done"));
+            assert_eq!(stream.observe_completion(), None);
+        }
+        let mut other = CompatibleStream::default();
+        let mut call = call_delta(Some("call_other"), json!(r#"{"result":"private"}"#));
+        call["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("read_file");
+        other.push(frame(call)).unwrap();
+        assert_eq!(other.observe_completion(), None);
+    }
+
+    #[test]
+    fn late_name_fragment_cannot_change_a_streamed_completion() {
+        let mut stream = CompatibleStream::default();
+        stream
+            .push(frame(call_delta(
+                Some("call_fixture"),
+                json!(r#"{"result":"preview "#),
+            )))
+            .unwrap();
+        assert_eq!(stream.observe_completion().as_deref(), Some("preview "));
+        let mut late = call_delta(None, json!(r#"tail"}"#));
+        late["choices"][0]["delta"]["tool_calls"][0]["function"]["name"] = json!("_other");
+        let error = stream.push(frame(late)).unwrap_err();
+        assert_eq!(failure_code(error), DecisionFailureCode::InvalidModelOutput);
+        assert!(stream.finish().is_err());
     }
 
     fn finish_delta() -> Value {

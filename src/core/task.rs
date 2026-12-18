@@ -907,6 +907,16 @@ impl Task {
         &self.description
     }
 
+    /// The chat host names its initial pending task from the first submission.
+    /// Once a turn exists, its original goal must remain immutable.
+    pub(crate) fn set_pending_description(&mut self, description: String) -> bool {
+        if self.state != TaskState::Pending || !self.turns.is_empty() {
+            return false;
+        }
+        self.description = description;
+        true
+    }
+
     /// Returns the current lifecycle state.
     pub fn state(&self) -> TaskState {
         self.state

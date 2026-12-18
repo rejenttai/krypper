@@ -123,3 +123,42 @@ fn local_decision_preserves_delayed_headers_and_errors() {
         exercise(streaming, Reply::Failure);
     }
 }
+
+#[test]
+fn cancelled_local_chat_summary_interrupts_a_stalled_response() {
+    use crate::brain::thread_title::MetadataKind;
+
+    for headers_sent in [false, true] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let source =
+            OllamaDecisionSource::with_endpoint("fixture", 1, listener.local_addr().unwrap());
+        let flag = AtomicBool::new(false);
+        thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let mut stream = accept(&listener);
+                if headers_sent {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{",
+                        )
+                        .unwrap();
+                }
+                thread::sleep(Duration::from_millis(40));
+                flag.store(true, Ordering::SeqCst);
+                match stream.read(&mut [0]) {
+                    Ok(0) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => {}
+                    other => panic!("client did not interrupt blocked summary I/O: {other:?}"),
+                }
+            });
+            let result = source.summarize_chat_cancellable(
+                "summarize fixture",
+                MetadataKind::Compaction { max_bytes: 1024 },
+                Some(&flag),
+            );
+            assert!(result.is_err());
+            server.join().unwrap();
+        });
+    }
+}

@@ -268,6 +268,7 @@ fn responses_final_usage_reaches_the_cli_only_after_accepted_completion() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: opt_in.then_some(("openai", "fixture-model")),
@@ -380,6 +381,7 @@ fn responses_final_usage_is_scoped_to_each_completed_decision() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some(("openai", "fixture-model")),
@@ -547,6 +549,7 @@ fn nvidia_sse_cli_reports_usage_only_after_done_without_replaying() {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some((PROVIDER, MODEL)),
@@ -741,6 +744,7 @@ fn verify_compatible_final_token_reports(
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route,
@@ -969,6 +973,7 @@ fn native_ollama_final_token_reports_use_the_existing_cli_event_sink() {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: opt_in.then_some(("ollama", MODEL)),
@@ -1059,6 +1064,133 @@ fn native_ollama_final_token_reports_use_the_existing_cli_event_sink() {
 }
 
 #[test]
+fn nvidia_ask_requires_an_action_after_read_even_with_usage() {
+    use crate::agent_loop::GoalTurnStopReason::{ActionBudgetExhausted, ActionFailed, Completed};
+    const MARKER: &str = "owned-observation-1832";
+    const MODEL: &str = "nvidia/fixture-model";
+    let read = json!({"name":"read_file","arguments":json!({"path":"fixture.txt"}).to_string()});
+    let complete = json!({"name":"complete_task","arguments":json!({"result":"done"}).to_string()});
+    for (second, reason, outcome, reads) in [
+        (
+            Some(complete),
+            Completed,
+            TaskInvocationOutcome::Succeeded,
+            1,
+        ),
+        (
+            Some(read.clone()),
+            ActionBudgetExhausted,
+            TaskInvocationOutcome::Failed,
+            2,
+        ),
+        (None, ActionFailed, TaskInvocationOutcome::Failed, 1),
+    ] {
+        let workspace = crate::test_support::TempDir::with_prefix("rejentt-nim-ask-");
+        let file = workspace.path().join("fixture.txt");
+        std::fs::write(&file, MARKER).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let replies = [Some(read.clone()), second];
+        let server = thread::spawn(move || {
+            for (i, function) in replies.into_iter().enumerate() {
+                let mut stream = accept(&listener);
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(WAIT)).unwrap();
+                stream.set_write_timeout(Some(WAIT)).unwrap();
+                let request = read_request(&mut stream);
+                assert_eq!(request["model"], MODEL);
+                assert_eq!(request["tool_choice"], "auto");
+                let prompt = request["messages"][1]["content"].as_str().unwrap();
+                assert_eq!(prompt.contains(MARKER), i == 1);
+                let choice = if let Some(function) = function {
+                    json!({"finish_reason":"tool_calls","message":{"role":"assistant","tool_calls":[{
+                        "id":format!("call_{i}"), "type":"function","function": function
+                    }]}})
+                } else {
+                    json!({"finish_reason":"stop","message":{"role":"assistant","content":"done"}})
+                };
+                let body = json!({"choices":[choice],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}).to_string();
+                write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+            }
+            listener
+        });
+        let model = OpenAiCompatibleDecisionSource::with_endpoint(
+            MODEL,
+            OpenAiCompatibleProvider::NvidiaNim,
+            "synthetic-only",
+            2,
+            endpoint,
+        );
+        let source = ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, model);
+        let mut stdout = Vec::new();
+        let (run, _, task, workspace) = super::drive_in_workspace(
+            source,
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: false,
+                stdout: &mut stdout,
+                stderr: &mut Vec::new(),
+                usage_route: Some(("nvidia_nim", MODEL)),
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+            workspace,
+        );
+        let listener = server.join().unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let run = run.unwrap();
+        assert_eq!(run.actions_taken, 2);
+        let [turn] = run.turn_results.as_slice() else {
+            panic!("expected one bounded turn")
+        };
+        assert_eq!(turn.stop_reason(), reason);
+        if reason == ActionFailed {
+            let Some(WorkspaceObservation::ActionFailed { error, .. }) = turn.observations().last()
+            else {
+                panic!("missing provider decision failure")
+            };
+            assert_eq!(
+                error.decision_failure_code(),
+                Some(crate::contracts::goal_turn::DecisionFailureCode::InvalidModelOutput)
+            );
+        }
+        assert_eq!(turn.observations().iter().filter(|o| matches!(o,WorkspaceObservation::FileRead {contents,..} if contents == MARKER)).count(), reads);
+        let mut reader =
+            JsonlEventReader::new(stdout.as_slice(), NonZeroUsize::new(FRAME_LIMIT).unwrap());
+        let mut finished = false;
+        while let Some(frame) = reader.next_event().unwrap() {
+            assert!(!finished);
+            if let StreamEvent::TaskOutcome {
+                task_id,
+                turn_id,
+                outcome: actual,
+            } = frame.event
+            {
+                assert_eq!(task_id, task.to_string());
+                assert_eq!(turn_id, run.turn_id.to_string());
+                assert_eq!(actual, outcome);
+                finished = true;
+            }
+        }
+        assert!(finished);
+        assert_eq!(std::fs::read_dir(workspace.path()).unwrap().count(), 1);
+        assert!(file.symlink_metadata().unwrap().is_file());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), MARKER);
+    }
+}
+
+#[test]
 fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usage() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1143,6 +1275,7 @@ fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usag
         true,
         true,
         TestTaskOutput {
+            frontend_progress: false,
             stdout: &mut output,
             stderr: &mut stderr,
             usage_route: Some(("openai", "fixture-model")),
@@ -1196,4 +1329,350 @@ fn responses_cli_cancellation_after_first_delta_rejects_late_completion_and_usag
             assert!(!text.contains(hidden));
         }
     }
+}
+
+struct FrontendTranscript {
+    bytes: Vec<u8>,
+    observed: Option<SyncSender<()>>,
+}
+impl Write for FrontendTranscript {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        if self.observed.is_some() && String::from_utf8_lossy(&self.bytes).contains("สวัสดี")
+        {
+            self.observed.take().unwrap().send(()).unwrap();
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn frontend_anthropic_answer_precedes_terminal_event_without_decision_leakage() {
+    // Exercise the actual native opt-in without mutating parallel tests' environment.
+    if std::env::var_os("REJENTT_TEST_ANSWER_LOOPBACK").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("REJENTT_TEST_ANSWER_LOOPBACK", "1")
+            .env("REJENTT_ANTHROPIC_STREAM", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (observed, seen) = mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_request(&mut stream)["stream"], true);
+        let event = |kind: &str, mut data: Value| {
+            data["type"] = json!(kind);
+            frame(kind, data)
+        };
+        let part = |text: &str| {
+            event(
+                "content_block_delta",
+                json!({"index":1, "delta":{"type":"input_json_delta","partial_json":text}}),
+            )
+        };
+        let before = [
+            event("content_block_start",json!({"index":0,"content_block":{"type":"text","text":""}})),
+            event("content_block_delta",json!({"index":0,"delta":{"type":"text_delta","text":"private-preamble"}})),
+            event("content_block_stop",json!({"index":0})),
+            event("content_block_start",json!({"index":1,"content_block":{"type":"tool_use","name":"complete_task","id":"toolu_fixture","input":{}}})),
+            part(r#"{"result":"สวัสดี"#),
+        ].concat();
+        let after = [
+            part(r#"\nworld"}"#),
+            event("content_block_stop", json!({"index":1})),
+            event("message_delta", json!({"delta":{"stop_reason":"tool_use"}})),
+            event("message_stop", json!({})),
+        ]
+        .concat();
+        write!(stream,"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len()+after.len()).unwrap();
+        seen.recv_timeout(WAIT)
+            .expect("first decoded fragment flushed before completing the provider call");
+        stream.write_all(after.as_bytes()).unwrap();
+    });
+    let model = crate::brain::AnthropicDecisionSource::with_endpoint(
+        "fixture-model",
+        "synthetic-key",
+        1,
+        endpoint,
+    );
+    let source = ModelDecisionSource::from_source_for_test(AdapterId::ANTHROPIC, model);
+    let mut output = FrontendTranscript {
+        bytes: vec![],
+        observed: Some(observed),
+    };
+    let (run, _, task_id, _) = drive_text_source_to_outputs(
+        source,
+        false,
+        None,
+        false,
+        true,
+        TestTaskOutput {
+            frontend_progress: true,
+            stdout: &mut output,
+            stderr: &mut Vec::new(),
+            usage_route: None,
+            model_usage_jsonl: false,
+            task_start_event: true,
+            cancellation: None,
+        },
+    );
+    server.join().unwrap();
+    let run = run.unwrap();
+    let turn = run.turn_results.last().unwrap();
+    assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+    assert!(
+        matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result=="สวัสดี\nworld")
+    );
+}
+
+fn assert_frontend_completion(output: &FrontendTranscript, task_id: &str, expected_turn: &str) {
+    let mut reader = JsonlEventReader::new(
+        output.bytes.as_slice(),
+        NonZeroUsize::new(FRAME_LIMIT).unwrap(),
+    );
+    let mut deltas = Vec::new();
+    let mut seq = 0;
+    let mut terminal = false;
+    while let Some(frame) = reader.next_event().unwrap() {
+        seq += 1;
+        assert_eq!(frame.sequence, seq);
+        assert!(!terminal);
+        match frame.event {
+            StreamEvent::AssistantTextDelta {
+                task_id: id,
+                turn_id,
+                decision,
+                text,
+            } => {
+                assert_eq!(id, task_id);
+                assert_eq!(turn_id, expected_turn);
+                assert_eq!(decision, 1);
+                deltas.push(text);
+            }
+            StreamEvent::TextDelta { .. } => panic!("raw preview"),
+            StreamEvent::TaskOutcome {
+                outcome: TaskInvocationOutcome::Succeeded,
+                ..
+            } => terminal = true,
+            _ => {}
+        }
+    }
+    assert!(terminal);
+    assert_eq!(deltas, ["สวัสดี", "\nworld"]);
+    for hidden in [
+        "private-preamble",
+        "toolu_fixture",
+        "call_fixture",
+        "fixture-private-reasoning",
+        "synthetic-key",
+        "partial_json",
+    ] {
+        assert!(!String::from_utf8_lossy(&output.bytes).contains(hidden));
+    }
+}
+
+#[test]
+fn frontend_compatible_answer_precedes_terminal_event_without_reasoning_leakage() {
+    for (provider, model) in [
+        (OpenAiCompatibleProvider::Groq, "openai/gpt-oss-120b"),
+        (OpenAiCompatibleProvider::DeepSeek, "deepseek-flash"),
+        (
+            OpenAiCompatibleProvider::NvidiaNim,
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+        ),
+    ] {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (observed, seen) = mpsc::sync_channel(1);
+        let server = thread::spawn(move || {
+            let mut stream = accept(&listener);
+            stream.set_nonblocking(false).unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            stream.set_write_timeout(Some(WAIT)).unwrap();
+            let request = read_request(&mut stream);
+            assert_eq!(request["stream"], true);
+            assert_eq!(request["model"], model);
+            let chunk = |delta: Value| {
+                let value = json!({"choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                format!("data: {value}\n\n")
+            };
+            let before = chunk(json!({"reasoning_content":"fixture-private-reasoning"}))
+                + &chunk(
+                    json!({"tool_calls":[{"index":0,"id":"call_fixture","type":"function","function":{"name":"complete_task","arguments":r#"{"result":"สวัสดี"#}}]}),
+                );
+            let mut terminal =
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+            if provider == OpenAiCompatibleProvider::DeepSeek {
+                terminal["usage"] =
+                    json!({"prompt_tokens":7,"completion_tokens":3,"total_tokens":10});
+            }
+            let after =
+                chunk(json!({"tool_calls":[{"index":0,"function":{"arguments":r#"\nworld"}"#}}]}))
+                    + &format!("data: {terminal}\n\ndata: [DONE]\n\n");
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len() + after.len()).unwrap();
+            seen.recv_timeout(WAIT)
+                .expect("first answer fragment delivered before terminal marker");
+            stream.write_all(after.as_bytes()).unwrap();
+        });
+        let source = OpenAiCompatibleDecisionSource::with_streaming_endpoint_for_test(
+            model,
+            provider,
+            "synthetic-key",
+            1,
+            endpoint,
+        );
+        let source =
+            ModelDecisionSource::from_source_for_test(AdapterId::OPENAI_COMPATIBLE, source);
+        let mut output = FrontendTranscript {
+            bytes: Vec::new(),
+            observed: Some(observed),
+        };
+        let (run, _, task_id, _) = drive_text_source_to_outputs(
+            source,
+            false,
+            None,
+            false,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut output,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        server.join().unwrap();
+        let run = run.unwrap();
+        let turn = run.turn_results.last().unwrap();
+        assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+        assert!(
+            matches!(turn.outcome(),Some(crate::task_lifecycle::TurnOutcome::Success{result}) if result=="สวัสดี\nworld")
+        );
+    }
+}
+
+#[test]
+fn frontend_responses_answer_precedes_terminal_event_without_preview_leakage() {
+    if std::env::var_os("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap()])
+            .env("REJENTT_TEST_RESPONSES_FRONTEND_LOOPBACK", "1")
+            .env("REJENTT_RESPONSES_STREAM", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && log.contains("1 passed"),
+            "{log} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let (observed, seen) = mpsc::sync_channel(1);
+    let server = thread::spawn(move || {
+        let mut stream = accept(&listener);
+        stream.set_nonblocking(false).unwrap();
+        stream.set_read_timeout(Some(WAIT)).unwrap();
+        stream.set_write_timeout(Some(WAIT)).unwrap();
+        assert_eq!(read_request(&mut stream)["stream"], true);
+        let event = |kind: &str, mut data: Value| {
+            data["type"] = json!(kind);
+            frame(kind, data)
+        };
+        let part = |text: &str| {
+            event(
+                "response.function_call_arguments.delta",
+                json!({"output_index":1,"delta":text}),
+            )
+        };
+        let before = text_frame("private-preamble")
+            + &event(
+                "response.output_item.added",
+                json!({"output_index":1,"item":{
+                    "type":"function_call","call_id":"call_fixture",
+                    "name":"complete_task","arguments":""
+                }}),
+            )
+            + &part(r#"{"result":"สวัสดี"#);
+        let after = part(r#"\nworld"}"#)
+            + &event(
+                "response.function_call_arguments.done",
+                json!({"output_index":1}),
+            )
+            + &event(
+                "response.output_item.done",
+                json!({"output_index":1,"item":{
+                    "type":"function_call","call_id":"call_fixture",
+                    "name":"complete_task"
+                }}),
+            )
+            + &event(
+                "response.completed",
+                json!({"response":{"status":"completed","usage":null}}),
+            );
+        write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{before}", before.len() + after.len()).unwrap();
+        seen.recv_timeout(WAIT)
+            .expect("first decoded response fragment before terminal event");
+        stream.write_all(after.as_bytes()).unwrap();
+    });
+    let model = ResponsesDecisionSource::with_endpoint(
+        "fixture-model",
+        ResponsesProvider::OpenAi,
+        "synthetic-key",
+        1,
+        endpoint,
+    );
+    let source = ModelDecisionSource::from_source_for_test(AdapterId::RESPONSES, model);
+    let mut output = FrontendTranscript {
+        bytes: Vec::new(),
+        observed: Some(observed),
+    };
+    let (run, _, task_id, _) = drive_text_source_to_outputs(
+        source,
+        false,
+        None,
+        false,
+        true,
+        TestTaskOutput {
+            frontend_progress: true,
+            stdout: &mut output,
+            stderr: &mut Vec::new(),
+            usage_route: None,
+            model_usage_jsonl: false,
+            task_start_event: true,
+            cancellation: None,
+        },
+    );
+    server.join().unwrap();
+    let run = run.unwrap();
+    let turn = run.turn_results.last().unwrap();
+    assert_frontend_completion(&output, &task_id.to_string(), &turn.turn_id().to_string());
+    assert!(
+        matches!(turn.outcome(), Some(crate::task_lifecycle::TurnOutcome::Success { result }) if result == "สวัสดี\nworld")
+    );
 }

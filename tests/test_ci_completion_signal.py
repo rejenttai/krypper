@@ -82,6 +82,17 @@ class SignalTests(unittest.TestCase):
         body, = self.send(event(), check_runs())
         self.assertEqual(body.splitlines()[0], f"<!-- rejentt-ci-signal:v1 {HEAD} passed -->")
 
+    def test_platform_scope_is_owned_by_aggregate_verify_gate(self):
+        checks = check_runs()
+        self.assertTrue(all(not c["name"].startswith("verify-platforms") for c in checks))
+        self.assertEqual(MODULE["verdict"](checks, HEAD), "passed")
+        gate = next(c for c in checks if c["name"] == "verify")
+        gate["conclusion"] = "failure"
+        self.assertEqual(MODULE["verdict"](checks, HEAD), "failed")
+        gate["conclusion"] = "skipped"
+        self.assertEqual(MODULE["verdict"](checks, HEAD), "not-passed")
+        self.assertIsNone(MODULE["verdict"]([c for c in checks if c is not gate], HEAD))
+
     def test_missing_or_untrusted_ci_check_cannot_certify_head(self):
         checks = check_runs()
         checks[0]["app"]["slug"] = "unexpected-app"

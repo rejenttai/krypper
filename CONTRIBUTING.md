@@ -28,8 +28,10 @@ cargo test --all-targets --locked
 ```
 
 The required GitHub checks are the final evidence for the exact pull request
-head. The platform matrix runs all-target tests and documentation examples on
-Linux and macOS. Windows compiles all Rust targets, runs focused TUI tests, and
+head. During the temporary macOS CI pause, normal PR and main-push Verify
+runs select Linux and Windows. An explicit manual Verify run with
+`full_platforms: true` selects all three. When the pause is lifted, PRs and main pushes select the full matrix. Selected Linux and macOS jobs run all-target tests and documentation
+examples. Windows compiles all Rust targets, runs focused TUI tests, and
 executes native pseudoconsole and extracted-bundle smoke checks; it does not run
 the full all-target test suite, Clippy, or documentation examples. Catalog
 changes also need the offline catalog check:
@@ -58,10 +60,39 @@ which fixtures actually ran. Do not treat ignored tests or a local mock as
 host-containment evidence. Live provider checks require explicit credentials;
 never put those credentials or private request content in a pull request.
 
+## Product version identity
+
+The root `Cargo.toml` workspace package version is the canonical product
+version. Both first-party Cargo packages inherit it; keep their `Cargo.lock`
+entries in sync without updating unrelated dependency versions. The private
+sandbox path dependency has an exact version constraint for the dependency
+audit; the bundle tests check it against the workspace source. The CLI and
+TUI report the full package version, including any pre-release suffix.
+Bundle metadata records the built CLI version. Protocol and schema versions
+remain separate.
+
+Choose a release version explicitly and change it through a reviewed pull
+request. Merging a version change does not create a tag or publish a release.
+
+## Local dev pre-release preflight
+
+Use a clean checkout of the selected, reviewed revision. At the checkout
+root, run the following with Git, Cargo and Python 3.10 or later, substituting
+the explicitly selected dev version and full commit SHA:
+
+```sh
+python3 scripts/preflight-dev-prerelease.py --version 0.0.0-dev.1 --revision FULL_COMMIT_SHA
+```
+
+The preflight rejects a dirty checkout, a mismatching HEAD, and a version
+that differs from either Cargo workspace package. Success prints JSON
+with the version, revision and proposed tag. It does not verify review or
+CI, build artifacts, reserve a version in a registry, create a tag or publish.
+
 ## Local source archive dry run
 
 On Linux, generate a source archive from a committed revision using Bash,
-Git and gzip, then verify it with Python 3 and `sha256sum`. Run the whole
+Git and gzip, then verify it with Python 3. Run the whole
 block from the checkout root. Each run creates a private staging directory
 and uses the full commit ID when recording evidence.
 
@@ -72,11 +103,17 @@ commit="$(git rev-parse --verify HEAD)" &&
   bash scripts/build-source-archive.sh "$commit" > "$stage/$archive_name.partial" &&
   mv -- "$stage/$archive_name.partial" "$stage/$archive_name" &&
   python3 scripts/release_checksums.py --write "$stage" "$archive_name" &&
-  (cd "$stage" && sha256sum --check SHA256SUMS)
+  python3 scripts/release_checksums.py --verify "$stage" "$archive_name"
 ```
 
 If any command fails, stop and start again with a fresh directory. Discard
 any `.partial` file from the failed run without checksumming or installing it.
+
+The verifier uses Python 3 and does not require `sha256sum`. Supply the same
+complete list of artifact basenames used to write `SHA256SUMS`. Verification
+is read-only and exits
+nonzero if the selected set or any digest differs. Use a trusted manifest;
+this check establishes byte integrity, not publisher identity.
 
 The archive uses the committed Git tree, not staged, modified or untracked
 files. It ignores local Git replacement refs, omits checkout metadata and
@@ -302,9 +339,11 @@ esac
 
 ## CI queue and recovery
 
-Verify runs Linux and macOS tests and Windows compile checks on separate standard GitHub-hosted runners. The macOS ARM64 image is pinned to `macos-15` to avoid automatic OS image changes; it does not guarantee shorter runner queues. The required `verify` check succeeds only when all platform jobs succeed. PR and main-push validation remain enabled.
+**Temporary macOS CI pause (maintainer-approved, December 2026).** Normal PR, main-push and default manual Verify runs select Linux and Windows. macOS is not scheduled and its evidence is NOT_RUN, not PASS; support code and native tests are retained. The stable `verify` gate requires successful planning and every selected job. This is not full native qualification. Do not force-merge or change branch protections to bypass a failing required check.
 
-Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped platform verification as a pass. The default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than weakening required checks.
+Before any cross-platform release, run Verify manually with `full_platforms: true` on the exact selected reviewed revision and require success of all three actual platform jobs, plus applicable native packaging evidence. A green paused run, local dev version preflight, or merge is not release authorization. To restore ordinary native CI, change `MACOS_CI_PAUSED` to `'false'` in `.github/workflows/verify.yml` through a reviewed PR, after checking runner availability; review the pause at the next release decision or when native runner capacity recovers, whichever comes first. No source-change classifier is used: ordinary verification always includes Linux and Windows, and all three platforms after restoration. Manual runs use a separate `verify-manual` aggregate name and cannot replace the PR's `verify` signal. The standard macOS ARM64 image remains pinned to `macos-15`.
+
+Each workflow cancels superseded runs only within the same pull request. Main pushes, scheduled runs and manual runs retain independent evidence. A queued job with no setup steps has not demonstrated a code or test failure. Inspect the job status and logs before retrying; if GitHub reports cancellation or a runner provisioning failure, rerun only the affected job and its dependent gate on the same revision once, then reassess. Do not repeatedly retry an unchanged failing test or count missing, cancelled, or skipped selected platform verification as a pass. For runs that actually selected macOS (including older full-matrix runs), the default-branch `Verify runner recovery` workflow automatically requests one targeted retry on the first failed Verify attempt when the current same-repository PR or main revision has an isolated macOS cancellation with no setup steps, Linux and Windows succeeded, and the final gate failed. It does not execute PR code with write permissions, change a check result, retry a started test, or retry a superseded revision. A no-step cancellation is a suspected allocation failure, not proof of the provider's internal cause. After the retry limit, inspect the run manually. Persistent runner allocation problems should be investigated via GitHub Actions status/support rather than bypassing the selected required checks.
 
 ## Pull requests
 

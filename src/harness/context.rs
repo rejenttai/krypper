@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
 mod observations;
+pub(crate) mod semantic;
 
 const MAX_REPOSITORY_QUERIES: usize = 3;
 const MAX_REPOSITORY_SNIPPETS: usize = 4;

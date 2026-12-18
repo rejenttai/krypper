@@ -1403,7 +1403,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "rejentt"
-version = "0.1.0"
+version = "0.0.0-dev.1"
 dependencies = [
  "apple-native-keyring-store",
  "base64",
@@ -1434,7 +1434,7 @@ dependencies = [
 
 [[package]]
 name = "rejentt-sandbox"
-version = "0.1.0"
+version = "0.0.0-dev.1"
 dependencies = [
  "httparse",
  "libc",

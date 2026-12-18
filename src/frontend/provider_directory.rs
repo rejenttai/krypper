@@ -1,5 +1,8 @@
 //! Read-only provider discovery; catalog metadata never defines connections.
 
+pub mod connection_presets;
+pub mod metadata;
+
 use crate::brain::{
     provider_descriptors, AuthFieldRole, DecisionProtocol, ProviderDescriptor, ProviderEndpoint,
 };
@@ -104,6 +107,16 @@ fn is_catalog_id(id: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.'))
 }
 
+fn protocol(value: DecisionProtocol) -> ProviderDirectoryProtocol {
+    match value {
+        DecisionProtocol::OllamaChat => ProviderDirectoryProtocol::OllamaChat,
+        DecisionProtocol::GeminiGenerateContent => ProviderDirectoryProtocol::GeminiGenerateContent,
+        DecisionProtocol::Responses => ProviderDirectoryProtocol::Responses,
+        DecisionProtocol::AnthropicMessages => ProviderDirectoryProtocol::AnthropicMessages,
+        DecisionProtocol::CompatibleChat => ProviderDirectoryProtocol::CompatibleChat,
+    }
+}
+
 fn join(
     counts: &BTreeMap<String, usize>,
     trusted: &[ProviderDescriptor],
@@ -111,15 +124,7 @@ fn join(
     let mut entries = BTreeMap::new();
     for descriptor in trusted {
         let id = descriptor.selector.to_owned();
-        let protocol = match descriptor.protocol {
-            DecisionProtocol::OllamaChat => ProviderDirectoryProtocol::OllamaChat,
-            DecisionProtocol::GeminiGenerateContent => {
-                ProviderDirectoryProtocol::GeminiGenerateContent
-            }
-            DecisionProtocol::Responses => ProviderDirectoryProtocol::Responses,
-            DecisionProtocol::AnthropicMessages => ProviderDirectoryProtocol::AnthropicMessages,
-            DecisionProtocol::CompatibleChat => ProviderDirectoryProtocol::CompatibleChat,
-        };
+        let protocol = protocol(descriptor.protocol);
         let connection_methods = match descriptor.endpoint {
             ProviderEndpoint::LocalOllama => vec![ProviderConnectionMethod::LocalRuntime],
             _ if descriptor.auth_field(AuthFieldRole::ApiKey).is_some() => {
@@ -160,6 +165,9 @@ fn join(
         );
     }
     for (id, count) in counts {
+        if connection_presets::excluded_provider(id) {
+            continue;
+        }
         // Catalog IDs named in a trusted descriptor are already represented by
         // that descriptor. No data from the snapshot selects an endpoint or auth.
         if trusted
@@ -189,6 +197,21 @@ fn join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn excluded_services_are_not_connection_directory_entries() {
+        let counts = BTreeMap::from([
+            ("opencode".to_owned(), 1),
+            ("opencode-zen".to_owned(), 1),
+            ("opencode-go".to_owned(), 1),
+            ("cerebras".to_owned(), 1),
+        ]);
+        let entries = join(&counts, provider_descriptors());
+        assert!(entries
+            .iter()
+            .all(|entry| !connection_presets::excluded_provider(&entry.id)));
+        assert!(entries.iter().any(|entry| entry.id == "cerebras"));
+    }
 
     #[test]
     fn directory_only_grants_connection_metadata_to_trusted_descriptors() {

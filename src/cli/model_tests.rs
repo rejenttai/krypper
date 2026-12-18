@@ -105,30 +105,6 @@ fn mock_server(responses: Vec<MockResponse>) -> (SocketAddr, JoinHandle<Vec<Vec<
     (address, handle)
 }
 
-fn redirecting_mock_server() -> (SocketAddr, TcpListener, JoinHandle<Vec<u8>>) {
-    let redirect_listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirect target");
-    redirect_listener
-        .set_nonblocking(true)
-        .expect("make redirect target nonblocking");
-    let redirect_address = redirect_listener
-        .local_addr()
-        .expect("read redirect target address");
-    let redirect_to = format!("http://{redirect_address}/capture");
-    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirect source");
-    let address = listener.local_addr().expect("read redirect source address");
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().expect("accept initial profile request");
-        let request = read_request(&mut stream);
-        write!(
-            stream,
-            "HTTP/1.1 302 Found\r\nLocation: {redirect_to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        )
-        .expect("write redirect response");
-        request
-    });
-    (address, redirect_listener, handle)
-}
-
 fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 4096];

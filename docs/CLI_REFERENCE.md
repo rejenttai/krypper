@@ -1043,9 +1043,9 @@ the current user's system credential vault: Secret Service on Linux, Keychain
 on macOS, or Windows Credential Manager. The file and its parent directory keep
 their private-permission checks. If the system vault is locked, missing, or
 unavailable, saved credentials fail closed without a plaintext fallback. A
-legacy plaintext file is migrated only after the user explicitly approves the
-prompt in `rejentt setup`; replacement is atomic, while old backups and
-filesystem snapshots are outside Rejentt's control. Credentials are never
+legacy plaintext file in the shared store is migrated only after the user
+explicitly approves the prompt in `rejentt setup`; replacement is atomic. Old
+backups and filesystem snapshots are outside Rejentt's control. Credentials are never
 written to the project workspace, printed, or logged.
 
 Rejentt uses the `com.rejentt.credential-vault` service for vault keys.
@@ -1066,6 +1066,57 @@ environment variables remain available. Explicit `--model` or `--provider`
 flags ignore the saved model/provider pair but can still use saved credentials.
 `REJENTT_CONFIG` overrides the model defaults read by `task`; `rejentt setup`
 always writes to the ordinary per-user configuration directory.
+
+### Rotate or remove one key
+
+On Unix, use `rejentt setup --save-key openai` to enter or replace a built-in
+provider's dedicated key at a hidden terminal prompt, or
+`rejentt setup --remove-key openai` to forget only that saved key. These direct
+commands are unavailable on Windows because durable replacement of the
+credential store is not verified there. They stop before prompting or changing
+settings. On Windows, use the provider's supported environment variable to
+supply a key without writing the store. Existing interactive setup is unchanged.
+Substitute the exact built-in selector. Neither command changes
+the default model, contacts a provider, or revokes a key at its issuer.
+Decline a recovery prompt to leave the interrupted operation untouched.
+If you approve recovery, declining the final confirmation cancels only the new
+key edit. It does not undo recovery, which may remove the journal or retire an
+obsolete vault key. Do not put keys in command arguments.
+For shared credentials or multi-field providers, use
+interactive `rejentt setup` instead. For a custom profile, change its
+[scoped environment variable](#trusted-provider-profiles).
+
+If removing a key does not disconnect the provider, check for a matching
+environment variable. If a write was interrupted on Unix, unlock the vault
+and use a Rejentt build that supports both `--recover-key` and the pending
+journal version, including v1 journals. Run
+`rejentt setup --recover-key openai` for the shared credential store (even if
+the interrupted change was for another provider), or
+`rejentt setup --recover-key nvidia_nim` for the isolated NVIDIA NIM store.
+Confirm to retry recovery even if the journal unlink is already visible.
+Guided migration is unavailable for a plaintext NVIDIA NIM store. Recovery
+reports that condition without claiming successful cleanup.
+The command does not load model defaults, ask for
+a new key, or contact the provider. Do not downgrade if recovery fails.
+A normal read or successful `setup --status` does not confirm durable cleanup.
+Older binaries reject a pending transaction with an
+unsupported version; do not work around that error. Status reports unavailable or interrupted
+credential stores without attempting journal recovery.
+On shared-store failure, `setup --status --json` exits with code 2 and reports
+an `error` object with `code`, `store`, and `message`; it omits store paths
+and secret values. This also applies if the credential store becomes unavailable
+while status calculates readiness. On a non-Unix platform, retry recovery via
+`rejentt setup` in a terminal once the system vault is available, rather than
+using the Unix-only `--recover-key` command. A search-only settings ancestor cannot establish completion
+of an interrupted directory sync. Make that directory readable before retrying
+setup; do not delete transaction files to get around a durability error. Do not delete lock
+or pending files. A configured provider is not a verified connection.
+
+Before switching between Rejentt development builds that share a settings
+directory, finish or cancel pending setup confirmations. These checks coordinate
+with other setup processes using the same confirmation protocol; older builds
+do not necessarily invalidate a confirmation before changing settings.
+
 
 Set `REJENTT_CONFIG` to an absolute path when you want to read model defaults
 from a different file. Rejentt does not move existing settings directories.
@@ -1113,7 +1164,53 @@ See the [NVIDIA hosted API reference](https://docs.api.nvidia.com/nim/reference/
 
 ### Trusted provider profiles
 
-To connect an endpoint that uses one of Rejentt's existing protocols, create
+On Unix, run `rejentt setup --add-profile` in a terminal. Enter a new profile ID,
+the exact protocol and a trusted endpoint **without secrets**. Check the
+destination before confirming. The ID doubles as the label. For hosted
+protocols, set the displayed profile-specific environment variable after
+saving. Existing IDs cannot be replaced. A saved default pointing at that ID
+or a corresponding key visible to the setup process or held in the shared
+store blocks a new hosted binding. Setup cannot see keys held only in other
+task environments: choose an ID that is unused across those environments.
+No connection test runs, and no key or default is written. Select the profile and model
+explicitly as described below.
+
+Use `rejentt setup --status` to see profile IDs, protocols and activation
+flags. A pending shared credential-store journal makes status exit before
+showing the profiles. Status is read-only; follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun it.
+An enabled profile is not proof of a working credential or model.
+For separate accounts use distinct IDs and environment keys; explicitly
+select one with `--provider ID --model MODEL`. To suspend a route, run
+`rejentt setup --disable-profile ID` and confirm. For future selections
+that profile is unavailable even if its key is present. This is not
+credential revocation: existing tasks, keys and defaults remain unchanged.
+Run `rejentt setup --enable-profile ID`, re-enter the exact trusted endpoint
+and confirm to restore it. Neither command sends a test request.
+
+Use the setup commands above for routine profile changes. They coordinate
+with other setup commands, but external editors do not take the setup lock.
+If you edit a profile file by hand, finish all running setup commands first,
+and do not run setup while saving manual changes. After closing the editor,
+use `rejentt setup --status` to confirm the intended activation state before
+starting a new task. If it reports an interrupted shared credential store,
+even a valid profile edit cannot be checked by status yet. Follow the
+[shared-store recovery instructions](#rotate-or-remove-one-key) and rerun status.
+
+If setup reports that profiles were reset during confirmation, start the
+change again and verify the current profile before confirming. If setup
+reports that an activation change is visible but directory synchronization
+failed on Unix, retry the same enable or disable command to confirm durability.
+Guided add, enable, and disable are unavailable on Windows because durable
+replacement of the profile store is not verified there. These commands stop
+before prompting or writing. Existing profiles remain inspectable. On Windows,
+as on other platforms, selecting an API-key profile requires HTTPS.
+If adding a profile saved an enabled profile but failed to synchronize its
+directory, use `rejentt setup --enable-profile ID` to confirm durability without
+adding the profile again. Before using an older Rejentt binary to reset shared
+settings, cancel any setup confirmations still open in a newer binary.
+
+For manual configuration, create
 `provider-profiles.json` in the ordinary per-user configuration directory
 (`$XDG_CONFIG_HOME/rejentt/` or `$HOME/.config/rejentt/`). This file is never
 read from `REJENTT_CONFIG` or the task workspace. On Unix, keep it private with
@@ -1143,10 +1240,12 @@ Profiles can use `openai-compatible-chat`, `openai-responses`,
 three hosted endpoint fields are complete request URLs. Gemini uses an API
 base ending at its version path, such as `https://example.invalid/v1beta`; the
 adapter adds the validated model route. Ollama uses its server base, such as
-`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Endpoints must use
-HTTPS or HTTP on a loopback host, and cannot contain userinfo, query strings,
-fragments, or control characters. Proxies are disabled and redirects are not
-followed.
+`http://127.0.0.1:11434`; the adapter adds `/api/chat`. Profiles that send an API key require HTTPS, including on loopback. Keyless
+Ollama profiles may use HTTPS or loopback HTTP. Endpoints cannot contain userinfo,
+query strings, fragments, or control characters. Proxies are disabled and
+redirects are not followed. A historical API-key profile using loopback HTTP
+remains readable in the profile file, but cannot be selected or used to send a
+request.
 
 Hosted profiles use the API key format already defined by their protocol
 adapter. For `id: "my-worker"`, set `REJENTT_PROVIDER_MY_WORKER_API_KEY` in the
@@ -1163,8 +1262,10 @@ custom profile; use `--provider` or the per-user model configuration. Either
 choice is the user's explicit opt-in to send task data to that profile.
 `--no-config` ignores saved model defaults and saved credentials;
 an explicit `--provider my-worker` still loads its per-user profile and can use
-the profile's environment variable. Profile editing is file-based in this
-phase; interactive setup management is planned for the later CLI/TUI phase.
+the profile's environment variable. To undo the addition, first select a
+different saved default if it points to this profile. Then remove only this
+profile's entry from the private file and unset its environment variable.
+Do not use a full reset for one profile.
 
 The JSON schema is versioned and strict. It supports at most 16 profiles and
 64 KiB, rejects unknown fields and built-in selector conflicts, and fails

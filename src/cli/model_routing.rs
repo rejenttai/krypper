@@ -5,8 +5,9 @@ use super::model_catalog::{cache_path_for_user_settings, load_catalog, LoadedCat
 use super::model_evidence::records;
 use super::provider_profiles::{load_provider_profiles, selected_profile};
 use super::settings::{
-    effective_credential_value, load_credentials, user_settings_paths, valid_credential,
-    CredentialStore, EffectiveCredentialValue, UserSettingsPaths, NVIDIA_NIM_API_KEY,
+    effective_credential_value, load_credentials, load_credentials_for_browse, user_settings_paths,
+    valid_credential, CredentialStore, EffectiveCredentialValue, UserSettingsPaths,
+    NVIDIA_NIM_API_KEY,
 };
 use super::setup_probe::{
     configuration_revision_for_provider, existing_provider_configuration_revision,
@@ -71,7 +72,13 @@ pub(super) struct RouteResolution {
     pub(super) candidates: Vec<RoutingCandidate>,
 }
 
+// Status must never recover interrupted writes, including when calculating
+// automatic candidates in the separately stored NVIDIA credential namespace.
+type CredentialReader =
+    fn(&std::path::Path) -> Result<Option<CredentialStore>, super::settings::CredentialStoreError>;
+
 struct CandidateBuildOptions<'a> {
+    read_credentials: CredentialReader,
     paths: &'a UserSettingsPaths,
     credentials: &'a CredentialStore,
     evidence_records: &'a [crate::brain::capability_evidence::ProviderEvidenceRecord],
@@ -88,6 +95,38 @@ struct CandidateBuildOptions<'a> {
 /// receive credential-store access or implement provider readiness themselves.
 pub(crate) struct ModelRoutingService {
     paths: UserSettingsPaths,
+}
+
+/// Entries with missing descriptions stay advisory. An explicit mismatch
+/// cannot satisfy the text and function-tool contract of a session turn.
+#[cfg(feature = "tui")]
+pub(super) fn session_model_supported(model: &crate::catalog_data::ModelSpec) -> bool {
+    model.status.as_deref() != Some("deprecated")
+        && model.tool_calling != Some(false)
+        && ["input", "output"].iter().all(|kind| {
+            model
+                .modalities
+                .as_ref()
+                .and_then(|m| m.get(*kind))
+                .and_then(serde_json::Value::as_array)
+                .is_none_or(|values| values.iter().any(|value| value == "text"))
+        })
+}
+
+/// Resolve the same bounded key for picker readiness and native admission.
+/// The browse copy is wiped on drop and an invalid override never falls back.
+#[cfg(feature = "tui")]
+pub(super) fn session_profile_key(
+    name: &str,
+    saved: impl FnOnce() -> Option<String>,
+) -> Option<zeroize::Zeroizing<String>> {
+    let value = match std::env::var(name) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => saved()?,
+        Err(std::env::VarError::NotUnicode(_)) => return None,
+    };
+    let key = zeroize::Zeroizing::new(value);
+    valid_credential(&key).then_some(key)
 }
 
 impl ModelRoutingService {
@@ -117,8 +156,14 @@ impl ModelRoutingService {
         if defaults.routing_mode == RoutingMode::Manual {
             return Ok(manual_route(defaults));
         }
-        self.resolve(defaults, false, false)
-            .map(|resolution| resolution.selection)
+        resolve_automatic_route(
+            defaults,
+            &self.paths,
+            false,
+            false,
+            load_credentials_for_browse,
+        )
+        .map(|resolution| resolution.selection)
     }
 
     /// A display-only catalog snapshot. Deliberately avoids evidence stores,
@@ -128,15 +173,28 @@ impl ModelRoutingService {
         &self,
     ) -> std::io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>>
     {
-        use super::settings::load_credentials_for_browse;
+        self.configured_model_groups_with_policy(true)
+    }
+
+    #[cfg(feature = "tui")]
+    fn configured_model_groups_with_policy(
+        &self,
+        strict: bool,
+    ) -> std::io::Result<Vec<crate::frontend::configured_models::ConfiguredModelGroup<'static>>>
+    {
         use super::setup_probe::{provider_auth_values, provider_is_configured};
         use std::collections::BTreeMap;
         use zeroize::Zeroize;
 
-        let shared = load_credentials_for_browse(&self.paths.credentials)
-            .map_err(std::io::Error::other)?
-            .unwrap_or_else(CredentialStore::empty);
-        let isolated = load_credentials_for_browse(&self.paths.nvidia_nim_credentials());
+        let shared = std::cell::OnceCell::new();
+        let isolated = std::cell::OnceCell::new();
+        let load_shared =
+            || shared.get_or_init(|| load_credentials_for_browse(&self.paths.credentials));
+        if strict {
+            load_shared()
+                .as_ref()
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
         let empty = CredentialStore::empty();
         let registry = ProviderDecisionSourceRegistry::with_builtins();
         let mut readiness = BTreeMap::new();
@@ -146,20 +204,29 @@ impl ModelRoutingService {
             {
                 continue;
             }
-            let credentials = if descriptor
+            let credentials = if !descriptor
                 .auth_fields
                 .iter()
-                .any(|field| field.name == NVIDIA_NIM_API_KEY)
+                .any(|field| std::env::var_os(field.name).is_none())
             {
-                match &isolated {
-                    Ok(Some(store)) => store,
-                    Ok(None) => &empty,
-                    // An interrupted optional isolated store should not
-                    // block other configured providers or authorize a guess.
-                    Err(_) => continue,
-                }
+                &empty
             } else {
-                &shared
+                let result = if descriptor
+                    .auth_fields
+                    .iter()
+                    .any(|field| field.name == NVIDIA_NIM_API_KEY)
+                {
+                    isolated.get_or_init(|| {
+                        load_credentials_for_browse(&self.paths.nvidia_nim_credentials())
+                    })
+                } else {
+                    load_shared()
+                };
+                result
+                    .as_ref()
+                    .ok()
+                    .and_then(Option::as_ref)
+                    .unwrap_or(&empty)
             };
             let mut fields: Vec<_> = provider_auth_values(descriptor, credentials).collect();
             let configured = provider_is_configured(descriptor, &fields);
@@ -178,6 +245,99 @@ impl ModelRoutingService {
             );
         }
         crate::frontend::configured_models::browse(&readiness).map_err(std::io::Error::other)
+    }
+
+    /// Native picker snapshot including configured, catalog-linked profiles.
+    /// Catalog metadata cannot supply credentials, protocol, or destinations.
+    #[cfg(feature = "tui")]
+    pub(super) fn session_model_groups(
+        &self,
+    ) -> std::io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
+        use crate::frontend::configured_models::SessionModelGroup;
+
+        let mut groups: Vec<_> = self
+            .configured_model_groups_with_policy(false)?
+            .into_iter()
+            .map(SessionModelGroup::from)
+            .collect();
+        let Ok(profiles) = load_provider_profiles(&self.paths.provider_profiles) else {
+            // Invalid custom settings cannot admit custom routes and must not
+            // withhold independent built-in choices.
+            groups.sort_unstable_by(|a, b| a.provider_id.cmp(&b.provider_id));
+            return Ok(groups);
+        };
+        let credentials = std::cell::OnceCell::new();
+        let index = crate::catalog_data::embedded_model_index().map_err(std::io::Error::other)?;
+        let registry = ProviderDecisionSourceRegistry::with_builtins();
+        for profile in &profiles {
+            let Some(catalog_id) = profile.catalog_provider_id.as_deref() else {
+                continue;
+            };
+            if !profile.enabled
+                || !registry.contains(profile.protocol.decision_protocol().adapter_id())
+            {
+                continue;
+            }
+            let Some((binding, deployment)) = super::provider_profiles::session_connection(
+                &self.paths.provider_profiles,
+                profile,
+            ) else {
+                continue;
+            };
+            let models: Vec<_> = index
+                .for_catalog_provider(catalog_id)
+                .iter()
+                .filter(|model| session_model_supported(model))
+                .filter(|model| {
+                    deployment
+                        .as_ref()
+                        .is_none_or(|mapping| mapping.catalog_model == model.id)
+                })
+                .filter(|model| {
+                    super::provider_profiles::selected_session_profile(
+                        &profiles,
+                        &profile.id,
+                        model.id.as_str(),
+                    )
+                    .is_ok()
+                })
+                .collect();
+            let Some(first) = models.first() else {
+                continue;
+            };
+            let Ok(route) = super::provider_profiles::selected_session_profile(
+                &profiles,
+                &profile.id,
+                first.id.as_str(),
+            ) else {
+                continue;
+            };
+            let configured = route.credential_name().is_none_or(|name| {
+                session_profile_key(&name, || {
+                    credentials
+                        .get_or_init(|| {
+                            load_credentials_for_browse(&self.paths.credentials)
+                                .ok()
+                                .flatten()
+                        })
+                        .as_ref()?
+                        .get(&name)
+                        .map(str::to_owned)
+                })
+                .is_some()
+            });
+            if configured {
+                groups.push(SessionModelGroup {
+                    provider_id: profile.id.clone(),
+                    label: profile.label.clone(),
+                    catalog_provider_id: Some(catalog_id.to_owned()),
+                    connection_binding: Some(binding),
+                    models,
+                });
+            }
+        }
+        groups.sort_unstable_by(|a, b| a.provider_id.cmp(&b.provider_id));
+        Ok(groups)
     }
 
     pub(super) fn provider_readiness_for_default(
@@ -202,7 +362,13 @@ impl ModelRoutingService {
         compatible_only: bool,
         create_revision_key: bool,
     ) -> Result<RouteResolution, ModelRoutingError> {
-        resolve_automatic_route(defaults, &self.paths, compatible_only, create_revision_key)
+        resolve_automatic_route(
+            defaults,
+            &self.paths,
+            compatible_only,
+            create_revision_key,
+            load_credentials,
+        )
     }
 }
 
@@ -219,10 +385,11 @@ fn resolve_automatic_route(
     paths: &UserSettingsPaths,
     compatible_only: bool,
     create_revision_key: bool,
+    read_credentials: CredentialReader,
 ) -> Result<RouteResolution, ModelRoutingError> {
     let catalog = load_catalog(Some(&cache_path_for_user_settings(&paths.model)))
         .map_err(ModelRoutingError::Catalog)?;
-    let credentials = load_credentials(&paths.credentials)
+    let credentials = read_credentials(&paths.credentials)
         .map_err(ModelRoutingError::Credentials)?
         .unwrap_or_else(CredentialStore::empty);
     let evidence_records = records(&paths.model_evidence).map_err(ModelRoutingError::Evidence)?;
@@ -236,6 +403,7 @@ fn resolve_automatic_route(
     let candidates = build_candidates(
         &catalog,
         CandidateBuildOptions {
+            read_credentials,
             paths,
             credentials: &credentials,
             evidence_records: &evidence_records,
@@ -269,7 +437,7 @@ fn provider_readiness_for_default(
     defaults: &ModelDefaults,
 ) -> Result<Option<crate::routing::ProviderReadiness>, ModelRoutingError> {
     let provider = defaults.provider.as_deref().unwrap_or("ollama");
-    let credentials = load_credentials(&paths.credentials)
+    let credentials = load_credentials_for_browse(&paths.credentials)
         .map_err(ModelRoutingError::Credentials)?
         .unwrap_or_else(CredentialStore::empty);
     let Some(descriptor) = crate::brain::provider_descriptor_by_selector(provider) else {
@@ -279,16 +447,19 @@ fn provider_readiness_for_default(
             return Ok(None);
         };
         let selected = selected_profile(std::slice::from_ref(profile), provider, &defaults.model);
-        let mut configured = selected.is_ok();
-        if let Ok((_, _, Some(name))) = selected {
-            configured &=
-                match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
-                    EffectiveCredentialValue::Configured(value) => valid_credential(&value),
-                    EffectiveCredentialValue::Missing
-                    | EffectiveCredentialValue::InvalidEnvironment => false,
-                };
-        }
-        let adapter_id = profile.protocol.decision_protocol().adapter_id();
+        let (adapter_id, configured) = match selected {
+            Ok(route) => {
+                let configured = route.credential_name().is_none_or(|name| {
+                    match effective_credential_value(std::env::var(&name), credentials.get(&name)) {
+                        EffectiveCredentialValue::Configured(value) => valid_credential(&value),
+                        EffectiveCredentialValue::Missing
+                        | EffectiveCredentialValue::InvalidEnvironment => false,
+                    }
+                });
+                (route.protocol().adapter_id(), configured)
+            }
+            Err(_) => (profile.protocol.decision_protocol().adapter_id(), false),
+        };
         return Ok(Some(resolve_provider_readiness(
             true,
             ProviderDecisionSourceRegistry::with_builtins().contains(adapter_id),
@@ -303,7 +474,7 @@ fn provider_readiness_for_default(
         .iter()
         .any(|field| field.name == NVIDIA_NIM_API_KEY)
     {
-        isolated = nvidia_nim_credentials_for_routing(paths);
+        isolated = nvidia_nim_credentials_for_routing(paths, load_credentials_for_browse);
         &isolated
     } else {
         &credentials
@@ -343,8 +514,11 @@ fn provider_readiness_for_default(
 // Routing/status discovery treats an unreadable optional store as having no
 // saved key, without poisoning other providers. An explicit NVIDIA request
 // still reports the read error if it has no environment override.
-fn nvidia_nim_credentials_for_routing(paths: &UserSettingsPaths) -> CredentialStore {
-    load_credentials(&paths.nvidia_nim_credentials())
+fn nvidia_nim_credentials_for_routing(
+    paths: &UserSettingsPaths,
+    read_credentials: CredentialReader,
+) -> CredentialStore {
+    read_credentials(&paths.nvidia_nim_credentials())
         .ok()
         .flatten()
         .unwrap_or_else(CredentialStore::empty)
@@ -355,6 +529,7 @@ fn build_candidates(
     options: CandidateBuildOptions<'_>,
 ) -> Result<Vec<RoutingCandidate>, ModelRoutingError> {
     let CandidateBuildOptions {
+        read_credentials,
         paths,
         credentials,
         evidence_records,
@@ -387,7 +562,7 @@ fn build_candidates(
             .any(|field| field.name == NVIDIA_NIM_API_KEY)
         {
             if isolated.is_none() {
-                isolated = Some(nvidia_nim_credentials_for_routing(paths));
+                isolated = Some(nvidia_nim_credentials_for_routing(paths, read_credentials));
             }
             isolated.as_ref().expect("isolated credential store loaded")
         } else {
@@ -576,6 +751,71 @@ mod tests {
         assert!(!paths.model_evidence.exists());
     }
 
+    #[cfg(feature = "tui")]
+    #[test]
+    fn session_eligibility_excludes_known_non_text_and_incompatible_rows() {
+        let index = crate::catalog_data::embedded_model_index().unwrap();
+        let image = index.get("digitalocean", "fal-ai/fast-sdxl").unwrap();
+        assert!(!session_model_supported(image));
+        let mut sample = image.clone();
+        sample.tool_calling = Some(true);
+        assert!(!session_model_supported(&sample));
+        sample.modalities = Some(serde_json::json!({"input":["audio"],"output":["text"]}));
+        assert!(!session_model_supported(&sample));
+        sample.modalities = None;
+        sample.tool_calling = None;
+        assert!(session_model_supported(&sample));
+        sample.tool_calling = Some(false);
+        assert!(!session_model_supported(&sample));
+        assert_eq!(index.get("digitalocean", "fal-ai/fast-sdxl"), Some(image));
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn catalog_profile_models_require_their_own_configured_credential() {
+        use crate::cli::provider_profiles::{add_profile, ProfileProtocol, ProviderProfile};
+        use crate::test_support::{lock_environment, RestoreEnvironmentVariable};
+
+        let _environment = lock_environment();
+        let directory = TempDir::new();
+        let paths = paths(&directory);
+        let profile = ProviderProfile {
+            id: "fixture-cerebras".into(),
+            label: crate::cli::provider_profiles::catalog_profile_label("cerebras"),
+            enabled: true,
+            protocol: ProfileProtocol::OpenAiCompatibleChat,
+            endpoint: "https://example.invalid/v1/chat/completions".into(),
+            catalog_provider_id: Some("cerebras".into()),
+            credential_ref: Some("profile:fixture-cerebras:api-key".into()),
+        };
+        add_profile(&paths.provider_profiles, profile).unwrap();
+        let routing = ModelRoutingService::for_user_settings(&paths);
+        let key = "REJENTT_PROVIDER_FIXTURE_CEREBRAS_API_KEY";
+        {
+            let _key = RestoreEnvironmentVariable::remove(key);
+            assert!(routing
+                .session_model_groups()
+                .unwrap()
+                .iter()
+                .all(|group| { group.provider_id != "fixture-cerebras" }));
+        }
+        {
+            let _key = RestoreEnvironmentVariable::set(key, "fixture-not-sent");
+            let groups = routing.session_model_groups().unwrap();
+            let group = groups
+                .iter()
+                .find(|group| group.provider_id == "fixture-cerebras")
+                .unwrap();
+            assert_eq!(group.catalog_provider_id.as_deref(), Some("cerebras"));
+            assert!(!group.models.is_empty());
+            assert!(group
+                .models
+                .iter()
+                .all(|model| model.provider == "cerebras"));
+            assert!(!format!("{groups:?}").contains("fixture-not-sent"));
+        }
+    }
+
     fn openai_entry(catalog: &LoadedCatalog) -> &crate::catalog_sources::CatalogModel {
         catalog
             .view
@@ -640,6 +880,7 @@ mod tests {
         evidence_records: &'a [ProviderEvidenceRecord],
     ) -> CandidateBuildOptions<'a> {
         CandidateBuildOptions {
+            read_credentials: load_credentials,
             paths,
             credentials,
             evidence_records,
@@ -652,6 +893,8 @@ mod tests {
 
     #[test]
     fn nvidia_unreadable_store_does_not_block_unrelated_routing_candidates() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let catalog = load_catalog(None).unwrap();
@@ -696,7 +939,7 @@ mod tests {
             decision,
             origin,
             stale,
-        }) = resolve_automatic_route(&defaults, &paths, false, false)
+        }) = resolve_automatic_route(&defaults, &paths, false, false, load_credentials)
         else {
             panic!("expected structured no-candidate decision");
         };
@@ -706,7 +949,8 @@ mod tests {
         assert_eq!(stale, catalog.stale);
 
         std::fs::create_dir(&paths.model_evidence).unwrap();
-        let Err(error) = resolve_automatic_route(&defaults, &paths, false, false) else {
+        let Err(error) = resolve_automatic_route(&defaults, &paths, false, false, load_credentials)
+        else {
             panic!("expected invalid evidence file");
         };
         assert!(matches!(error, ModelRoutingError::Evidence(_)));
@@ -752,6 +996,8 @@ mod tests {
 
     #[test]
     fn automatic_route_requires_fresh_successful_probe_for_the_exact_model() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let mut catalog = load_catalog(None).unwrap();
@@ -798,6 +1044,8 @@ mod tests {
 
     #[test]
     fn failed_probe_is_not_an_eligible_automatic_provider() {
+        let _lock = crate::test_support::lock_environment();
+        let _key = crate::test_support::RestoreEnvironmentVariable::remove("OPENAI_API_KEY");
         let directory = TempDir::new();
         let paths = paths(&directory);
         let mut catalog = load_catalog(None).unwrap();

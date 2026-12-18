@@ -4,7 +4,7 @@ use crate::editor::{visible_line_for_caret, Editor};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Style};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 pub(super) const HELP_COMMAND: &str = "/help";
@@ -20,15 +20,17 @@ pub(super) enum Command {
     PageUp,
     PageDown,
     Models,
+    Connect,
 }
 
 impl Command {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::FirstReply,
         Self::LatestReply,
         Self::PageUp,
         Self::PageDown,
         Self::Models,
+        Self::Connect,
     ];
 
     fn entry(self) -> (&'static str, &'static str) {
@@ -38,6 +40,7 @@ impl Command {
             Self::PageUp => ("Page up", "PgUp"),
             Self::PageDown => ("Page down", "PgDn"),
             Self::Models => ("Models", "/model"),
+            Self::Connect => ("Connect", "/connect"),
         }
     }
 
@@ -49,6 +52,7 @@ impl Command {
             Self::LatestReply => Some("newest reply"),
             Self::PageUp | Self::PageDown => None,
             Self::Models => Some("choose model"),
+            Self::Connect => Some("provider"),
         };
         if name.starts_with(query) {
             Some(0)
@@ -99,7 +103,9 @@ impl Palette {
         ranked.sort_by_key(|&(rank, _)| rank.unwrap_or(u8::MAX));
         ranked
             .into_iter()
-            .filter(|(_, command)| self.allow_models || *command != Command::Models)
+            .filter(|(_, command)| {
+                self.allow_models || !matches!(command, Command::Models | Command::Connect)
+            })
             .filter_map(|(rank, command)| rank.map(|_| command))
             .collect()
     }
@@ -175,19 +181,11 @@ impl Palette {
     }
 
     pub(super) fn render(&self, frame: &mut Frame<'_>) {
-        let frame_area = frame.area();
-        let width = frame_area.width.min(44);
-        let height = frame_area.height.min(6);
-        if width == 0 || height == 0 {
+        let area = super::modal::open(frame, 44, 6);
+        let (width, height) = (area.width, area.height);
+        if area.is_empty() {
             return;
         }
-        let area = Rect::new(
-            frame_area.x + (frame_area.width - width) / 2,
-            frame_area.y + (frame_area.height - height) / 2,
-            width,
-            height,
-        );
-        frame.render_widget(Clear, area);
         if !Self::entries_fit(width, height) {
             frame.render_widget(Paragraph::new("Esc: close"), area);
             frame.set_cursor_position((area.x, area.y));

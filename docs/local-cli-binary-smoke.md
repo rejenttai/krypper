@@ -192,7 +192,7 @@ refuses namespace aliases, reparse-point parents and existing destinations.
 It verifies the local archive and checks both executable machine headers
 before moving the staged files into the new prefix. It does not run them,
 download anything, change PATH or the registry, or perform upgrades. No
-published package or macOS installation is provided by this command.
+published package is provided by this command.
 
 ## Install a local test ZIP on macOS
 
@@ -217,3 +217,31 @@ to replace even an empty existing directory and requires a filesystem with
 the native exclusive rename operation. Use a stable parent directory and
 run without `sudo`. The command does not start the binaries, modify PATH,
 download a file, or publish a package.
+
+## Remove a local test bundle installation
+
+These installers put the test files in a new directory: the last argument to
+the Linux wrapper, or the directory passed to `--prefix` on macOS or Windows.
+They do not register an uninstaller or change your system `PATH`. This
+procedure is only for those test bundles, not for a source checkout or
+another install method.
+
+1. Exit any CLI or TUI session running from the install directory, and move
+   your shell to an existing directory outside it.
+2. Check the exact install directory you used. If it contains only the
+   disposable test bundle, remove that directory. If it also contains files
+   you want to keep, list the contents of the original verified test archive
+   and use the member names to identify installed files under that prefix:
+
+   - Linux tarball: `tar -tzf /path/to/rejentt-local-linux-x86_64.tar.gz`
+   - macOS ZIP: `python3 -m zipfile -l /path/to/rejentt-cli-tui-smoke.zip`
+   - Windows ZIP (PowerShell): `python -m zipfile -l .\rejentt-cli-tui-smoke.zip`
+
+   The list includes notices and metadata, and the Linux bundle also includes
+   `bin/rejentt-sandbox-runner`. Remove only files you can identify as
+   disposable bundle files. Do not remove the parent, your workspace, or
+   your user configuration, credentials, or task history.
+3. If you manually added that directory's `bin` to `PATH`, remove only that
+   entry. To check the cleanup, use the same full executable paths under
+   the test prefix that you used to start Rejentt. A bare `rejentt` command
+   may still resolve to a separate installation.

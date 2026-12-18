@@ -2,10 +2,16 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
+mod chat_context;
+pub use self::chat_context::ChatContextReport;
+mod chat_session;
+pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
 mod context;
+#[cfg(all(test, target_os = "linux"))]
+mod context_transport_tests;
 mod credential_vault;
 mod fallback_runtime;
 mod help;
@@ -19,16 +25,40 @@ mod provider_profiles;
 mod providers;
 mod settings;
 mod setup;
+#[cfg(feature = "tui")]
+pub use setup::first_connection::{FirstConnection, FirstConnectionChoice, FirstConnectionSave};
+#[cfg(feature = "tui")]
+pub use setup::PendingCatalogProfile;
 mod setup_probe;
 mod task;
 mod task_args;
 mod task_history;
+mod thread_title;
+pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
+mod session_host;
 #[cfg(feature = "tui")]
-mod tui_local_read;
+mod tui_reasoning;
 #[cfg(feature = "tui")]
-pub use self::tui_local_read::{
+pub use self::session_host::run_session_input_events;
+pub use self::session_host::{
+    prepare_tui_full_access_confirmation, run_chat_session_message_events,
     run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
-    run_tui_session_turn, LocalReadCancellation, LocalReadWorkspace, TuiSessionTurn,
+    run_tui_session_message_events, run_tui_session_message_turn,
+    run_tui_session_streaming_message_events, run_tui_session_turn,
+    run_tui_work_mode_message_events, tui_full_access_supported, ChatMessageTurn, FinalMessage,
+    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiBuildApproval,
+    TuiChatMessageTurn, TuiFinalMessage, TuiFullAccessConfirmation, TuiFullAccessSession,
+    TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
+    TuiWorkspacePermission,
+};
+#[cfg(feature = "tui")]
+pub use self::session_host::{
+    run_tui_access_message_events, run_tui_access_message_events_with_full_access,
+    run_tui_access_streaming_message_events, run_tui_work_mode_message_events_with_reasoning,
+};
+#[cfg(feature = "tui")]
+pub use self::tui_reasoning::{
+    tui_reasoning_options, TuiReasoning, TuiReasoningState, TuiReasoningTurn,
 };
 mod task_routing_state;
 use self::help::{
@@ -94,6 +124,16 @@ pub fn configured_model_groups_for_current_user(
     }
 }
 
+/// Native session picker with catalog-linked, configured profile routes.
+#[cfg(feature = "tui")]
+pub fn configured_session_model_groups_for_current_user(
+) -> io::Result<Vec<crate::frontend::configured_models::SessionModelGroup<'static>>> {
+    match model_routing::ModelRoutingService::for_current_user() {
+        Some(service) => service.session_model_groups(),
+        None => Ok(Vec::new()),
+    }
+}
+
 /// Read the same non-secret model preference as a fresh CLI task without
 /// resolving automatic routing or contacting a provider.
 #[cfg(feature = "tui")]
@@ -105,10 +145,34 @@ pub fn session_model_default() -> io::Result<crate::frontend::session_model::Ses
         Some(defaults) if defaults.routing_mode == config::RoutingMode::Automatic => {
             Ok(SessionModelDefault::Automatic)
         }
-        Some(defaults) => Ok(SessionModelDefault::Manual(SessionModelRoute {
-            provider: defaults.provider.unwrap_or_else(|| "ollama".to_owned()),
-            model: defaults.model,
-        })),
+        Some(defaults) => {
+            let provider = defaults.provider.unwrap_or_else(|| "ollama".to_owned());
+            // A saved preference is ID-only. Bind a custom default once at
+            // session startup, using the same trusted snapshot as /model.
+            let connection_binding = if crate::brain::ModelProvider::parse(&provider).is_some() {
+                None
+            } else {
+                let Ok(groups) = configured_session_model_groups_for_current_user() else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                let Some(binding) = groups
+                    .into_iter()
+                    .find(|group| {
+                        group.provider_id == provider
+                            && group.models.iter().any(|row| row.id == defaults.model)
+                    })
+                    .and_then(|group| group.connection_binding)
+                else {
+                    return Ok(SessionModelDefault::Unconfigured);
+                };
+                Some(binding)
+            };
+            Ok(SessionModelDefault::Manual(SessionModelRoute {
+                provider,
+                model: defaults.model,
+                connection_binding,
+            }))
+        }
     }
 }
 

@@ -1,4 +1,4 @@
-"""Generate a SHA256SUMS list for explicitly selected local release candidates."""
+"""Generate or verify SHA256SUMS for explicitly selected local release candidates."""
 
 import argparse
 import hashlib
@@ -44,19 +44,29 @@ def replace_manifest(path, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="local artifact staging directory")
-    parser.add_argument("artifacts", nargs="+", help="explicit artifact basenames")
     parser.add_argument(
+        "artifacts", nargs="+", help="explicit basenames, unique ignoring ASCII case"
+    )
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument(
         "--write", action="store_true", help="atomically replace SHA256SUMS instead of printing"
     )
+    output.add_argument(
+        "--verify", action="store_true", help="check the existing SHA256SUMS without writing"
+    )
     args = parser.parse_args()
-    if len(set(args.artifacts)) != len(args.artifacts):
-        parser.error("artifact names must be unique")
+    if any(name == "SHA256SUMS" or not portable_artifact_name(name)
+           for name in args.artifacts):
+        parser.error("expected a portable artifact basename other than SHA256SUMS")
+    # Different local files may become the same path on a destination volume.
+    if len({name.lower() for name in args.artifacts}) != len(args.artifacts):
+        parser.error("artifact basenames must be unique ignoring ASCII case")
 
     lines = []
     manifest = args.directory / "SHA256SUMS"
+    if args.verify and (manifest.is_symlink() or not manifest.is_file()):
+        parser.error("expected a regular SHA256SUMS file")
     for name in sorted(args.artifacts):
-        if name == "SHA256SUMS" or not portable_artifact_name(name):
-            parser.error("expected a portable artifact basename other than SHA256SUMS")
         path = args.directory / name
         if path.is_symlink() or not path.is_file():
             parser.error(f"not a regular artifact file: {name}")
@@ -74,7 +84,11 @@ def main():
     # Emit nothing until every artifact has been read; use LF on every host.
     data = "".join(lines).encode("ascii")
     try:
-        if args.write:
+        if args.verify:
+            with manifest.open("rb") as recorded:
+                if recorded.read(len(data) + 1) != data:
+                    parser.error("SHA256SUMS does not match the selected artifacts")
+        elif args.write:
             replace_manifest(manifest, data)
         else:
             sys.stdout.buffer.write(data)

@@ -10,6 +10,10 @@ mod dto;
 mod errors;
 mod http;
 mod limits;
+#[cfg(feature = "tui")]
+mod ollama_thinking;
+#[cfg(feature = "tui")]
+pub(crate) use ollama_thinking::probe as probe_ollama_thinking;
 mod parse;
 mod parse_anthropic;
 mod parse_gemini;
@@ -19,6 +23,8 @@ mod providers;
 pub(crate) use providers::streaming as provider_streaming;
 mod reflection;
 mod request;
+mod thread_title;
+pub(crate) use thread_title::PreparedTitleRequest;
 mod tool_set;
 mod tools_schema;
 
@@ -38,7 +44,7 @@ pub(crate) use http::{
     hosted_model_agent, model_agent, post_chat, post_chat_at_endpoint, post_hosted,
     post_hosted_sse, post_hosted_sse_with_headers, post_hosted_sse_with_headers_cancellation,
     post_hosted_with_headers, post_profile_with_bearer, post_responses_text_stream,
-    validate_endpoint,
+    validate_endpoint, validate_profile_endpoint,
 };
 pub(crate) use limits::{OLLAMA_ADDRESS, SYSTEM_INSTRUCTIONS};
 #[allow(unused_imports)] // action-only wrappers remain for internal compatibility

@@ -9,6 +9,7 @@ use crate::agent_loop::{
 };
 use crate::brain::ModelDecisionSource;
 use crate::contracts::goal_turn::{task_cancellation_requested, DecisionSelection};
+use crate::harness::context::semantic::ActiveContext;
 use crate::harness::execution::{
     run_goal_turn_with_budget_and_permission_gate, workspace_action_name, ActionPermissionGate,
     GoalTurnResult,
@@ -17,7 +18,7 @@ use crate::harness::recovery::prepare_checkpoint_for_pause;
 use crate::harness::verification::reconcile_task_state;
 use crate::streaming::{
     prepare_live_task_history_page, project_task_outcome, EmitError, StreamEvent,
-    TaskHistoryCursor, MAX_HISTORY_PAGE_PER_LOG,
+    TaskHistoryCursor, TaskPhase, MAX_HISTORY_PAGE_PER_LOG,
 };
 use crate::task_lifecycle::{TaskSession, TurnState};
 use std::io::{self, BufRead, BufReader, Read};
@@ -35,6 +36,7 @@ use output::{
 pub(super) struct TaskTurnOptions<'a> {
     pub(super) task_id: uuid::Uuid,
     pub(super) goal: &'a str,
+    pub(super) pending_chat_context: Option<super::PendingChatContext<'a>>,
     pub(super) max_actions: usize,
     pub(super) verified: bool,
     pub(super) verify_files: &'a [PathBuf],
@@ -48,6 +50,8 @@ pub(super) struct TaskTurnOptions<'a> {
     pub(super) history_start: Option<TaskHistoryCursor>,
     pub(super) model_usage_jsonl: bool,
     pub(super) usage_route: Option<(&'static str, &'a str)>,
+    pub(super) frontend_progress: bool,
+    pub(super) frontend_answers: bool,
 }
 
 pub(super) struct TaskTurnSources<'a> {
@@ -78,6 +82,7 @@ pub(super) fn run_task_turns(
     let TaskTurnOptions {
         task_id,
         goal,
+        pending_chat_context,
         max_actions,
         verified,
         verify_files,
@@ -91,6 +96,8 @@ pub(super) fn run_task_turns(
         history_start,
         model_usage_jsonl,
         usage_route,
+        frontend_progress,
+        frontend_answers,
     } = options;
     let TaskTurnSources {
         mut turn_id,
@@ -105,7 +112,7 @@ pub(super) fn run_task_turns(
     let mut output_error = None;
     let mut usage_delivery_error = None;
     let mut usage_stream_damaged = false;
-    let mut usage_turn_announced = true;
+    let mut usage_turn_announced = !frontend_progress;
     let mut actions_taken = 0;
     let mut turn_results = Vec::new();
     let mut verified_report = None;
@@ -125,16 +132,55 @@ pub(super) fn run_task_turns(
         if task.state() == crate::task_lifecycle::TaskState::Running
             && turn.state() == crate::task_lifecycle::TurnState::Running
         {
-            write_stream_event(
-                writers,
-                &mut stream_event_sequence,
-                StreamEvent::TurnStarted {
-                    task_id: task_id.to_string(),
-                    turn_id: turn_id.to_string(),
-                },
-            )?;
+            let start = StreamEvent::TurnStarted {
+                task_id: task_id.to_string(),
+                turn_id: turn_id.to_string(),
+            };
+            // Require the initial boundary before any model decision. Once
+            // execution starts, presentation failures must preserve its outcome.
+            write_stream_event(writers, &mut stream_event_sequence, start)?;
+            usage_turn_announced = true;
         }
     }
+    // The initial TurnStarted delivery is the admission fence. No semantic
+    // request is dispatched until the runtime has crossed it successfully.
+    let mut active_context = None;
+    let mut semantic_compacted = false;
+    let mut pre_turn_cancelled = false;
+    let conversation_goal = if let Some(mut pending) = pending_chat_context {
+        let Some(TaskDecisionSource::Single { source, .. }) = task_decision_source.as_mut() else {
+            return Err(io::Error::other(
+                "retained chat requires its pinned model connection",
+            ));
+        };
+        match pending.context.compact(
+            &pending.path,
+            goal,
+            source,
+            pending.cancelled,
+            task_cancellation,
+        ) {
+            Ok((projected, compacted)) => {
+                semantic_compacted = compacted;
+                active_context = Some(ActiveContext::new(pending.context.budget));
+                if source.supports_final_token_usage() {
+                    source.enable_final_token_usage();
+                }
+                pending.report.replace(Some(pending.context.report));
+                Some(projected)
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                // Admission succeeded; use the existing Harness cancellation
+                // action so the recorded outcome and terminal event agree.
+                pre_turn_cancelled = true;
+                pending.report.replace(Some(pending.context.report));
+                None
+            }
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
     loop {
         let mut displayed_observations = 0;
         let mut preceding_turns = Vec::new();
@@ -217,7 +263,7 @@ pub(super) fn run_task_turns(
                             });
                         }
 
-                        if task_cancellation_requested(cancellation) {
+                        if pre_turn_cancelled || task_cancellation_requested(cancellation) {
                             return selection_without_id(WorkspaceAction::Cancel);
                         }
 
@@ -234,6 +280,71 @@ pub(super) fn run_task_turns(
                                     action: "unable to display model decision progress".to_owned(),
                                 });
                             }
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::SelectingAction,
+                                };
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
+                                    // Presentation failure is not an execution decision.
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
+                                }
+                            }
+                            let decision_goal =
+                                conversation_goal.as_deref().unwrap_or(decision_goal);
+                            let mut bounded_fallback = None;
+                            let semantic = if let (
+                                Some(context),
+                                TaskDecisionSource::Single { source, .. },
+                            ) = (active_context.as_mut(), &mut *decision_source)
+                            {
+                                match context.prepare_with_model(
+                                    decision_goal,
+                                    observations,
+                                    source,
+                                    cancellation,
+                                ) {
+                                    Ok((projection, generated)) => {
+                                        semantic_compacted |= generated;
+                                        projection
+                                    }
+                                    Err(error)
+                                        if error.kind() == io::ErrorKind::Interrupted
+                                            || task_cancellation_requested(cancellation) =>
+                                    {
+                                        return selection_without_id(WorkspaceAction::Cancel);
+                                    }
+                                    Err(_) => {
+                                        match context.bounded_observation_fallback(observations) {
+                                            Ok(projection) => {
+                                                bounded_fallback = projection;
+                                                None
+                                            }
+                                            Err(_) => {
+                                                return selection_without_id(
+                                                    crate::brain::action_from_error(
+                                                        crate::brain::ModelError::ObservationsTooLarge,
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+                            let (decision_goal, model_observations) = semantic.as_ref().map_or(
+                                (
+                                    decision_goal,
+                                    bounded_fallback.as_deref().unwrap_or(observations),
+                                ),
+                                |(goal, covered)| (goal.as_str(), &observations[*covered..]),
+                            );
                             let model_started = Instant::now();
                             let selection = if stream_text_jsonl {
                                 let item_id = format!("decision-{decisions}");
@@ -254,15 +365,58 @@ pub(super) fn run_task_turns(
                                 };
                                 decision_source.choose_action_with_text_deltas(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                     &mut emit_text,
                                 )
+                            } else if let (true, TaskDecisionSource::Single { source, .. }) =
+                                (frontend_answers && frontend_progress, &mut *decision_source)
+                            {
+                                let mut remaining = super::ANSWER_LIMIT;
+                                source.choose_frontend_action(
+                                    decision_goal,
+                                    observations,
+                                    project_guidance,
+                                    cancellation,
+                                    &mut |delta| {
+                                        if !usage_turn_announced
+                                            || usage_stream_damaged
+                                            || remaining == 0
+                                            || task_cancellation_requested(cancellation)
+                                        {
+                                            return;
+                                        }
+                                        let mut clean =
+                                            super::answer_chars(&delta).take(remaining).peekable();
+                                        // Keep even escaped JSON below the typed frame limit.
+                                        while clean.peek().is_some()
+                                            && !task_cancellation_requested(cancellation)
+                                        {
+                                            let text: String = clean.by_ref().take(1024).collect();
+                                            remaining -= text.chars().count();
+                                            let event = StreamEvent::AssistantTextDelta {
+                                                task_id: task_id.to_string(),
+                                                turn_id: turn_id.to_string(),
+                                                decision: decisions as u64,
+                                                text,
+                                            };
+                                            if let Err(cause) = write_stream_event(
+                                                writers,
+                                                &mut stream_event_sequence,
+                                                event,
+                                            ) {
+                                                usage_stream_damaged = true;
+                                                usage_delivery_error.get_or_insert(cause);
+                                                break;
+                                            }
+                                        }
+                                    },
+                                )
                             } else {
                                 decision_source.choose_action_with_metadata(
                                     decision_goal,
-                                    observations,
+                                    model_observations,
                                     project_guidance,
                                     cancellation,
                                 )
@@ -274,13 +428,19 @@ pub(super) fn run_task_turns(
                             let final_usage_route = usage_route.filter(|_| {
                                 matches!(decision_source, TaskDecisionSource::Single { .. })
                             });
-                            let usage = if (!cancelled && model_usage_jsonl)
+                            let usage = if active_context.is_some()
+                                || (!cancelled && model_usage_jsonl)
                                 || final_usage_route.is_some()
                             {
                                 decision_source.take_token_usage()
                             } else {
                                 None
                             };
+                            if let Some(context) = active_context.as_mut() {
+                                context.record_prompt_usage(
+                                    usage.and_then(|usage| usage.prompt_tokens),
+                                );
+                            }
                             if let (Some((provider, model)), Some(usage)) = (
                                 final_usage_route.filter(|_| {
                                     output_error.is_none()
@@ -307,9 +467,9 @@ pub(super) fn run_task_turns(
                                     &mut stream_event_sequence,
                                     event,
                                 ) {
-                                    // A wholly unsent advisory event must not prevent normal
-                                    // events or the next turn. A started frame may be partial.
-                                    usage_stream_damaged |= started;
+                                    // Legacy CLI can continue after a wholly unsent report.
+                                    // Opt-in frontends detach on any delivery failure.
+                                    usage_stream_damaged |= started || frontend_progress;
                                     if usage_delivery_error.is_none() {
                                         usage_delivery_error = Some(cause);
                                     }
@@ -319,7 +479,45 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Cancel);
                             }
                             let action = selection.action.clone();
+                            if std::mem::take(&mut semantic_compacted)
+                                && frontend_progress
+                                && usage_turn_announced
+                                && !usage_stream_damaged
+                            {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::ContextCompacted,
+                                };
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
+                                }
+                            }
                             if let Some(report) = decision_source.take_observation_compaction() {
+                                if frontend_progress
+                                    && usage_turn_announced
+                                    && !usage_stream_damaged
+                                {
+                                    let event = StreamEvent::TaskPhaseChanged {
+                                        task_id: task_id.to_string(),
+                                        turn_id: turn_id.to_string(),
+                                        decision: decisions as u64,
+                                        phase: TaskPhase::ContextCompacted,
+                                    };
+                                    if let Err(cause) = write_stream_event(
+                                        writers,
+                                        &mut stream_event_sequence,
+                                        event,
+                                    ) {
+                                        // Presentation failure is not an execution decision.
+                                        usage_stream_damaged = true;
+                                        usage_delivery_error.get_or_insert(cause);
+                                    }
+                                }
                                 let event = serde_json::json!({
                                     "type": "observation_context_compacted",
                                     "decision": decisions,
@@ -374,6 +572,23 @@ pub(super) fn run_task_turns(
                                 return selection_without_id(WorkspaceAction::Unsupported {
                                     action: "unable to display model action".to_owned(),
                                 });
+                            }
+                            if frontend_progress && usage_turn_announced && !usage_stream_damaged {
+                                let event = StreamEvent::TaskPhaseChanged {
+                                    task_id: task_id.to_string(),
+                                    turn_id: turn_id.to_string(),
+                                    decision: decisions as u64,
+                                    phase: TaskPhase::ActionSelected {
+                                        operation: workspace_action_name(&action).to_owned(),
+                                    },
+                                };
+                                if let Err(cause) =
+                                    write_stream_event(writers, &mut stream_event_sequence, event)
+                                {
+                                    // Presentation failure is not an execution decision.
+                                    usage_stream_damaged = true;
+                                    usage_delivery_error.get_or_insert(cause);
+                                }
                             }
                             return selection;
                         }
@@ -500,7 +715,12 @@ pub(super) fn run_task_turns(
                     activity_position: position.activity_position,
                 };
                 if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, event) {
-                    record_output_error(&mut output_error, cause);
+                    if frontend_progress {
+                        usage_stream_damaged = true;
+                        usage_delivery_error.get_or_insert(cause);
+                    } else {
+                        record_output_error(&mut output_error, cause);
+                    }
                     break;
                 }
             }
@@ -515,7 +735,12 @@ pub(super) fn run_task_turns(
                 writers,
                 &mut stream_event_sequence,
             ) {
-                record_output_error(&mut output_error, cause);
+                if frontend_progress {
+                    usage_stream_damaged = true;
+                    usage_delivery_error.get_or_insert(cause);
+                } else {
+                    record_output_error(&mut output_error, cause);
+                }
             }
         }
 
@@ -552,7 +777,10 @@ pub(super) fn run_task_turns(
                 turn_id = next_turn_id;
                 // Only the combined opt-in needs each continued turn's
                 // start. Preserve the original startup-only event otherwise.
-                if task_start_event && usage_route.is_some() && !usage_stream_damaged {
+                if task_start_event
+                    && (usage_route.is_some() || frontend_progress)
+                    && !usage_stream_damaged
+                {
                     let start = StreamEvent::TurnStarted {
                         task_id: task_id.to_string(),
                         turn_id: turn_id.to_string(),
@@ -564,7 +792,7 @@ pub(super) fn run_task_turns(
                         // A missing boundary cannot advertise usage for the
                         // new turn. Neither failure changes execution.
                         usage_turn_announced = false;
-                        usage_stream_damaged |= started;
+                        usage_stream_damaged |= started || frontend_progress;
                         usage_delivery_error.get_or_insert(cause);
                     }
                 }
@@ -581,7 +809,12 @@ pub(super) fn run_task_turns(
         if let Some(event) =
             project_task_outcome(session, task_id, turn_id, paused_checkpoint.is_some())?
         {
-            write_stream_event(writers, &mut stream_event_sequence, event)?;
+            if let Err(cause) = write_stream_event(writers, &mut stream_event_sequence, event) {
+                if !frontend_progress {
+                    return Err(cause);
+                }
+                usage_delivery_error.get_or_insert(cause);
+            }
         }
     }
     Ok(TaskTurnRun {
@@ -1039,6 +1272,7 @@ mod text_stream_tests {
         model_usage_jsonl: bool,
         task_start_event: bool,
         cancellation: Option<&'a AtomicBool>,
+        frontend_progress: bool,
     }
 
     fn drive_text_source(
@@ -1061,6 +1295,7 @@ mod text_stream_tests {
             continue_after_text,
             task_outcome_events,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout,
                 stderr: &mut Vec::new(),
                 usage_route: None,
@@ -1085,6 +1320,31 @@ mod text_stream_tests {
         crate::test_support::TempDir,
     ) {
         let workspace = crate::test_support::TempDir::with_prefix("rejentt-cli-text-stream-");
+        drive_in_workspace(
+            model_source,
+            stream_text_jsonl,
+            checkpoint_out,
+            continue_after_text,
+            task_outcome_events,
+            outputs,
+            workspace,
+        )
+    }
+
+    fn drive_in_workspace(
+        model_source: ModelDecisionSource,
+        stream_text_jsonl: bool,
+        checkpoint_out: Option<&Path>,
+        continue_after_text: bool,
+        task_outcome_events: bool,
+        outputs: TestTaskOutput<'_>,
+        workspace: crate::test_support::TempDir,
+    ) -> (
+        io::Result<TaskTurnRun>,
+        TaskSession,
+        uuid::Uuid,
+        crate::test_support::TempDir,
+    ) {
         let mut session = TaskSession::new_in_workspace(workspace.path()).expect("bind workspace");
         let (task_id, turn_id) = {
             let task = session.create_task("render the provider preview");
@@ -1116,6 +1376,7 @@ mod text_stream_tests {
                 TaskTurnOptions {
                     task_id,
                     goal: "render the provider preview",
+                    pending_chat_context: None,
                     // A Continue at the end of the action budget is a failed
                     // turn; leave room for the accepted pause path exercised
                     // by the checkpoint regression below.
@@ -1132,6 +1393,8 @@ mod text_stream_tests {
                     task_outcome_events,
                     model_usage_jsonl: outputs.model_usage_jsonl,
                     usage_route: outputs.usage_route,
+                    frontend_progress: outputs.frontend_progress,
+                    frontend_answers: outputs.frontend_progress,
                 },
                 TaskTurnSources {
                     turn_id,
@@ -1224,6 +1487,212 @@ mod text_stream_tests {
     }
 
     #[test]
+    fn frontend_progress_has_correlated_boundaries_even_without_usage() {
+        let mut stdout = Vec::new();
+        let (run, _, task_id, _) = drive_text_source_to_outputs(
+            continuing_usage_probe(),
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut stdout,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        let run = run.unwrap();
+        let mut reader = crate::streaming::JsonlEventReader::new(
+            stdout.as_slice(),
+            std::num::NonZeroUsize::new(4096).unwrap(),
+        );
+        let mut active = None;
+        let mut phases = Vec::new();
+        let mut sequence = 0;
+        while let Some(frame) = reader.next_event().unwrap() {
+            sequence += 1;
+            assert_eq!(frame.sequence, sequence);
+            match frame.event {
+                StreamEvent::TurnStarted {
+                    task_id: task,
+                    turn_id,
+                } => {
+                    assert_eq!(task, task_id.to_string());
+                    active = Some(turn_id);
+                }
+                StreamEvent::TaskPhaseChanged {
+                    task_id: task,
+                    turn_id,
+                    decision,
+                    phase,
+                } => {
+                    assert_eq!(task, task_id.to_string());
+                    assert_eq!(active.as_ref(), Some(&turn_id));
+                    phases.push((decision, phase));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(active, Some(run.turn_id.to_string()));
+        assert_eq!(
+            phases,
+            vec![
+                (1, TaskPhase::SelectingAction),
+                (
+                    1,
+                    TaskPhase::ActionSelected {
+                        operation: "continue".into(),
+                    },
+                ),
+                (2, TaskPhase::SelectingAction),
+                (
+                    2,
+                    TaskPhase::ActionSelected {
+                        operation: "complete_task".into(),
+                    },
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn frontend_delivery_failure_respects_execution_boundary() {
+        struct RejectFrame {
+            target: usize,
+            writes: usize,
+            partial: bool,
+            reject_flush: bool,
+            bytes: Vec<u8>,
+        }
+        impl Write for RejectFrame {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == self.target && self.partial {
+                    return self.bytes.write(&bytes[..bytes.len().min(7)]);
+                }
+                if self.writes == self.target + usize::from(self.partial) {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                self.bytes.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                if self.reject_flush {
+                    return Err(io::ErrorKind::BrokenPipe.into());
+                }
+                Ok(())
+            }
+        }
+
+        // A rejected initial boundary must not invoke the decision source,
+        // whether delivery fails before writing, mid-frame, or on flush.
+        for (partial, reject_flush) in [(false, false), (true, false), (false, true)] {
+            let mut stdout = RejectFrame {
+                target: if reject_flush { usize::MAX } else { 1 },
+                writes: 0,
+                partial,
+                reject_flush,
+                bytes: Vec::new(),
+            };
+            let calls = Rc::new(RefCell::new(TextDecisionCalls::default()));
+            let source = ModelDecisionSource::from_source_for_test(
+                AdapterId::new("frontend-start-failure"),
+                TextDecisionProbe {
+                    calls: Rc::clone(&calls),
+                    continue_after_text: false,
+                },
+            );
+            let (run, _, _, _) = drive_text_source_to_outputs(
+                source,
+                false,
+                None,
+                false,
+                true,
+                TestTaskOutput {
+                    frontend_progress: true,
+                    stdout: &mut stdout,
+                    stderr: &mut Vec::new(),
+                    usage_route: None,
+                    model_usage_jsonl: false,
+                    task_start_event: true,
+                    cancellation: None,
+                },
+            );
+            let error = run.err().expect("initial delivery must stop execution");
+            assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+            assert_eq!(calls.borrow().metadata, 0);
+            assert_eq!(calls.borrow().streaming, 0);
+            assert_eq!(stdout.writes, 1 + usize::from(partial));
+        }
+
+        // Obtain the exact normal frame count, including lifecycle/position
+        // events between continued turns. Reject each post-start frame in turn.
+        let mut baseline = Vec::new();
+        let (run, _, _, _) = drive_text_source_to_outputs(
+            continuing_usage_probe(),
+            false,
+            None,
+            true,
+            true,
+            TestTaskOutput {
+                frontend_progress: true,
+                stdout: &mut baseline,
+                stderr: &mut Vec::new(),
+                usage_route: None,
+                model_usage_jsonl: false,
+                task_start_event: true,
+                cancellation: None,
+            },
+        );
+        assert!(run.unwrap().usage_delivery_error.is_none());
+        let frames = baseline.iter().filter(|byte| **byte == b'\n').count();
+        assert!(frames >= 7);
+        for target in 2..=frames {
+            for partial in [false, true] {
+                let mut stdout = RejectFrame {
+                    target,
+                    writes: 0,
+                    partial,
+                    reject_flush: false,
+                    bytes: Vec::new(),
+                };
+                let (run, session, task_id, _) = drive_text_source_to_outputs(
+                    continuing_usage_probe(),
+                    false,
+                    None,
+                    true,
+                    true,
+                    TestTaskOutput {
+                        frontend_progress: true,
+                        stdout: &mut stdout,
+                        stderr: &mut Vec::new(),
+                        usage_route: None,
+                        model_usage_jsonl: false,
+                        task_start_event: true,
+                        cancellation: None,
+                    },
+                );
+                let run = run.expect("delivery cannot cancel or veto execution");
+                assert!(run.usage_delivery_error.is_some(), "frame {target}");
+                assert_eq!(
+                    session.get_task(task_id).unwrap().state(),
+                    TaskState::Succeeded
+                );
+                assert_eq!(run.turn_results.len(), 2);
+                assert!(matches!(
+                    run.turn_results.last().unwrap().outcome(),
+                    Some(crate::task_lifecycle::TurnOutcome::Success { result })
+                        if result == "task done"
+                ));
+                assert_eq!(stdout.writes, target + usize::from(partial));
+            }
+        }
+    }
+
+    #[test]
     fn continued_usage_turn_emits_a_start_before_its_own_final_report() {
         for (start, usage) in [(true, true), (true, false), (false, true), (false, false)] {
             let mut stdout = Vec::new();
@@ -1234,6 +1703,7 @@ mod text_stream_tests {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut Vec::new(),
                     usage_route: usage.then_some(("groq", "model")),
@@ -1350,6 +1820,7 @@ mod text_stream_tests {
                 true,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut Vec::new(),
                     usage_route: Some(("groq", "model")),
@@ -1434,6 +1905,7 @@ mod text_stream_tests {
                 false,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: route,
@@ -1565,6 +2037,114 @@ mod text_stream_tests {
     }
 
     #[test]
+    fn native_build_rejected_approval_emits_exactly_one_terminal_outcome() {
+        use crate::streaming::TaskInvocationOutcome;
+
+        for (approval_result, cancel, expected_state, expected_outcome) in [
+            // Denial and timeout share the native callback's false result.
+            (
+                Ok(false),
+                false,
+                TaskState::Failed,
+                TaskInvocationOutcome::Failed,
+            ),
+            (
+                Err(()),
+                false,
+                TaskState::Failed,
+                TaskInvocationOutcome::Failed,
+            ),
+            (
+                Ok(false),
+                true,
+                TaskState::Cancelled,
+                TaskInvocationOutcome::Cancelled,
+            ),
+        ] {
+            let workspace = crate::test_support::TempDir::with_prefix("rejentt-build-approval-");
+            let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+            let (task_id, turn_id) = {
+                let task = session.create_task("try a workspace change");
+                task.transition(TaskState::Running).unwrap();
+                let id = task.id();
+                let turn = task.create_turn().unwrap();
+                task.transition_turn(turn, TurnState::Running).unwrap();
+                (id, turn)
+            };
+            session
+                .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+                .unwrap();
+            let flag = session.task_cancellation_flag(task_id).unwrap();
+            let mut prompts = 0;
+            let mut approval = |task, turn, action: &WorkspaceAction| {
+                assert_eq!((task, turn), (task_id, turn_id));
+                assert!(matches!(action, WorkspaceAction::CreateDirectory { .. }));
+                prompts += 1;
+                if cancel {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                approval_result
+            };
+            let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None)
+                .with_approved_workspace_build(&mut approval);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut input = &b"mkdir forbidden\n"[..];
+            run_task_turns(
+                &mut session,
+                BufReader::new(&mut input),
+                &mut TaskOutput::new(&mut stdout, &mut stderr, true),
+                &mut gate,
+                TaskTurnOptions {
+                    task_id,
+                    goal: "try a workspace change",
+                    pending_chat_context: None,
+                    max_actions: 2,
+                    verified: false,
+                    verify_files: &[],
+                    checkpoint_out: None,
+                    activity_jsonl: false,
+                    stream_events_jsonl: true,
+                    stream_text_jsonl: false,
+                    task_start_event: true,
+                    task_outcome_events: true,
+                    task_history_events: false,
+                    history_start: None,
+                    model_usage_jsonl: false,
+                    frontend_progress: false,
+                    frontend_answers: false,
+                    usage_route: None,
+                },
+                TaskTurnSources {
+                    turn_id,
+                    model_source: &mut None,
+                    task_decision_source: &mut None,
+                    task_cancellation: Some(flag.as_ref()),
+                    initial_selection: None,
+                },
+            )
+            .expect("an admitted native Build turn must end in a report");
+            assert_eq!(prompts, 1);
+            assert_eq!(session.get_task(task_id).unwrap().state(), expected_state);
+            assert!(!workspace.path().join("forbidden").exists());
+
+            let mut reader = crate::streaming::JsonlEventReader::new(
+                stdout.as_slice(),
+                std::num::NonZeroUsize::new(4096).unwrap(),
+            );
+            let first = reader.next_event().unwrap().unwrap();
+            assert!(matches!(first.event, StreamEvent::TurnStarted { .. }));
+            let mut outcomes = Vec::new();
+            while let Some(frame) = reader.next_event().unwrap() {
+                if let StreamEvent::TaskOutcome { outcome, .. } = frame.event {
+                    outcomes.push(outcome);
+                }
+            }
+            assert_eq!(outcomes, [expected_outcome]);
+        }
+    }
+
+    #[test]
     fn task_model_usage_reports_available_counts_for_a_cancelled_decision() {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let source = ModelDecisionSource::from_source_for_test(
@@ -1589,6 +2169,7 @@ mod text_stream_tests {
             false,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut stderr,
                 usage_route: Some(("groq", "model")),
@@ -1670,6 +2251,7 @@ mod text_stream_tests {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1758,6 +2340,7 @@ mod text_stream_tests {
             true,
             true,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut stdout,
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1831,6 +2414,7 @@ mod text_stream_tests {
             true,
             false,
             TestTaskOutput {
+                frontend_progress: false,
                 stdout: &mut UsageTransientWriter::default(),
                 stderr: &mut Vec::new(),
                 usage_route: Some(("groq", "model")),
@@ -1891,6 +2475,7 @@ mod text_stream_tests {
                 accepted_pause,
                 true,
                 TestTaskOutput {
+                    frontend_progress: false,
                     stdout: &mut stdout,
                     stderr: &mut stderr,
                     usage_route: Some(("groq", "model")),

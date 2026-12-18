@@ -2,7 +2,7 @@ use super::*;
 use crate::tools::{encode_workspace_path, FileIdentity};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::io;
+use std::io::{self, BufRead, Read};
 use std::sync::Arc;
 
 mod validation;
@@ -11,6 +11,11 @@ use validation::validate_task_checkpoint;
 
 /// Maximum encoded size accepted for a TaskSession checkpoint.
 pub const MAX_TASK_SESSION_CHECKPOINT_BYTES: usize = 1024 * 1024;
+
+// A private chat file consists of individually bounded records, not one
+// bounded transport checkpoint. The legacy checkpoint API stays unchanged.
+const CHAT_CHECKPOINT_MAGIC: &[u8] = b"REJENTT_CHAT_V1\n";
+const MAX_CHAT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
 const TASK_SESSION_CHECKPOINT_VERSION: u32 = 3;
 const MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION: u32 = 1;
@@ -75,6 +80,14 @@ struct CheckpointSession {
     version: u32,
     session_id: String,
     tasks: Vec<CheckpointTask>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChatCheckpointHeader {
+    version: u32,
+    session_id: String,
+    task_count: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -501,27 +514,32 @@ impl From<CheckpointActivitySummary> for TurnActivitySummary {
     }
 }
 
-#[derive(Default)]
 struct CheckpointOutput {
     bytes: Vec<u8>,
     exceeded_limit: bool,
+    limit: usize,
+}
+
+impl CheckpointOutput {
+    fn new(limit: usize) -> Self {
+        Self {
+            bytes: Vec::new(),
+            exceeded_limit: false,
+            limit,
+        }
+    }
 }
 
 impl io::Write for CheckpointOutput {
     fn write(&mut self, chunk: &[u8]) -> io::Result<usize> {
-        let remaining = MAX_TASK_SESSION_CHECKPOINT_BYTES - self.bytes.len();
+        let remaining = self.limit - self.bytes.len();
         if chunk.len() > remaining {
             self.exceeded_limit = true;
             return Err(io::Error::other("checkpoint exceeds output limit"));
         }
         let needed = self.bytes.len() + chunk.len();
         if needed > self.bytes.capacity() {
-            let next_capacity = needed.max(
-                self.bytes
-                    .capacity()
-                    .saturating_mul(2)
-                    .min(MAX_TASK_SESSION_CHECKPOINT_BYTES),
-            );
+            let next_capacity = needed.max(self.bytes.capacity().saturating_mul(2).min(self.limit));
             self.bytes.reserve_exact(next_capacity - self.bytes.len());
         }
         self.bytes.extend_from_slice(chunk);
@@ -536,7 +554,7 @@ impl io::Write for CheckpointOutput {
 fn serialize_checkpoint(
     checkpoint: &CheckpointSession,
 ) -> Result<Vec<u8>, TaskSessionCheckpointError> {
-    let mut output = CheckpointOutput::default();
+    let mut output = CheckpointOutput::new(MAX_TASK_SESSION_CHECKPOINT_BYTES);
     serde_json::to_writer(&mut output, checkpoint).map_err(|_| {
         if output.exceeded_limit {
             TaskSessionCheckpointError::TooLarge
@@ -560,10 +578,20 @@ impl TaskSession {
         if checkpoint_text_size(self).is_none_or(|size| size > MAX_TASK_SESSION_CHECKPOINT_BYTES) {
             return Err(TaskSessionCheckpointError::TooLarge);
         }
-        let mut tasks = Vec::with_capacity(self.tasks.len());
+        let checkpoint = CheckpointSession {
+            version: TASK_SESSION_CHECKPOINT_VERSION,
+            session_id: self.id.to_string(),
+            tasks: self.checkpoint_tasks().collect::<Result<Vec<_>, _>>()?,
+        };
+        serialize_checkpoint(&checkpoint)
+    }
+
+    fn checkpoint_tasks(
+        &self,
+    ) -> impl Iterator<Item = Result<CheckpointTask, TaskSessionCheckpointError>> + '_ {
         let mut workspace_path: Option<Vec<u8>> = None;
         let mut workspace_identity: Option<FileIdentity> = None;
-        for task in &self.tasks {
+        self.tasks.iter().map(move |task| {
             let workspace_root = task.workspace_root.as_ref().map_err(|_| {
                 TaskSessionCheckpointError::WorkspaceUnavailable {
                     task_id: Some(task.id),
@@ -584,14 +612,64 @@ impl TaskSession {
             }
             workspace_path.get_or_insert(task_workspace_path);
             workspace_identity.get_or_insert(task_workspace_identity);
-            tasks.push(checkpoint_task(task, task_workspace_identity)?);
-        }
-        let checkpoint = CheckpointSession {
+            checkpoint_task(task, task_workspace_identity)
+        })
+    }
+
+    /// Stream a private chat snapshot with independently bounded task records.
+    /// The caller must commit the resulting file atomically.
+    pub(crate) fn export_chat_checkpoint(&self, mut writer: impl io::Write) -> io::Result<()> {
+        writer.write_all(CHAT_CHECKPOINT_MAGIC)?;
+        let header = ChatCheckpointHeader {
             version: TASK_SESSION_CHECKPOINT_VERSION,
             session_id: self.id.to_string(),
+            task_count: self.tasks.len(),
+        };
+        write_chat_record(&mut writer, &header)?;
+        for task in self.checkpoint_tasks() {
+            write_chat_record(&mut writer, &task.map_err(io::Error::other)?)?;
+        }
+        Ok(())
+    }
+
+    /// Restore a private chat snapshot or a legacy bounded JSON checkpoint.
+    /// Both formats pass the same workspace and lifecycle validation.
+    pub(crate) fn restore_chat_checkpoint(
+        mut reader: impl BufRead,
+        workspace: &Path,
+    ) -> io::Result<Self> {
+        if reader.fill_buf()?.first() != Some(&b'R') {
+            let mut bytes = Vec::new();
+            reader
+                .take((MAX_TASK_SESSION_CHECKPOINT_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            return Self::restore_checkpoint_in_workspace(&bytes, workspace)
+                .map_err(io::Error::other);
+        }
+
+        let mut magic = [0; CHAT_CHECKPOINT_MAGIC.len()];
+        reader.read_exact(&mut magic)?;
+        if magic.as_slice() != CHAT_CHECKPOINT_MAGIC {
+            return Err(invalid_chat_record());
+        }
+        let header: ChatCheckpointHeader =
+            read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?;
+        if header.version != TASK_SESSION_CHECKPOINT_VERSION {
+            return Err(invalid_chat_record());
+        }
+        let mut tasks = Vec::new();
+        for _ in 0..header.task_count {
+            tasks.push(read_chat_record(&mut reader)?.ok_or_else(invalid_chat_record)?);
+        }
+        if !reader.fill_buf()?.is_empty() {
+            return Err(invalid_chat_record());
+        }
+        let checkpoint = CheckpointSession {
+            version: header.version,
+            session_id: header.session_id,
             tasks,
         };
-        serialize_checkpoint(&checkpoint)
+        Self::restore_decoded_checkpoint(checkpoint, Some(workspace)).map_err(io::Error::other)
     }
 
     /// Restores a checkpoint only when every task remains bound to the current directory.
@@ -625,6 +703,13 @@ impl TaskSession {
         }
         let checkpoint: CheckpointSession = serde_json::from_slice(bytes)
             .map_err(|_| TaskSessionCheckpointError::InvalidCheckpoint)?;
+        Self::restore_decoded_checkpoint(checkpoint, workspace_path)
+    }
+
+    fn restore_decoded_checkpoint(
+        checkpoint: CheckpointSession,
+        workspace_path: Option<&Path>,
+    ) -> Result<Self, TaskSessionCheckpointError> {
         if checkpoint.version < MIN_SUPPORTED_TASK_SESSION_CHECKPOINT_VERSION
             || checkpoint.version > TASK_SESSION_CHECKPOINT_VERSION
         {
@@ -703,7 +788,11 @@ impl TaskSession {
         Ok(Self {
             id: session_id,
             history_epoch: Uuid::new_v4(),
-            workspace_root: None,
+            workspace_root: if workspace_path.is_some() {
+                current_workspace.map(Arc::new)
+            } else {
+                None
+            },
             tasks,
             restored_activity_positions,
             process_grants: Default::default(),
@@ -714,6 +803,47 @@ impl TaskSession {
             test_process_filters: Default::default(),
         })
     }
+}
+
+fn invalid_chat_record() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        "invalid private chat checkpoint record",
+    )
+}
+
+fn write_chat_record(writer: &mut impl io::Write, value: &impl Serialize) -> io::Result<()> {
+    let mut output = CheckpointOutput::new(MAX_CHAT_RECORD_BYTES);
+    serde_json::to_writer(&mut output, value).map_err(|_| {
+        if output.exceeded_limit {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "private chat record exceeds 16 MiB",
+            )
+        } else {
+            invalid_chat_record()
+        }
+    })?;
+    writer.write_all(&output.bytes)?;
+    writer.write_all(b"\n")
+}
+
+fn read_chat_record<T: serde::de::DeserializeOwned>(
+    reader: &mut impl BufRead,
+) -> io::Result<Option<T>> {
+    let mut line = Vec::new();
+    let count = reader
+        .take((MAX_CHAT_RECORD_BYTES + 2) as u64)
+        .read_until(b'\n', &mut line)?;
+    if count == 0 {
+        return Ok(None);
+    }
+    if count > MAX_CHAT_RECORD_BYTES + 1 || line.pop() != Some(b'\n') {
+        return Err(invalid_chat_record());
+    }
+    serde_json::from_slice(&line)
+        .map(Some)
+        .map_err(|_| invalid_chat_record())
 }
 
 fn checkpoint_task(

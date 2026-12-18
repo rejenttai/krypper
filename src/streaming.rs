@@ -24,8 +24,8 @@ pub use emitter::{
 };
 pub(crate) use events::STREAM_ENVELOPE_VERSION;
 pub use events::{
-    ItemKind, ProcessOutputStream, StreamEnvelope, StreamEvent, TaskInvocationOutcome,
-    TaskLifecycleTransition,
+    FinalModelUsage, ItemKind, ProcessOutputStream, StreamEnvelope, StreamEvent,
+    TaskInvocationOutcome, TaskLifecycleTransition, TaskPhase,
 };
 pub(crate) use projection::project_task_outcome;
 pub use projection::{

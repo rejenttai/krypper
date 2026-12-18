@@ -629,6 +629,67 @@ pub struct OpenAiCompatibleDecisionSource {
 }
 
 impl OpenAiCompatibleDecisionSource {
+    pub(super) fn chat_connection_tag(&self, thread: uuid::Uuid) -> ring::hmac::Tag {
+        let mut route = Vec::new();
+        // A router's model can select a different upstream service.
+        if matches!(
+            self.provider,
+            Some(
+                OpenAiCompatibleProvider::OpenRouter
+                    | OpenAiCompatibleProvider::CloudflareAiGateway
+            )
+        ) {
+            route.push(self.core.model.as_str());
+        }
+        for (key, value) in &self.extra_headers {
+            route.push(key);
+            route.push(value);
+        }
+        self.core.chat_connection_tag(thread, &route)
+    }
+
+    pub(super) fn prepare_metadata_request(
+        &self,
+        prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let mut body = request(Protocol::Chat, &self.core.model, prompt, kind)?;
+        if self.provider == Some(OpenAiCompatibleProvider::OpenRouter) {
+            let mut request: Value =
+                serde_json::from_slice(&body).map_err(|_| ModelError::InvalidJson)?;
+            request["provider"] = json!({"allow_fallbacks": false});
+            body = encode_model_request(&request)?;
+        }
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let provider = self.provider;
+        let headers = self.extra_headers.clone();
+        Ok(Box::new(move || {
+            let response = match provider {
+                Some(provider) => {
+                    let headers = headers
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.as_str()))
+                        .collect::<Vec<_>>();
+                    post_hosted_with_headers(
+                        &agent,
+                        ModelProvider::OpenAiCompatible(provider),
+                        &endpoint,
+                        &api_key,
+                        None,
+                        &headers,
+                        &body,
+                    )?
+                }
+                None => post_profile_with_bearer(&agent, &endpoint, &api_key, &body)?,
+            };
+            parse(Protocol::Chat, &response, kind)
+        }))
+    }
+
     pub(crate) fn new(
         model: impl Into<String>,
         credentials: OpenAiCompatibleCredentials,
@@ -823,7 +884,24 @@ impl OpenAiCompatibleDecisionSource {
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, project_guidance, cancellation, None)
+    }
+
+    pub(super) fn choose_observed(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+        mut on_result: Option<&mut dyn FnMut(String)>,
+    ) -> Result<DecisionSelection, ModelError> {
         self.last_token_usage = None;
+        if task_cancellation_requested(cancellation) {
+            return Ok(DecisionSelection {
+                action: WorkspaceAction::Cancel,
+                tool_call_id: None,
+            });
+        }
         let remaining = self.core.consume_decision_budget()?;
         let stream_provider = self.provider.filter(|&provider| {
             self.native_streaming_enabled
@@ -879,7 +957,19 @@ impl OpenAiCompatibleDecisionSource {
                 &extra_headers,
                 &request,
                 cancellation,
-                |frame| assembled.push(frame),
+                |frame| {
+                    assembled.push(frame)?;
+                    if advertised_tools.contains("complete_task")
+                        && !task_cancellation_requested(cancellation)
+                    {
+                        if let Some(deliver) = on_result.as_mut() {
+                            if let Some(text) = assembled.observe_completion() {
+                                deliver(text);
+                            }
+                        }
+                    }
+                    Ok(())
+                },
             )?;
             if task_cancellation_requested(cancellation) {
                 return Ok(DecisionSelection {
