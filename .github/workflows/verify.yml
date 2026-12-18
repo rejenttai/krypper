@@ -109,9 +109,6 @@ jobs:
           cli::setup::tests::profile_disable_preserves_a_confirmed_add_during_its_prompt
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
-      - name: Preserve the default Linux CLI before enabling the TUI
-        if: runner.os == 'Linux'
-        run: cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
       - name: Smoke-test optional App Server handshake
         shell: bash
         run: |
@@ -119,60 +116,19 @@ jobs:
           cargo test --locked --no-default-features --features app-server --bin rejentt-app-server --test app_server --test app_server_snapshot_fixture --test app_server_history_fixture --example app_server_probe
           cargo build --locked --no-default-features --features app-server --bin rejentt-app-server --example app_server_probe
           cargo run --locked --no-default-features --features app-server --example app_server_probe
-      - name: Test the opt-in offline TUI adapter and renderer
-        env:
-          REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
+      - name: Test the renderer-independent interactive host
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --locked --features tui --lib frontend::scripted_preview::tests
-          cargo test --locked --features tui --bin rejentt-tui --test tui_checkpoint -- --show-output
-      - name: Exercise the isolated model composer in a native Linux PTY
-        if: runner.os == 'Linux'
-        timeout-minutes: 2
-        shell: bash
-        run: |
-          set -euo pipefail
-          artifacts=$(mktemp "$RUNNER_TEMP/rejentt-tui-artifacts.XXXXXX")
-          trap 'rm -f "$artifacts"' EXIT
-          cargo test --locked --features tui --bin rejentt-tui --no-run --message-format=json > "$artifacts"
-          test_binary=$(python3 - "$artifacts" <<'PYTHON'
-          import json
-          import sys
-
-          with open(sys.argv[1], encoding="utf-8") as artifacts:
-              paths = {
-                  artifact["executable"]
-                  for artifact in map(json.loads, artifacts)
-                  if artifact.get("reason") == "compiler-artifact"
-                  and artifact.get("target", {}).get("name") == "rejentt-tui"
-                  and artifact.get("profile", {}).get("test") is True
-                  and artifact.get("executable")
-              }
-          if len(paths) != 1:
-              raise SystemExit("expected one Cargo test executable for rejentt-tui")
-          print(paths.pop())
-          PYTHON
-          )
-          python3 -B scripts/smoke-tui-pty.py "$test_binary" --local-model-pilot-only
+          cargo test --locked --features interactive-host --lib frontend::scripted_preview::tests
+          cargo test --locked --features interactive-host --test frontend_host -- --show-output
       - name: Smoke-test an extracted CLI/TUI tarball and native PTY on Linux
         if: runner.os == 'Linux'
         run: |
+          cp target/debug/rejentt "$RUNNER_TEMP/rejentt-headless"
+          export REJENTT_TEST_HEADLESS_CLI="$RUNNER_TEMP/rejentt-headless"
           bash scripts/build-opentui-bundle.sh "$RUNNER_TEMP/opentui-bundle" debug
           bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
-      - name: Exercise the opt-in TUI in a native Windows pseudoconsole
-        if: runner.os == 'Windows'
-        timeout-minutes: 3
-        run: |
-          cargo build --features tui --bin rejentt --bin rejentt-tui --bin rejentt-sandbox-runner --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --features tui --example tui_windows_key_probe --locked
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/smoke-tui-conpty.py target/debug/rejentt-tui.exe --keyboard-probe target/debug/examples/tui_windows_key_probe.exe
-      - name: Smoke-test an extracted CLI/TUI ZIP on Windows
-        if: runner.os == 'Windows'
-        timeout-minutes: 1
-        run: python scripts/smoke-portable-bundle.py target/debug/rejentt.exe target/debug/rejentt-tui.exe --check-workspace-unavailable
       - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
         timeout-minutes: 20
@@ -180,8 +136,10 @@ jobs:
           rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-windows-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-windows-target'
           ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
-          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable --windows-opentui-preview
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable --windows-opentui-preview --windows-keyboard-probe "$probe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test the installed OpenTUI ZIP and native PTY on macOS ARM64
         if: runner.os == 'macOS'

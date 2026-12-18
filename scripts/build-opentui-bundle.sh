@@ -45,6 +45,7 @@ test -f "$OPENTUI_LIB_DIR/opentui.h"
 test -f "$OPENTUI_LIB_DIR/libopentui.a"
 
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$root/target}"
+CARGO_TARGET_DIR="$(mkdir -p -- "$CARGO_TARGET_DIR" && cd -- "$CARGO_TARGET_DIR" && pwd -P)"
 manifest="$root/examples/opentui-shell/Cargo.toml"
 # Do not allow the compatibility renderer to slip into either packaged executable.
 for graph in renderer cli; do
@@ -70,6 +71,10 @@ fi
 cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
 cargo build --locked --manifest-path "$root/Cargo.toml" \
   --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
+if [[ "$profile" == debug ]]; then
+  REJENTT_TEST_PAIRED_CLI="$CARGO_TARGET_DIR/debug/rejentt" \
+    cargo test --locked --manifest-path "$manifest" --features runtime-host --test checkpoint -- --ignored
+fi
 if [[ "$platform" == darwin-arm64 ]]; then
   linked="$(otool -L "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell")"
 else

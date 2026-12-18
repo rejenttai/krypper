@@ -9,7 +9,12 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 
 ## Rust dependencies
 
-`Cargo.toml` directly names `ignore`, `libc`, `ring`, `rpassword`, `serde`, `serde_json`, `signal-hook`, `toml`, `ureq`, and `uuid`; `ratatui` and `crossterm` are optional dependencies for the `tui` feature; `proptest` and `tempfile` are development dependencies. `Cargo.lock` pins the dependency graph. Each crate retains its own licensing; the project's Apache-2.0 declaration does not override it.
+The root Cargo workspace builds the renderer-free CLI and App Server.
+The OpenTUI companion has its own manifest and lockfile under
+`examples/opentui-shell`. Its Windows build uses the vendored Crossterm
+keyboard decoder, not a second renderer. Each crate retains its own license.
+The pinned native OpenTUI archive includes separate notices; bundle those
+notices with the binaries.
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 
@@ -18,13 +23,6 @@ The license decision relies on crate-supplied metadata when available; the check
 Crates.io publication is intentionally disabled in `Cargo.toml` (`publish = false`). There is no automated release workflow because no release artifact or distribution policy has been approved. Revisit release automation after the intended artifacts, signing, and notice bundle are defined and reviewed.
 
 The Linux coverage workflow reports line coverage for all Cargo targets on pull requests and pushes to `main`. It is report-only: no threshold is enforced until a stable baseline and target are reviewed. The report does not include doctests or branch coverage.
-
-### Version-specific exception: foldhash 0.2.0
-
-- **License:** Zlib (SPDX `Zlib`), copyright © 2024 Orson Peters. The optional `tui` feature brings in `foldhash` through Ratatui's dependency graph.
-- **Source verified:** The original [crates.io package](https://static.crates.io/crates/foldhash/foldhash-0.2.0.crate) contains the upstream `LICENSE` and declares `Zlib` in its manifest. The package SHA-256 matches the `Cargo.lock` checksum: `77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb`.
-- **Scope:** `deny.toml` permits Zlib only for `foldhash` at exactly `0.2.0`. Zlib is not on the global allowlist. Review the published package and policy again before changing this version.
-- **Redistribution:** Do not misrepresent the origin; clearly identify modified source versions and preserve the original notice in source distributions. If a distribution includes the crate's source, keep its upstream `LICENSE` intact.
 
 ### Temporary Crossterm 0.29.0 Windows input backport
 
@@ -46,7 +44,7 @@ below match the targets checked by [the dependency audit](../deny.toml):
 If needed, cache the locked packages first with
 `cargo fetch --locked --target <target>`, replacing `<target>` with the value
 above. The inventory writes nothing into the checkout. It compares the
-renderer-free CLI graph with the opt-in CLI/TUI graph, without development-only
+renderer-free CLI graph with the native companion graph, without development-only
 edges. Cargo can resolve these graphs from the same host; this is not a
 cross-compiled build or proof a binary works on the selected target.
 
@@ -61,27 +59,28 @@ cross-compiled build or proof a binary works on the selected target.
     git rev-parse --verify HEAD
     cargo --version
     rustc --version
-    sha256sum Cargo.lock
+    shasum -a 256 Cargo.lock examples/opentui-shell/Cargo.lock
   } > "$report/build-inputs.txt"
 
   inventory() {
     name="$1"
-    shift
-    cargo tree --locked --offline -p rejentt --target "$target" \
+    manifest="$2"
+    shift 2
+    cargo tree --locked --offline --manifest-path "$manifest" --target "$target" \
       --no-default-features --edges normal,build --prefix none \
       --format '{p} | {l}' "$@" > "$report/$name.tree"
     sed 's/ (\*)$//' "$report/$name.tree" | LC_ALL=C sort -u > "$report/$name.txt"
     test -s "$report/$name.txt"
   }
 
-  inventory cli
-  inventory cli-tui --features tui
-  if grep -Eq '^(ratatui|crossterm) v' "$report/cli.txt"; then
+  inventory cli Cargo.toml --features opentui-launcher
+  inventory tui examples/opentui-shell/Cargo.toml --features runtime-host
+  if grep -Eq '^(ratatui|crossterm|opentui) v' "$report/cli.txt"; then
     printf '%s\n' 'Unexpected TUI dependency in the renderer-free CLI inventory.' >&2
     exit 1
   fi
-  grep -E '^ratatui v' "$report/cli-tui.txt"
-  grep -E '^crossterm v' "$report/cli-tui.txt"
+  grep -E '^opentui v' "$report/tui.txt"
+  ! grep -Eq '^ratatui(-[^ ]+)? v' "$report/tui.txt"
 )
 ```
 

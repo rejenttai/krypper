@@ -1,40 +1,55 @@
-# OpenTUI entry point qualification
+# Native OpenTUI bundle
 
-The Rust OpenTUI shell remains separate from the default bundle. The
-`interactive-host` feature exposes the same existing session, model and
-approval adapter without enabling Ratatui. The existing `tui` feature still
-includes that host and the current renderer.
+The terminal companion uses pinned OpenTUI, built separately from the
+renderer-free CLI and App Server. The existing session, provider and approval
+interfaces remain in the Rejentt host. The bundle installs the companion
+under the executable name `rejentt-tui`.
 
-On Linux x86-64 and macOS ARM64, `scripts/check-opentui-shell.sh` pairs a CLI built with
-`--no-default-features --features opentui-launcher` with the matched
-`rejentt-opentui-shell` binary. Run bare `rejentt` from the workspace in an
-interactive terminal. The launcher executes only its installed sibling,
-starts the runtime-backed chat, and errors if that sibling is unavailable;
-it does not search PATH. Explicit commands and noninteractive input still
-go to the CLI. The qualification script smoke-tests the actual extracted candidate with the upstream native notices present. Neither the normal bundle nor the default build is switched.
+## Build a local bundle
 
-Before removing the existing renderer, qualify the installed bundle and
-terminal behavior on the supported platforms. Include existing read-only
-viewers/checkpoint workflows or document their compatible replacement,
-terminal restoration, actual provider and approval flows, and headless CLI
-and App Server regression checks. Do not count a build-only check or an
-isolated terminal run as complete parity.
+Use the native host and a **new** output directory. The build scripts verify
+the pinned native library archive before linking and retain upstream notices.
+These are local builds, not a release.
 
-The candidate also accepts the same read-only event and checkpoint inputs:
+| Host | Debug build |
+| --- | --- |
+| Linux x86-64 or macOS ARM64 | `bash scripts/build-opentui-bundle.sh /path/to/new-output debug` |
+| Windows x64 MSVC | `rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal`, then `./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory C:\path\to\new-output` |
 
-- `rejentt --inspect-checkpoint FILE` prints saved task identity and state
-  without a terminal or a resume.
-- `rejentt --take-terminal --view-events-fd FD` opens a recorded capture;
+Keep the executables and notice files together. Follow the
+[disposable install instructions](local-cli-binary-smoke.md) to test a local
+archive rather than modifying an existing installation.
+
+## Open the terminal
+
+- **Linux and macOS:** Run installed `rejentt` without arguments in an
+  interactive terminal. It launches the installed sibling only, never a
+  different executable from PATH. Use `rejentt-tui --take-terminal` for the
+  offline preview, or `--take-terminal --pick-model` to inspect available
+  model choices without connecting to a provider.
+- **Windows:** Run installed `rejentt-tui.exe --take-terminal` for the offline
+  preview. Native workspace chat, model picker and event viewers are not
+  available. Input uses the existing verified Win32 keyboard decoder; the
+  screen is rendered by OpenTUI.
+
+On Linux and macOS, the companion also supports bounded read-only workflows:
+
+- `rejentt-tui --inspect-checkpoint FILE` prints saved task identity and state
+  without taking over the terminal or resuming execution.
+- `rejentt-tui --take-terminal --view-events-fd FD` opens a recorded capture;
   `--recover-incomplete-tail` is explicit.
-- `rejentt --take-terminal --follow-events-fd FD` follows a caller-owned
-  nonblocking pipe; it supports the separate `--ready-fd FD` handshake.
-  Closing the viewer does not cancel the producer. Press `d` to fold complete
-  diff fences while preserving the original capture.
-- `rejentt --take-terminal --read-local WORKSPACE` reads one explicitly
-  submitted workspace-relative path at a time using the existing bounded
-  local task host. No provider is started and no write is granted.
+- `rejentt-tui --take-terminal --follow-events-fd FD` follows a caller-owned
+  nonblocking pipe and supports the optional `--ready-fd FD` handshake.
+  Closing the viewer does not cancel its producer. Press `d` to fold complete
+  diff fences without altering the original capture.
+- `rejentt-tui --take-terminal --read-local WORKSPACE` reads an explicitly
+  submitted relative path via the existing bounded local host, without a
+  provider or write authorization.
 
-The bounded parser, descriptor checks and checkpoint access remain shared.
-The existing bundle and `rejentt-tui` still work during qualification. This
-covers read-only text, status, scrolling and diff folding; the original
-opt-in bundle still provides its existing preview modes and Windows entry.
+## Keep a headless CLI
+
+An ordinary `cargo build --release --locked` builds the renderer-free CLI.
+Explicit CLI commands also remain available in the bundle; redirected input
+does not start the TUI. Saved checkpoints and per-user settings are not
+owned by the renderer and do not require a migration when switching
+between terminal and headless commands.

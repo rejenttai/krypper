@@ -22,7 +22,7 @@ fn main() {
                         || arg == "--pick-model"
                 }));
         if viewer {
-            if let Err(error) = launch_chat("rejentt-tui", &args, None) {
+            if let Err(error) = launch_chat(&args) {
                 eprintln!("rejentt: {error}");
                 std::process::exit(1);
             }
@@ -53,64 +53,32 @@ fn main() {
     )
 ))]
 fn open_chat() -> io::Result<()> {
-    launch_chat("rejentt-tui", &["--runtime-chat"], None)
+    launch_chat(&["--runtime-chat"])
 }
 
 #[cfg(all(
-    feature = "tui",
-    any(target_os = "linux", target_os = "macos"),
-    not(all(
-        feature = "opentui-launcher",
-        any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
-    ))
-))]
-fn open_chat() -> io::Result<()> {
-    launch_chat(
-        "rejentt-tui",
-        &["--take-terminal", "--chat"],
-        Some(std::env::current_dir()?),
-    )
-}
-
-#[cfg(any(
-    all(feature = "tui", any(target_os = "linux", target_os = "macos")),
-    all(
-        feature = "opentui-launcher",
-        any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64")
-        )
+    feature = "opentui-launcher",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
-fn launch_chat(
-    binary: &str,
-    args: &[impl AsRef<std::ffi::OsStr>],
-    workspace: Option<std::path::PathBuf>,
-) -> io::Result<()> {
+fn launch_chat(args: &[impl AsRef<std::ffi::OsStr>]) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
     let exe = std::env::current_exe()?;
-    let tui = exe.with_file_name(binary);
+    let tui = exe.with_file_name("rejentt-tui");
     // Only the installed sibling is eligible. Never look for a program in
     // PATH or in the workspace, and retain the native process/signal lifecycle.
-    let mut command = Command::new(tui);
-    command.args(args);
-    if let Some(workspace) = workspace {
-        command.arg(workspace);
-    }
-    let error = command.exec();
+    let error = Command::new(tui).args(args).exec();
     Err(io::Error::new(
         error.kind(),
-        format!("could not open interactive chat with the installed {binary}: {error}"),
+        format!("could not open interactive chat with the installed rejentt-tui: {error}"),
     ))
 }
 
 #[cfg(all(
-    not(feature = "tui"),
     any(target_os = "linux", target_os = "macos"),
     not(all(
         feature = "opentui-launcher",

@@ -21,9 +21,14 @@ time = { version = "=0.3.55", features = ["local-offset"], optional = true }
 rejentt = { path = "../..", features = ["interactive-host"], optional = true }
 
 [dev-dependencies]
+serde_json = "1"
 tempfile = "3.27"
 
 # Windows uses the same verified event decoder as the outgoing native TUI.
 # No Ratatui or secondary renderer is linked.
 [target.'cfg(windows)'.dependencies]
 crossterm = { path = "../../vendor/crossterm-0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"], optional = true }
+
+[[example]]
+name = "tui_windows_key_probe"
+required-features = ["runtime-host"]

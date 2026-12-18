@@ -235,9 +235,13 @@ def main():
                         help="native OpenTUI notice directory from the pinned build")
     parser.add_argument("--windows-opentui-preview", action="store_true",
                         help="run installed OpenTUI preview in native ConPTY")
+    parser.add_argument("--windows-keyboard-probe", type=Path,
+                        help="run the verified Win32 input decoder regression in ConPTY")
     args = parser.parse_args()
     if args.windows_opentui_preview and (os.name != "nt" or not args.opentui_notices):
         parser.error("--windows-opentui-preview requires Windows and native notices")
+    if args.windows_keyboard_probe and not args.windows_opentui_preview:
+        parser.error("--windows-keyboard-probe requires --windows-opentui-preview")
     if args.opentui_notices and sys.platform not in ("darwin", "win32"):
         parser.error("--opentui-notices requires macOS or Windows")
     if args.native_pty and sys.platform not in ("linux", "darwin"):
@@ -350,11 +354,11 @@ def main():
                 )
                 if result.returncode == 0 or result.stdout or "Unsupported" not in result.stderr:
                     raise RuntimeError(f"installed Windows companion did not deny {option[0]}")
-            subprocess.run(
-                [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
-                 "--opentui-preview"],
-                cwd=work, check=True, timeout=150,
-            )
+            command = [sys.executable, str(ROOT / "scripts/smoke-tui-conpty.py"), str(tui),
+                       "--opentui-preview"]
+            if args.windows_keyboard_probe:
+                command.extend(("--keyboard-probe", str(args.windows_keyboard_probe.resolve(strict=True))))
+            subprocess.run(command, cwd=work, check=True, timeout=150)
         if args.native_pty:
             if args.opentui_notices:
                 subprocess.run(

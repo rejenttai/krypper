@@ -60,7 +60,10 @@ try {
     }
     $release = @()
     if ($Profile -eq 'release') { $release = @('--release') }
-    else { Invoke-Cargo test --locked --target $target --manifest-path $shell --features runtime-host }
+    else {
+        Invoke-Cargo test --locked --target $target --manifest-path $shell --features runtime-host
+        Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host --example tui_windows_key_probe
+    }
 
     Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host @release
     Invoke-Cargo build --locked --target $target --manifest-path $cli --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner @release

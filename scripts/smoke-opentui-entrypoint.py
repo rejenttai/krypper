@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise bare rejentt in a disposable native Unix PTY without a provider."""
+"""Exercise installed rejentt in a disposable native Unix PTY."""
 from contextlib import contextmanager
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -13,6 +14,8 @@ import sys
 import tempfile
 import termios
 import time
+
+from tui_loopback_fixture import OllamaFixture
 
 
 def read_until(fd, data, marker, timeout=12):
@@ -35,11 +38,20 @@ def read_until(fd, data, marker, timeout=12):
 
 @contextmanager
 def native_terminal(binary, args, workspace, env, inherited=()):
-    child, fd = pty.fork()
+    fd, slave = pty.openpty()
+    original_mode = termios.tcgetattr(slave)
+    termios.tcsetwinsize(slave, (44, 140))
+    child = os.fork()
     if child == 0:
         try:
+            os.close(fd)
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            for stdio in (0, 1, 2):
+                os.dup2(slave, stdio)
+            if slave > 2:
+                os.close(slave)
             os.chdir(workspace)
-            termios.tcsetwinsize(0, (44, 140))
             for descriptor in inherited:
                 os.set_inheritable(descriptor, True)
             os.execve(binary, [binary, *args], env)
@@ -53,6 +65,7 @@ def native_terminal(binary, args, workspace, env, inherited=()):
             if pid:
                 child = None
                 assert os.waitstatus_to_exitcode(status) == 0
+                assert termios.tcgetattr(slave) == original_mode, "OpenTUI did not restore terminal mode"
                 return
             time.sleep(0.05)
         raise AssertionError("OpenTUI did not exit")
@@ -63,6 +76,7 @@ def native_terminal(binary, args, workspace, env, inherited=()):
             except ProcessLookupError:
                 pass
             os.waitpid(child, 0)
+        os.close(slave)
         os.close(fd)
 
 
@@ -160,6 +174,70 @@ def smoke_companion(binary, workspace, env):
     print("PASS: standalone OpenTUI preview, model picker, and explicit workspace chat")
 
 
+def smoke_model_composer(binary, workspace, env):
+    # Bind the built-in loopback address before running the normal CLI.
+    # If occupied, fail without contacting the process already on that port.
+    # The child retains the bound descriptor even if this driver dies.
+    workspace = Path(workspace)
+    config = workspace / "model-config.toml"
+    settings = 'provider = "ollama"\nmodel = "fixture-model"\n'
+    config.write_text(settings, encoding="utf-8")
+    env = dict(env, REJENTT_CONFIG=str(config))
+    document = workspace / "model-input.txt"
+    document.write_bytes(b"disposable read fixture")
+    original_files = set(workspace.iterdir())
+    denied_name = "model-should-not-write.txt"
+    complete = ("complete_task", {"result": "Native model fixture succeeded"})
+    read = ("read_file", {"path": document.name})
+    write = ("create_file", {"path": denied_name, "contents": "must not be written"})
+    for case, replies in (
+        ("read", [read, complete]),
+        ("denied", [write, read, complete]),
+        ("cancelled", [read, read, complete]),
+    ):
+        with OllamaFixture(replies, port=11434) as provider:
+            with native_terminal(binary, [], str(workspace), env, (provider.fileno(),)) as fd:
+                data = bytearray()
+                read_until(fd, data, b"fixture-model")
+
+                def draft_and_submit(first, second):
+                    provider.literal_goal = first + "\n" + second
+                    data.clear()
+                    # Shift+Enter inserts the newline; backspace fixes the typo.
+                    os.write(fd, first.encode() + b"\x1b[13;2u" + second[:-1].encode()
+                             + b"X\x7f" + second[-1:].encode())
+                    read_until(fd, data, second.encode())
+                    assert not select.select([provider.socket], [], [], 0.15)[0], \
+                        "editing contacted the provider"
+                    data.clear()
+                    os.write(fd, b"\r")
+                    assert select.select([provider.socket], [], [], 5)[0], \
+                        "submission did not contact the configured fixture"
+
+                draft_and_submit("fixture alpha", "fixture beta")
+                if case == "cancelled":
+                    def cancel_provider_request():
+                        os.write(fd, b"\x1b")
+                        read_until(fd, data, b"Cancelling", timeout=3)
+
+                    provider.cancel_before_reply = cancel_provider_request
+                provider.step(1)
+                if case != "read":
+                    read_until(fd, data, b"Cancelled" if case == "cancelled" else b"Task result unavailable")
+                    assert set(workspace.iterdir()) == original_files
+                    assert not select.select([provider.socket], [], [], 0.15)[0]
+                    draft_and_submit("fixture followup", "fixture fresh")
+                    provider.step(2)
+                provider.step(2 if case == "read" else 3)
+                read_until(fd, data, complete[1]["result"].encode())
+                assert config.read_text(encoding="utf-8") == settings
+                assert document.read_bytes() == b"disposable read fixture"
+                assert set(workspace.iterdir()) == original_files
+                os.write(fd, b"\x03")
+                read_until(fd, data, b"\x1b[?1049l")
+    print("PASS: native OpenTUI multiline model submission, workspace write denial, cancellation and fresh submission")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
@@ -186,6 +264,7 @@ def main():
         smoke_viewers(binary, workspace, env)
         smoke_local_read(binary, workspace, env)
         smoke_companion(binary, workspace, env)
+        smoke_model_composer(binary, workspace, env)
     print("PASS: bare rejentt opened OpenTUI, echoed a draft, and restored the terminal")
 
 

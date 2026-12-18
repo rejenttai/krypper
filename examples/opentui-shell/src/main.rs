@@ -548,15 +548,20 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
                 "Rejentt TUI (OpenTUI)\n\n",
                 "  rejentt-tui --help\n",
                 "  rejentt-tui --version\n",
-                "  rejentt-tui --take-terminal\n",
+                "  rejentt-tui --take-terminal"
+            ));
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            println!(concat!(
                 "  rejentt-tui --take-terminal --chat WORKSPACE\n",
                 "  rejentt-tui --take-terminal --pick-model\n",
                 "  rejentt-tui --take-terminal --read-local WORKSPACE\n",
                 "  rejentt-tui --take-terminal --view-events-fd FD [--recover-incomplete-tail]\n",
                 "  rejentt-tui --take-terminal --follow-events-fd FD [--ready-fd FD]\n",
                 "  rejentt-tui --inspect-checkpoint FILE\n\n",
-                "Without a mode, --take-terminal opens a scripted preview without a model."
+                "Set REJENTT_TUI_REDUCED_MOTION=1 to hide the local working dot ",
+                "while keeping the task status visible."
             ));
+            println!("Without a mode, --take-terminal opens a scripted preview that does not connect a model.");
             return Ok(());
         }
     }
@@ -566,9 +571,25 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             rejentt::cli::write_saved_task_inspection(
                 std::path::Path::new(path),
                 &mut io::stdout().lock(),
-            )?;
+            )
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::InvalidData => {
+                    io::Error::new(error.kind(), "invalid saved task checkpoint")
+                }
+                _ => error,
+            })?;
             return Ok(());
         }
+    }
+    #[cfg(feature = "runtime-host")]
+    if args.first().is_some_and(|arg| arg == "--take-terminal")
+        && args.get(1).is_some_and(|arg| arg == "--inspect-checkpoint")
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "checkpoint inspection does not take over a standalone terminal; run rejentt-tui --inspect-checkpoint FILE",
+        )
+        .into());
     }
     #[cfg(all(feature = "runtime-host", windows))]
     match args.as_slice() {
@@ -589,12 +610,23 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             )
             .into());
         }
-        [flag, mode, _]
-            if flag == "--take-terminal" && (mode == "--chat" || mode == "--read-local") =>
-        {
+        [flag, mode, ..] if flag == "--take-terminal" => {
+            let reason = if mode == "--read-local" {
+                "local read is available only on Linux and macOS"
+            } else if mode == "--view-events-fd" {
+                "event capture view is available only on Linux and macOS"
+            } else if mode == "--follow-events-fd" {
+                "live event view is available only on Linux and macOS"
+            } else if mode == "--chat" || mode == "--pick-model" {
+                "interactive workspace operations are unavailable on this platform"
+            } else {
+                "unknown TUI option; see rejentt-tui --help"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "interactive workspace operations are unavailable on this platform",
+                format!(
+                    "{reason}; use rejentt-tui --take-terminal in a standalone terminal for a scripted preview (no model or workspace access)"
+                ),
             )
             .into());
         }
@@ -603,7 +635,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "OpenTUI shell requires an interactive terminal",
+            "OpenTUI shell requires an interactive terminal; run rejentt-tui --take-terminal in a standalone terminal or see rejentt-tui --help",
         )
         .into());
     }
