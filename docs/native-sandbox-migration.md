@@ -98,6 +98,10 @@ have therefore not been established.
 - No Rejentt implementation, test, build, or native cross-platform comparison
   was run for this source-review change. Existing CI success at the previous
   PR head is not evidence for a new implementation or for macOS qualification.
+- `docs/real-sandbox-fixtures.md` states that required CI does not provision
+  Bubblewrap, a delegated cgroup v2 subtree or a user systemd manager. The
+  manual `full_platforms` Verify workflow does not opt into those ignored host
+  fixtures, so its platform jobs cannot substitute for real confinement tests.
 
 The migration remains incomplete. The next implementation must adapt actual
 source into the existing dispatcher, preserve Rejentt's authority and execution
