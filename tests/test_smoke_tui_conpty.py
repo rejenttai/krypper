@@ -11,7 +11,7 @@ SPEC.loader.exec_module(SMOKE)
 
 class ConptySmokeHarness(TestCase):
     def test_markers_can_span_chunks_without_reusing_previous_output(self):
-        output = SMOKE.Output()
+        output = SMOKE.Output(80, 24)
         output.chunks.put_nowait(b"noise pre")
         output.chunks.put_nowait(b"view and cancelled")
         output.expect(b"preview")
@@ -20,7 +20,7 @@ class ConptySmokeHarness(TestCase):
             output.expect(b"cancelled", timeout=0)
 
     def test_closed_pipe_cannot_be_counted_as_a_match(self):
-        output = SMOKE.Output()
+        output = SMOKE.Output(80, 24)
         output.chunks.put_nowait(b"not ready")
         output.chunks.put_nowait(None)
         with self.assertRaisesRegex(AssertionError, "closed before"):
@@ -40,17 +40,17 @@ class ConptySmokeHarness(TestCase):
                 call.write(b"\r"),
                 call.output.expect(b"scripted"),
                 call.write(b"\x03"),
-                call.output.expect(b"cancelled"),
+                call.output.expect(b"cancelled", status=True),
                 call.resize(100, 30),
                 call.write(b"another fixture\r"),
-                call.output.expect(b"succeeded"),
+                call.output.expect(b"succeeded", status=True),
                 call.write(b"\x1b"),
                 call.wait(5000),
             ],
         )
 
     def test_draft_accepts_only_visibility_toggles_between_adjacent_bytes(self):
-        output = SMOKE.Output()
+        output = SMOKE.Output(80, 24)
         output.chunks.put_nowait(b"\x1b[8;3Hfirs\x1b[?")
         output.chunks.put_nowait(b"25htdraft\x1b[?25l")
         output.expect(b"firstdraft", allow_cursor_visibility=True)
@@ -96,8 +96,8 @@ class ConptySmokeHarness(TestCase):
             [
                 call.output.expect(b"preview"),
                 call.write(b"compact success\r"),
-                call.output.expect(b"running"),
-                call.output.expect(b"succeeded"),
+                call.output.expect(b"running", status=True),
+                call.output.expect(b"succeeded", status=True),
                 call.write(b"firstdraft"),
                 call.output.expect(b"firstdraft", allow_cursor_visibility=True),
                 call.write(b"\x0f"),
@@ -107,16 +107,26 @@ class ConptySmokeHarness(TestCase):
                 call.write(b"\x1b[A"),
                 call.output.expect(b"first", allow_cursor_visibility=True),
                 call.write(b"\r"),
-                call.output.expect(b"running"),
+                call.output.expect(b"running", status=True),
                 call.write(b"\x03"),
-                call.output.expect(b"cancelled"),
+                call.output.expect(b"cancelled", status=True),
                 call.write(b"\x1b"),
                 call.wait(5000),
             ],
         )
 
+    def test_opentui_compact_session_proves_up_moved_to_the_first_draft_line(self):
+        console = Mock()
+        console.wait.return_value = 0
+        SMOKE.exercise_compact(console, verify_draft_cells=True)
+        first = console.mock_calls.index(call.write(b"\x1b[A"))
+        self.assertEqual(console.mock_calls[first + 1:first + 3], [
+            call.write(b"\x1b[Hproof"),
+            call.output.expect(b"prooffirstdraft", status=True),
+        ])
+
     def test_compact_revisit_matches_unique_prefix_in_observed_cell_patch(self):
-        output = SMOKE.Output()
+        output = SMOKE.Output(80, 24)
         output.chunks.put_nowait(b"firstdraftlines)seconddraft")
         output.expect(b"firstdraft", allow_cursor_visibility=True)
         output.expect(b"lines)", allow_cursor_visibility=True)
@@ -160,7 +170,7 @@ class ConptySmokeHarness(TestCase):
             (b"preview JQ AJQ X BAXJQ K CBAXJQK", "CBKAXJQ", 2),
         ):
             with self.subTest(painted=painted):
-                output = SMOKE.Output()
+                output = SMOKE.Output(80, 24)
                 output.chunks.put_nowait(painted)
                 output.chunks.put_nowait(None)
                 console = Mock(output=output)

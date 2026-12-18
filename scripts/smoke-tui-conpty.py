@@ -301,7 +301,7 @@ def exercise(c):
     exit_with_escape(c)
 
 
-def exercise_compact(c):
+def exercise_compact(c, *, verify_draft_cells=False):
     # Start small instead of relying on when Windows delivers a resize event.
     # These markers must come from this console, not the earlier wide session.
     c.output.expect(b"preview")
@@ -318,9 +318,14 @@ def exercise_compact(c):
     c.write(b"seconddraft")
     c.output.expect(b"seconddraft", allow_cursor_visibility=True)
     c.write(b"\x1b[A")
-    # The fresh prefix uniquely identifies line one. ConPTY writes changed
-    # cells only, so the suffix may already be present and not sent again.
-    c.output.expect(b"first", allow_cursor_visibility=True)
+    if verify_draft_cells:
+        # OpenTUI may leave both lines visible, so Up can be cursor-only.
+        # A new prefix must be inserted in line one, not line two.
+        c.write(b"\x1b[Hproof")
+        c.output.expect(b"prooffirstdraft", status=True)
+    else:
+        # The single-line compatibility preview scrolls back to line one.
+        c.output.expect(b"first", allow_cursor_visibility=True)
     c.write(b"\r")
     c.output.expect(b"running", status=True)
     c.write(b"\x03")
@@ -678,7 +683,8 @@ def main():
     native = {"opentui_preview": args.opentui_preview}
     run(binary, **native)
     print("Windows ConPTY: streaming, Ctrl+C cancellation, resize, and Escape exit verified")
-    run(binary, exercise_compact, cols=32, rows=9, no_echo=True, **native)
+    run(binary, lambda c: exercise_compact(c, verify_draft_cells=args.opentui_preview),
+        cols=32, rows=9, no_echo=True, **native)
     print("Windows ConPTY 32x9: ready, running, succeeded, cancelled and Escape exit verified")
     print("Windows ConPTY 32x9: multiline draft stays editable before submission")
     print("Windows ConPTY: original default and echo-disabled input modes restored exactly")
