@@ -99,6 +99,7 @@ where
             use_config,
             workspace_reads_only: false,
             pinned_session: None,
+            retained_chat: None,
             pinned_setup_source: None,
             bind_cancellation: None,
             on_answer: None,
@@ -145,10 +146,27 @@ pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
     })
 }
 
+type OnChatAdmission<'a> = dyn Fn(&super::ChatSession, &ModelDecisionSource) + 'a;
+pub(super) struct RetainedChat<'a> {
+    pub(super) chat: &'a mut super::ChatSession,
+    pub(super) route: &'a crate::frontend::session_model::SessionModelRoute,
+    pub(super) cancelled: &'a dyn Fn() -> bool,
+    pub(super) report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
+    pub(super) on_admission: &'a OnChatAdmission<'a>,
+}
+
+struct PendingChatContext<'a> {
+    context: super::chat_context::ChatContext,
+    path: std::path::PathBuf,
+    cancelled: &'a dyn Fn() -> bool,
+    report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
+}
+
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
     pinned_session: Option<TaskSession>,
+    retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
     bind_cancellation: Option<&'a BindCancellation<'a>>,
     on_answer: Option<&'a DeliverAnswer<'a>>,
@@ -173,6 +191,7 @@ pub(super) fn run_pinned_setup_probe(
             use_config: false,
             workspace_reads_only: true,
             pinned_session: None,
+            retained_chat: None,
             pinned_setup_source: Some(source),
             bind_cancellation: None,
             on_answer: None,
@@ -183,7 +202,6 @@ pub(super) fn run_pinned_setup_probe(
     )
 }
 
-#[cfg(feature = "tui")]
 pub(super) fn run_pinned_local_task(
     arguments: &[OsString],
     input: &mut dyn Read,
@@ -202,6 +220,7 @@ pub(super) fn run_pinned_local_task(
             use_config: false,
             workspace_reads_only,
             pinned_session: Some(session),
+            retained_chat: None,
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),
             on_answer: None,
@@ -238,11 +257,40 @@ pub(super) fn run_pinned_frontend_task(
             use_config: true,
             workspace_reads_only: true,
             pinned_session: Some(session),
+            retained_chat: None,
             pinned_setup_source: frontend.profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage: frontend.usage,
             frontend_answers: frontend.answers,
+        },
+        |_| Ok(None),
+    )
+}
+
+pub(super) fn run_pinned_frontend_task_in_chat(
+    arguments: &[OsString],
+    output: &mut dyn Write,
+    retained: RetainedChat<'_>,
+    bind_cancellation: &BindCancellation<'_>,
+    on_answer: &DeliverAnswer<'_>,
+) -> io::Result<i32> {
+    runner::run_task_impl(
+        arguments,
+        &mut io::empty(),
+        output,
+        &mut io::sink(),
+        OLLAMA_ADDRESS,
+        TaskHost {
+            use_config: true,
+            workspace_reads_only: true,
+            pinned_session: None,
+            retained_chat: Some(retained),
+            pinned_setup_source: None,
+            bind_cancellation: Some(bind_cancellation),
+            on_answer: Some(on_answer),
+            frontend_usage: true,
+            frontend_answers: false,
         },
         |_| Ok(None),
     )

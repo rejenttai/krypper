@@ -97,6 +97,36 @@ pub struct OllamaDecisionSource {
 }
 
 impl OllamaDecisionSource {
+    pub(super) fn chat_connection_tag(&self, thread: uuid::Uuid) -> ring::hmac::Tag {
+        let address = self.address.to_string();
+        super::providers::chat_connection_tag(
+            b"ollama",
+            thread,
+            self.profile_endpoint.as_deref().unwrap_or(&address),
+            &[],
+        )
+    }
+
+    pub(super) fn prepare_metadata_request(
+        &self,
+        prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        use super::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Ollama, &self.model, prompt, kind)?;
+        let agent = self.agent.clone();
+        let address = self.address;
+        let endpoint = self.profile_endpoint.clone();
+        Ok(Box::new(move || {
+            let response = match endpoint.as_deref() {
+                Some(endpoint) => post_chat_at_endpoint(&agent, endpoint, &body)?,
+                None => post_chat(&agent, address, &body)?,
+            };
+            parse(Protocol::Ollama, &response, kind)
+        }))
+    }
+
     /// Creates an opt-in decision source for a locally served Ollama model.
     ///
     /// Model names are validated before requests are sent, and each returned tool call and its

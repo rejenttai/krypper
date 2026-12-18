@@ -1,0 +1,763 @@
+//! Own one actual Core TaskSession for the lifetime of a local chat.
+//!
+//! Checkpoints use the existing validated lifecycle codec and private-file
+//! primitives. This is not a model context store or a second task executor.
+
+use super::settings::{
+    ensure_private_permissions_with_source, open_private_file, persist_private_file,
+    persist_private_file_with, user_settings_paths, CredentialFileLock,
+};
+use crate::task_lifecycle::{TaskSession, TaskState, TurnState};
+use std::io::{self, BufReader, Read};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+use uuid::Uuid;
+
+const NEW_CHAT: &str = "New chat";
+const MAX_TITLE_CHARS: usize = 80;
+
+/// Read-only metadata from a validated, saved thread in the selected workspace.
+pub struct ChatSessionSummary {
+    pub thread_id: Uuid,
+    pub title: String,
+    pub updated_at: Option<SystemTime>,
+}
+
+pub struct ChatSessionList {
+    pub sessions: Vec<ChatSessionSummary>,
+    /// Invalid, unreadable or mismatched snapshots are not selectable.
+    pub skipped: usize,
+}
+
+pub struct ChatSession {
+    session: TaskSession,
+    path: PathBuf,
+    // One writer for the entire open/resume lifetime; never share a live chat
+    // across independent host processes.
+    _lock: CredentialFileLock,
+}
+
+impl ChatSession {
+    /// Create and save an empty chat with a stable thread identity.
+    pub fn new(workspace: &Path) -> io::Result<Self> {
+        Self::create_at(workspace, &session_directory()?)
+    }
+
+    /// Reopen a saved chat only in its original validated workspace.
+    /// No saved action or permission grant is executed or restored here.
+    pub fn resume(id: Uuid, workspace: &Path) -> io::Result<Self> {
+        Self::resume_at(id, workspace, &session_directory()?)
+    }
+
+    /// List saved threads in the selected workspace without taking writer locks.
+    /// Entries are snapshots, not proof that a thread can be opened right now.
+    pub fn list(workspace: &Path) -> io::Result<ChatSessionList> {
+        Self::list_at(workspace, &session_directory()?)
+    }
+
+    /// The public chat identifier is the existing Core session ID, not a task ID.
+    /// Internal execution tasks keep their own lifecycle identities.
+    pub fn thread_id(&self) -> Uuid {
+        self.session.id()
+    }
+
+    /// A saved model-generated title, or the first-message fallback.
+    pub fn title(&self) -> String {
+        saved_title(&self.path)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| session_title(&self.session))
+    }
+
+    /// Save a manual title. A pending generated result cannot overwrite it.
+    pub fn rename(&mut self, title: &str) -> io::Result<()> {
+        let title = title.trim();
+        validate_title(title)?;
+        persist_private_file(
+            &self.path.with_extension("title"),
+            title.as_bytes(),
+            "thread title",
+        )
+        .map_err(io::Error::other)
+    }
+
+    /// Apply only a result belonging to this exact thread and first task.
+    /// A completed title is never overwritten by a late duplicate.
+    pub fn apply_generated_title(
+        &mut self,
+        result: super::GeneratedThreadTitle,
+    ) -> io::Result<bool> {
+        if result.thread_id != self.thread_id()
+            || self.session.list_tasks()[0].id() != result.first_task_id
+            || saved_title(&self.path)?.is_some()
+        {
+            return Ok(false);
+        }
+        self.rename(&result.title)?;
+        Ok(true)
+    }
+
+    pub(super) fn compaction_path(&self) -> PathBuf {
+        self.path.with_extension("summary")
+    }
+
+    pub(super) fn has_first_submission(&self) -> bool {
+        self.session.list_tasks()[0].state() != TaskState::Pending
+    }
+
+    pub fn session(&self) -> &TaskSession {
+        &self.session
+    }
+
+    /// Save quiescent lifecycle state atomically. The private file is
+    /// record-bounded rather than limited to a single transport checkpoint.
+    pub fn save(&self) -> io::Result<()> {
+        persist_private_file_with(&self.path, "chat session", |file| {
+            self.session.export_chat_checkpoint(file)
+        })
+        .map_err(io::Error::other)
+    }
+
+    pub(super) fn session_mut(&mut self) -> &mut TaskSession {
+        &mut self.session
+    }
+
+    /// Admit one submission through the existing task runner. A task that
+    /// failed before reaching a terminal state requires explicit recovery.
+    pub(super) fn begin_submission(&mut self, goal: &str) -> io::Result<(Uuid, Uuid)> {
+        if goal.trim().is_empty()
+            || goal.len() > 4096
+            || goal.chars().any(|ch| {
+                (ch.is_control() && !matches!(ch, '\n' | '\t'))
+                    || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a bounded chat message",
+            ));
+        }
+        let initial = self.session.list_tasks().len() == 1
+            && self.session.list_tasks()[0].state() == TaskState::Pending;
+        if !initial
+            && self
+                .session
+                .list_tasks()
+                .iter()
+                .any(|task| matches!(task.state(), TaskState::Pending | TaskState::Running))
+        {
+            return Err(io::Error::other(
+                "chat has unfinished work; recover it before a new submission",
+            ));
+        }
+        let task_id = if initial {
+            self.session.list_tasks()[0].id()
+        } else {
+            self.session.create_task(goal).id()
+        };
+        let task = self
+            .session
+            .get_task_mut(task_id)
+            .ok_or_else(|| io::Error::other("chat task disappeared"))?;
+        if initial && !task.set_pending_description(goal.to_owned()) {
+            return Err(io::Error::other("initial chat task cannot be named"));
+        }
+        task.transition(TaskState::Running)
+            .map_err(io::Error::other)?;
+        let turn_id = task.create_turn().map_err(io::Error::other)?;
+        task.transition_turn(turn_id, TurnState::Running)
+            .map_err(io::Error::other)?;
+        Ok((task_id, turn_id))
+    }
+
+    // The read-only retained runner is synchronous. Recover only the task
+    // admitted by that invocation, not earlier unfinished work. Keep any
+    // recorded terminal outcomes and activity; never retry an action.
+    pub(super) fn finalize_failed_submission(
+        &mut self,
+        previous_count: usize,
+        first_submission: bool,
+    ) -> io::Result<()> {
+        let tasks = self.session.list_tasks();
+        let newly_admitted = tasks.len() == previous_count.saturating_add(1)
+            || (first_submission
+                && tasks.len() == previous_count
+                && tasks.len() == 1
+                && tasks[0].state() != TaskState::Pending);
+        if !newly_admitted {
+            return Ok(());
+        }
+        let task = tasks
+            .last()
+            .ok_or_else(|| io::Error::other("missing chat task"))?;
+        let task_id = task.id();
+        let active_turns: Vec<_> = task
+            .turns()
+            .iter()
+            .filter(|turn| matches!(turn.state(), TurnState::Pending | TurnState::Running))
+            .map(|turn| (turn.id(), turn.state()))
+            .collect();
+        let task = self
+            .session
+            .get_task_mut(task_id)
+            .ok_or_else(|| io::Error::other("missing chat task"))?;
+        if task.state() == TaskState::Pending {
+            task.cancel().map_err(io::Error::other)?;
+        } else if task.state() == TaskState::Running {
+            for (turn_id, state) in active_turns {
+                if state == TurnState::Running {
+                    task.complete_turn(
+                        turn_id,
+                        crate::task_lifecycle::TurnOutcome::Failure {
+                            detail: "Chat host stopped before turn completion".into(),
+                        },
+                    )
+                    .map_err(io::Error::other)?;
+                } else {
+                    task.transition_turn(turn_id, TurnState::Cancelled)
+                        .map_err(io::Error::other)?;
+                }
+            }
+            task.transition(TaskState::Failed)
+                .map_err(io::Error::other)?;
+        }
+        self.save()
+    }
+
+    fn create_at(workspace: &Path, directory: &Path) -> io::Result<Self> {
+        let mut session = TaskSession::new_in_workspace(workspace).map_err(io::Error::other)?;
+        session.create_task(NEW_CHAT);
+        let path = session_path(directory, session.id());
+        let lock = acquire_lock(&path, session.id())?;
+        match std::fs::symlink_metadata(&path) {
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => {}
+            Err(cause) => return Err(cause),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "chat session already exists",
+                ));
+            }
+        }
+        let chat = Self {
+            session,
+            path,
+            _lock: lock,
+        };
+        chat.save()?;
+        Ok(chat)
+    }
+
+    fn resume_at(id: Uuid, workspace: &Path, directory: &Path) -> io::Result<Self> {
+        let path = session_path(directory, id);
+        let lock = acquire_lock(&path, id)?;
+        let (session, _) = read_saved_session(&path, id, workspace)?;
+        Ok(Self {
+            session,
+            path,
+            _lock: lock,
+        })
+    }
+    pub(super) fn verify_connection(
+        &self,
+        source: &crate::brain::ModelDecisionSource,
+    ) -> io::Result<()> {
+        let tag = source
+            .chat_connection(self.thread_id())
+            .ok_or_else(connection_refused)?;
+        let path = self.path.with_extension("connection");
+        if !self.has_first_submission() {
+            // No historical text exists yet. A refused first admission can
+            // leave a binding, but a later initial attempt may replace it.
+            return persist_private_file(&path, tag.as_ref(), "chat connection")
+                .map_err(io::Error::other);
+        }
+        let file = open_private_file(&path).map_err(|_| connection_refused())?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(connection_refused());
+        }
+        ensure_private_permissions_with_source(&path, &metadata, "chat connection")
+            .map_err(io::Error::other)?;
+        let mut saved = Vec::new();
+        file.take(33).read_to_end(&mut saved)?;
+        if saved != tag.as_ref() {
+            return Err(connection_refused());
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_unadmitted(
+        &mut self,
+        previous_count: usize,
+        first_submission: bool,
+    ) -> io::Result<()> {
+        self.session
+            .rollback_unadmitted_chat(previous_count, first_submission, NEW_CHAT)
+            .map_err(io::Error::other)
+    }
+
+    fn list_at(workspace: &Path, directory: &Path) -> io::Result<ChatSessionList> {
+        let mut result = ChatSessionList {
+            sessions: Vec::new(),
+            skipped: 0,
+        };
+        let entries = match std::fs::read_dir(directory) {
+            Ok(entries) => entries,
+            Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(result),
+            Err(cause) => return Err(cause),
+        };
+        for entry in entries {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                continue;
+            }
+            let Some(id) = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .and_then(|name| Uuid::parse_str(name).ok())
+            else {
+                result.skipped += 1;
+                continue;
+            };
+            match read_saved_session(&path, id, workspace) {
+                Ok((session, updated_at)) => result.sessions.push(ChatSessionSummary {
+                    thread_id: id,
+                    title: saved_title(&path)
+                        .ok()
+                        .flatten()
+                        .unwrap_or_else(|| session_title(&session)),
+                    updated_at,
+                }),
+                Err(_) => result.skipped += 1,
+            }
+        }
+        result.sessions.sort_by(|left, right| {
+            right
+                .updated_at
+                .cmp(&left.updated_at)
+                .then_with(|| left.thread_id.cmp(&right.thread_id))
+        });
+        Ok(result)
+    }
+}
+
+fn read_saved_session(
+    path: &Path,
+    id: Uuid,
+    workspace: &Path,
+) -> io::Result<(TaskSession, Option<SystemTime>)> {
+    let file = open_private_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "expected a regular chat checkpoint",
+        ));
+    }
+    ensure_private_permissions_with_source(path, &metadata, "chat session")
+        .map_err(io::Error::other)?;
+    let session = TaskSession::restore_chat_checkpoint(BufReader::new(file), workspace)?;
+    if session.id() != id || session.list_tasks().is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "chat checkpoint identity does not match",
+        ));
+    }
+    Ok((session, metadata.modified().ok()))
+}
+
+fn connection_refused() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "chat history cannot be sent to this connection; select its original connection or start a new thread",
+    )
+}
+
+fn saved_title(path: &Path) -> io::Result<Option<String>> {
+    let path = path.with_extension("title");
+    let file = match open_private_file(&path) {
+        Ok(file) => file,
+        Err(cause) if cause.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(cause) => return Err(cause),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("invalid thread title file"));
+    }
+    ensure_private_permissions_with_source(&path, &metadata, "thread title")
+        .map_err(io::Error::other)?;
+    let mut title = String::new();
+    file.take(1025).read_to_string(&mut title)?;
+    validate_title(&title)?;
+    Ok(Some(title))
+}
+
+fn validate_title(title: &str) -> io::Result<()> {
+    if title.trim().is_empty()
+        || title.chars().count() > 36
+        || title.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+    {
+        return Err(io::Error::other("invalid thread title"));
+    }
+    Ok(())
+}
+
+fn session_title(session: &TaskSession) -> String {
+    title_from_first_message(session.list_tasks()[0].description())
+}
+
+fn session_directory() -> io::Result<PathBuf> {
+    user_settings_paths()
+        .map(|paths| paths.model.with_file_name("sessions"))
+        .ok_or_else(|| io::Error::other("user session directory is unavailable"))
+}
+
+fn session_path(directory: &Path, id: Uuid) -> PathBuf {
+    directory.join(format!("{id}.json"))
+}
+
+fn acquire_lock(path: &Path, id: Uuid) -> io::Result<CredentialFileLock> {
+    CredentialFileLock::try_acquire_named(path, &format!("{id}.lock"), "chat session lock")
+        .map_err(io::Error::other)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::WouldBlock, "chat is already open"))
+}
+
+fn title_from_first_message(message: &str) -> String {
+    let normalized = message
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or(NEW_CHAT)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = normalized.chars().filter(|ch| {
+        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    });
+    let mut title: String = chars.by_ref().take(MAX_TITLE_CHARS).collect();
+    if chars.next().is_some() {
+        title.push('…');
+    }
+    if title.is_empty() {
+        NEW_CHAT.to_owned()
+    } else {
+        title
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod tests {
+    use super::*;
+    use crate::task_lifecycle::TurnOutcome;
+    use crate::task_lifecycle::MAX_TASK_SESSION_CHECKPOINT_BYTES;
+    use crate::test_support::TempDir;
+
+    fn finish(chat: &mut ChatSession, task_id: Uuid, turn_id: Uuid) {
+        chat.session_mut()
+            .complete_turn(
+                task_id,
+                turn_id,
+                TurnOutcome::Success {
+                    result: "fixture reply".into(),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+    }
+
+    #[test]
+    fn new_chat_has_real_ids_and_resume_preserves_identity_and_first_title() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        assert_eq!(id, chat.session().id());
+        let first_task = chat.session().list_tasks()[0].id();
+        assert_eq!(chat.title(), NEW_CHAT);
+        let (first, first_turn) = chat.begin_submission("Fix parser\nMore details").unwrap();
+        assert_eq!(first, first_task);
+        assert_ne!(first, id);
+        assert_eq!(chat.title(), "Fix parser");
+        assert!(chat.begin_submission("not concurrent").is_err());
+        assert!(chat.save().is_err());
+        finish(&mut chat, first, first_turn);
+        chat.save().unwrap();
+        assert!(ChatSession::resume_at(id, workspace.path(), &directory).is_err());
+        drop(chat);
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.thread_id(), id);
+        assert_eq!(chat.session().list_tasks()[0].id(), first_task);
+        assert_eq!(chat.title(), "Fix parser");
+        let (second, second_turn) = chat.begin_submission("Follow up").unwrap();
+        assert_ne!(second, first);
+        assert_ne!(second_turn, first_turn);
+        assert_eq!(chat.thread_id(), id);
+        assert_eq!(chat.title(), "Fix parser");
+        finish(&mut chat, second, second_turn);
+        chat.save().unwrap();
+        drop(chat);
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks().len(), 2);
+        let other = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        assert_ne!(other.thread_id(), id);
+        assert_ne!(other.session().list_tasks()[0].id(), first_task);
+        assert_eq!(other.title(), NEW_CHAT);
+        let listed = ChatSession::list_at(workspace.path(), &directory).unwrap();
+        assert_eq!(listed.sessions.len(), 2);
+        assert_eq!(listed.skipped, 0);
+        assert!(listed
+            .sessions
+            .iter()
+            .any(|entry| { entry.thread_id == id && entry.title == "Fix parser" }));
+    }
+
+    #[test]
+    fn failed_admission_recovers_without_replaying_or_touching_other_work() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("Read a file").unwrap();
+        chat.finalize_failed_submission(1, false).unwrap();
+        assert_eq!(
+            chat.session().get_task(task).unwrap().state(),
+            TaskState::Running
+        );
+        chat.finalize_failed_submission(1, true).unwrap();
+        let failed = chat.session().get_task(task).unwrap();
+        assert_eq!(failed.state(), TaskState::Failed);
+        assert_eq!(failed.get_turn(turn).unwrap().state(), TurnState::Failed);
+        drop(chat);
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        let (next, _) = chat.begin_submission("Try another read").unwrap();
+        assert_ne!(next, task);
+        assert_eq!(chat.thread_id(), id);
+    }
+
+    #[test]
+    fn host_rejected_initial_boundary_does_not_retain_or_replay_the_draft() {
+        use crate::cli::{run_chat_session_message_events, LocalReadCancellation};
+        use crate::frontend::session_model::SessionModelRoute;
+        use crate::streaming::StreamEvent;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let thread_id = chat.thread_id();
+        let task_id = chat.session().list_tasks()[0].id();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let mut offered = 0;
+        let result = run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "refused private draft",
+            &LocalReadCancellation::default(),
+            &mut |frame| {
+                assert!(matches!(frame.event, StreamEvent::TurnStarted { .. }));
+                offered += 1;
+                Err(io::ErrorKind::BrokenPipe.into())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(offered, 1);
+        assert_eq!(chat.title(), NEW_CHAT);
+        assert_eq!(chat.session().list_tasks()[0].id(), task_id);
+        assert_eq!(chat.session().list_tasks()[0].state(), TaskState::Pending);
+        chat.save().unwrap();
+        drop(chat);
+        let chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
+        let context = super::super::chat_context::prepare(chat.session(), &route, "retry").unwrap();
+        assert_eq!(context.goal, "retry");
+    }
+
+    #[test]
+    fn retained_chat_refuses_a_different_connection_even_with_the_same_model() {
+        use crate::brain::ModelProvider;
+        use crate::cli::model_selection::prepare_model_source;
+        use std::net::SocketAddr;
+
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let source = |port, model: &str| {
+            prepare_model_source(
+                Some(model.into()),
+                Some(ModelProvider::Ollama),
+                1,
+                SocketAddr::from(([127, 0, 0, 1], port)),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        chat.verify_connection(&source(11434, "first-model"))
+            .unwrap();
+        let (task, turn) = chat.begin_submission("Original history").unwrap();
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        let thread_id = chat.thread_id();
+        drop(chat);
+        let mut chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
+        assert_eq!(
+            chat.verify_connection(&source(11435, "first-model"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        chat.verify_connection(&source(11434, "another-model"))
+            .unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        std::fs::remove_file(chat.path.with_extension("connection")).unwrap();
+        let error = crate::cli::run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "do not transfer this",
+            &crate::cli::LocalReadCancellation::default(),
+            &mut |_| panic!("unbound retained history must fail before admission"),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(chat.session().list_tasks().len(), 1);
+        assert_eq!(
+            chat.session().list_tasks()[0].description(),
+            "Original history"
+        );
+    }
+
+    #[test]
+    fn rejected_follow_up_preserves_live_history_even_above_checkpoint_limit() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let (task_id, turn_id) = chat.begin_submission("First").unwrap();
+        chat.session_mut()
+            .complete_turn(
+                task_id,
+                turn_id,
+                TurnOutcome::Success {
+                    result: "x".repeat(MAX_TASK_SESSION_CHECKPOINT_BYTES),
+                },
+            )
+            .unwrap();
+        chat.session_mut()
+            .get_task_mut(task_id)
+            .unwrap()
+            .transition(TaskState::Succeeded)
+            .unwrap();
+        assert!(chat.session().export_checkpoint().is_err());
+        chat.save().unwrap();
+        let thread_id = chat.thread_id();
+        assert!(
+            std::fs::metadata(&chat.path).unwrap().len() > MAX_TASK_SESSION_CHECKPOINT_BYTES as u64
+        );
+        drop(chat);
+        let mut chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
+        let epoch = chat.session().history_epoch();
+        let (rejected, _) = chat.begin_submission("Refused follow-up").unwrap();
+        chat.restore_unadmitted(1, false).unwrap();
+        assert_eq!(chat.session().history_epoch(), epoch);
+        assert!(chat.session().get_task(rejected).is_none());
+        assert_eq!(chat.session().list_tasks()[0].id(), task_id);
+        assert!(matches!(
+            chat.session()
+                .get_task(task_id)
+                .unwrap()
+                .get_turn(turn_id)
+                .unwrap()
+                .outcome(),
+            Some(TurnOutcome::Success { result }) if result.len() == MAX_TASK_SESSION_CHECKPOINT_BYTES
+        ));
+        assert!(chat.begin_submission("Continue").is_ok());
+    }
+
+    #[test]
+    fn manual_title_fences_generated_results_and_survives_resume() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("Original topic").unwrap();
+        finish(&mut chat, task, turn);
+        chat.save().unwrap();
+        chat.rename("My chosen title").unwrap();
+        assert!(!chat
+            .apply_generated_title(crate::cli::GeneratedThreadTitle {
+                thread_id: id,
+                first_task_id: task,
+                title: "Late automatic title".into(),
+            })
+            .unwrap());
+        assert!(chat.rename("bad\nname").is_err());
+        drop(chat);
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.title(), "My chosen title");
+    }
+
+    #[test]
+    fn legacy_chat_migrates_and_truncated_records_are_rejected() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let mut chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        let (task, turn) = chat.begin_submission("First").unwrap();
+        finish(&mut chat, task, turn);
+        let legacy = chat.session().export_checkpoint().unwrap();
+        persist_private_file(&chat.path, &legacy, "chat session").unwrap();
+        let path = chat.path.clone();
+        drop(chat);
+
+        let mut chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks()[0].id(), task);
+        let (next, next_turn) = chat.begin_submission("Second").unwrap();
+        finish(&mut chat, next, next_turn);
+        chat.save().unwrap();
+        drop(chat);
+
+        let bytes = std::fs::read(&path).unwrap();
+        let last_record = bytes[..bytes.len() - 1]
+            .iter()
+            .rposition(|byte| *byte == b'\n')
+            .unwrap();
+        persist_private_file(&path, &bytes[..=last_record], "chat session").unwrap();
+        assert!(ChatSession::resume_at(id, workspace.path(), &directory).is_err());
+
+        persist_private_file(&path, &bytes, "chat session").unwrap();
+        let chat = ChatSession::resume_at(id, workspace.path(), &directory).unwrap();
+        assert_eq!(chat.session().list_tasks().len(), 2);
+        assert_eq!(chat.session().list_tasks()[1].id(), next);
+    }
+
+    #[test]
+    fn a_different_workspace_cannot_resume_a_saved_chat() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let other = TempDir::with_prefix("rejentt-chat-other-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let directory = state.path().join("sessions");
+        let chat = ChatSession::create_at(workspace.path(), &directory).unwrap();
+        let id = chat.thread_id();
+        drop(chat);
+        assert!(ChatSession::resume_at(id, other.path(), &directory).is_err());
+    }
+}

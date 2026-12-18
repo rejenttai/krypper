@@ -139,7 +139,7 @@ impl FirstConnection {
     /// Prepare a manually entered local model, without probing Ollama,
     /// downloading weights, or asserting the model is installed.
     pub fn prepare_ollama(model: &str) -> io::Result<Self> {
-        crate::cli::tui_local_read::validate_tui_local_model_name(model)?;
+        crate::cli::session_host::validate_tui_local_model_name(model)?;
         let paths = user_settings_paths().ok_or_else(unavailable)?;
         let pending = Self {
             epoch: provider_profile_epoch(&paths).map_err(|_| unavailable())?,

@@ -51,6 +51,7 @@ pub enum ContextError {
 }
 
 mod compaction;
+pub(crate) mod semantic;
 pub(crate) use compaction::{compact_observations_for_model, ObservationCompactionReport};
 
 pub fn append_repository_context(prompt: &mut String, context: Option<&RepositoryContext>) {
