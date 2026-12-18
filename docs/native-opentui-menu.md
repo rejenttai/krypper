@@ -29,4 +29,5 @@ Setting values and required permission disclosures are not explanations. Only se
 Committed modes, permissions and reasoning choices are marked separately from
 the highlight; configured model metadata is catalog information, not live
 verification. Workspace permissions and provider capabilities remain owned by
-the existing Runtime/host, and the Full Access disclosure remains mandatory.
+the existing Runtime/host. The Full Access disclosure is shown only when Full
+Access is highlighted and must fit before that choice can be applied.

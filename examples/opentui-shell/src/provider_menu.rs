@@ -12,7 +12,7 @@ use rejentt::frontend::{
     session_model::SessionModelRoute,
 };
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 // Width classes and terminal-relative geometry follow the pinned dialog
 // reference. All current dialogs use Medium; wider pages can opt in later.
@@ -111,7 +111,7 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
         u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
     });
     let reserve = u16::from(menu_hints_fit(cols, rows))
-        + if browser.full_disclosure && full_notice_fits(cols, rows) {
+        + if browser.show_full_notice(cols, rows) {
             FULL_NOTICE_ROWS
         } else {
             0
@@ -122,28 +122,33 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
     geometry
 }
 
-fn layout_browse(
-    panel: &View,
-    heading: &Text,
-    list: &ScrollBox,
-    browser: &Browser,
-    cols: u16,
-    rows: u16,
-) {
-    let geometry = browse_geometry(heading, browser, cols, rows);
-    panel
-        .position(Edge::Left, geometry.left)
-        .position(Edge::Top, geometry.top)
-        .width(geometry.width)
-        .height(geometry.height);
-    crate::RejenttDark::menu_insets(
-        panel,
-        DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
-        u16::from(!geometry.tight),
-    );
-    list.height(geometry.list_rows)
-        .margin_edge(Edge::Top, u16::from(!geometry.tight))
-        .grow(0.0);
+struct BrowseLayout {
+    panel: View,
+    heading: Text,
+    list: ScrollBox,
+    full_notice: Text,
+}
+
+impl BrowseLayout {
+    fn refresh(&self, browser: &Browser, cols: u16, rows: u16) {
+        let geometry = browse_geometry(&self.heading, browser, cols, rows);
+        self.full_notice
+            .visible(browser.show_full_notice(cols, rows));
+        self.panel
+            .position(Edge::Left, geometry.left)
+            .position(Edge::Top, geometry.top)
+            .width(geometry.width)
+            .height(geometry.height);
+        crate::RejenttDark::menu_insets(
+            &self.panel,
+            DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+            u16::from(!geometry.tight),
+        );
+        self.list
+            .height(geometry.list_rows)
+            .margin_edge(Edge::Top, u16::from(!geometry.tight))
+            .grow(0.0);
+    }
 }
 
 /// How Enter handles a follow-up while an invocation is active.
@@ -368,11 +373,30 @@ struct Browser {
     generation: u64,
     on_activate: Option<Activation>,
     full_disclosure: bool,
+    browse_layout: Weak<BrowseLayout>,
     full_fit: bool,
     slash_popup: bool,
 }
 
 impl Browser {
+    fn show_full_notice(&self, cols: u16, rows: u16) -> bool {
+        self.full_disclosure
+            && self.selected_target
+                == Some(Target::WorkspacePermission(
+                    TuiWorkspacePermission::FullAccess,
+                ))
+            && full_notice_fits(cols, rows)
+    }
+
+    fn refresh_browse_layout(&self, app: &App) {
+        if let Some(layout) = self.browse_layout.upgrade() {
+            if layout.panel.is_visible() && layout.list.is_visible() {
+                let (cols, rows) = app.size();
+                layout.refresh(self, cols, rows);
+            }
+        }
+    }
+
     // Render real category headings separately from selectable rows. Use
     // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
@@ -497,8 +521,17 @@ impl Browser {
                     if browser.generation != generation {
                         return;
                     }
+                    // Clicking directly on Full first reveals the disclosure
+                    // rather than activating an option still unseen.
+                    let reveal_first = browser.selected(index)
+                        == Some(Target::WorkspacePermission(
+                            TuiWorkspacePermission::FullAccess,
+                        ))
+                        && !browser.show_full_notice(cx.app().size().0, cx.app().size().1);
                     browser.select(cx.app(), &scroll, index);
-                    browser.on_activate.clone()
+                    (!reveal_first)
+                        .then(|| browser.on_activate.clone())
+                        .flatten()
                 };
                 if let Some(activate) = activation {
                     let weak = Rc::downgrade(&state);
@@ -536,6 +569,7 @@ impl Browser {
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
         if index >= self.items.len() {
+            self.refresh_browse_layout(app);
             return;
         }
         let theme = app.theme();
@@ -566,6 +600,7 @@ impl Browser {
                 })
                 .bg(background);
         }
+        self.refresh_browse_layout(app);
         self.keep_selection_visible(list);
     }
 
@@ -854,6 +889,7 @@ pub(crate) struct ProviderMenu {
     content: View,
     details: Text,
     full_disclosure: Text,
+    browse_layout: Rc<BrowseLayout>,
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
@@ -950,25 +986,21 @@ impl ProviderMenu {
             .child(&details)
             .visible(false);
         shell.root.child(&backdrop).child(&panel);
-        let browser = Rc::new(RefCell::new(Browser::default()));
+        let browse_layout = Rc::new(BrowseLayout {
+            panel: panel.clone(),
+            heading: heading.clone(),
+            list: list.clone(),
+            full_notice: full_disclosure.clone(),
+        });
+        let browser = Rc::new(RefCell::new(Browser {
+            browse_layout: Rc::downgrade(&browse_layout),
+            ..Browser::default()
+        }));
         let filter = browser.clone();
         let results = list.clone();
         let entries = content.clone();
-        let search_panel = panel.clone();
-        let search_heading = heading.clone();
         input.on_change(move |cx, value| {
             Browser::filter(&filter, cx.app(), value, &results, &entries);
-            if search_panel.is_visible() && results.is_visible() {
-                let (cols, rows) = cx.app().size();
-                layout_browse(
-                    &search_panel,
-                    &search_heading,
-                    &results,
-                    &filter.borrow(),
-                    cols,
-                    rows,
-                );
-            }
         });
         Self {
             shell: shell.clone(),
@@ -982,6 +1014,7 @@ impl ProviderMenu {
             content,
             details,
             full_disclosure,
+            browse_layout,
             key_hints,
             browser,
             page: Page::Closed,
@@ -1059,22 +1092,12 @@ impl ProviderMenu {
             hints.extend(crate::RejenttDark::shortcut("", "Enter", " select"));
             self.key_hints.set_text(hints);
         }
-        self.full_disclosure.visible(
-            matches!(self.page, Page::Browse)
-                && self.browser.borrow().full_disclosure
-                && full_notice_fits(cols, rows),
-        );
         if matches!(self.page, Page::Browse) {
-            layout_browse(
-                &self.panel,
-                &self.heading,
-                &self.list,
-                &self.browser.borrow(),
-                cols,
-                rows,
-            );
+            self.browse_layout
+                .refresh(&self.browser.borrow(), cols, rows);
             return;
         }
+        self.full_disclosure.visible(false);
         let width = dialog_width(DIALOG_WIDTH, cols);
         let (top, height) = if matches!(self.page, Page::BuildApproval) {
             let height = rows.saturating_sub(2).clamp(1, 16);
@@ -1684,6 +1707,8 @@ impl ProviderMenu {
                             && (permission != TuiWorkspacePermission::FullAccess
                                 || (self.full_access_available
                                     && self.full_disclosure.is_visible()
+                                    && self.full_disclosure.rect().height
+                                        >= f32::from(FULL_NOTICE_ROWS)
                                     && full_notice_fits(app.size().0, app.size().1)))
                         {
                             return MenuAction::SetWorkspacePermission(permission);
@@ -2148,6 +2173,9 @@ mod tests {
         assert!(!frame.contains("Permissions"));
         assert!(frame.contains("Ask before file edits."));
         assert!(!frame.contains("Edit here; ask on risk."));
+        assert!(!menu.full_disclosure.is_visible());
+        menu.move_selection(&app, false);
+        app.render();
         assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
         assert!(menu.input.is_focused());
         menu.open_mode(&app);
@@ -2190,7 +2218,16 @@ mod tests {
         let frame = app.render().text();
         assert!(!frame.contains("Ask before file edits."));
         assert!(frame.contains("Edit here; ask on risk."));
+        assert!(!frame.contains("Full runs without a sandbox."));
+        let compact_height = menu.panel.rect().height;
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
         assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
+        assert!(menu.panel.rect().height > compact_height);
+        menu.move_selection(&app, false);
+        assert!(!app.render().text().contains("Full runs without a sandbox."));
+        assert_eq!(menu.panel.rect().height, compact_height);
     }
 
     #[test]
