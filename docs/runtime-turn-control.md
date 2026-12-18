@@ -223,3 +223,15 @@ compatibility exports. No separate runtime module, engine or dependency is
 introduced. Token sampling does not depend on UI event subscription. Original
 history and verified evidence stay in Core and Harness respectively. Existing
 permissions and fallback authority are unchanged.
+
+### Native isolated session follow-up
+
+The optional native shell can stage one next request through the session-host
+handoff. Enter or Tab during an active request queues it; Alt+Up restores it for
+editing without overwriting a newer draft. Escape holds pending dispatch even
+when the completed parent can no longer be cancelled. Only a correlated,
+successful parent completion with intact delivery can dispatch on the same
+selected route, using the ordinary host entry point. A spawned worker is not
+admission: retain the text until a start is observed, hold confirmed rejects for
+editing and label an unconfirmed start without automatically replaying it.
+This does not enable steering or provider-native conversation memory.

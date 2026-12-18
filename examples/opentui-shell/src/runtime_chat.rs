@@ -15,6 +15,7 @@ use rejentt::cli::{
     LocalReadWorkspace, TuiMessageTurn,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
+use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
 use std::io;
@@ -34,6 +35,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 pub(crate) struct Host {
     workspace: LocalReadWorkspace,
     route: Option<SessionModelRoute>,
+    follow_ups: SessionFollowUpQueue,
 }
 
 impl Host {
@@ -45,6 +47,7 @@ impl Host {
         Ok(Self {
             workspace: LocalReadWorkspace::capture(workspace)?,
             route,
+            follow_ups: SessionFollowUpQueue::default(),
         })
     }
 }
@@ -55,6 +58,7 @@ enum Update {
 }
 
 struct Running {
+    route: SessionModelRoute,
     rx: Receiver<Update>,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
@@ -387,19 +391,28 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 Self::submit(&keys, cx.app());
-            } else if (key.matches("esc") || key.matches("ctrl+c"))
+            } else if key.matches("tab")
                 && keys.borrow().running.is_some()
+                && keys.borrow().shell.draft.is_focused()
             {
                 cx.prevent_default();
                 cx.stop_propagation();
-                let mut chat = keys.borrow_mut();
-                if key.matches("ctrl+c") {
-                    // Explicit exit is independent of a blocked provider wait.
-                    chat.cancel(cx.app());
-                    cx.app().quit();
-                } else {
-                    chat.cancel(cx.app());
-                }
+                keys.borrow_mut().queue_draft(cx.app());
+            } else if key.matches("alt+up") && keys.borrow().host.follow_ups.can_recover() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().recover_follow_up(cx.app());
+            } else if key.matches("ctrl+c") {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().cancel(cx.app());
+                cx.app().quit();
+            } else if key.matches("esc")
+                && (keys.borrow().running.is_some() || keys.borrow().host.follow_ups.can_recover())
+            {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().cancel(cx.app());
             }
         });
         state
@@ -467,6 +480,86 @@ impl Chat {
         self.shell.resize(app.size().0, app.size().1);
     }
 
+    fn refresh_follow_up(&self, app: &App) {
+        let recoverable = self.host.follow_ups.can_recover();
+        let label = self
+            .host
+            .follow_ups
+            .preview()
+            .map_or_else(String::new, |(text, status)| {
+                let preview: String = text.chars().take(80).collect();
+                let preview = preview.replace(['\n', '\t'], " ");
+                let hint = if recoverable {
+                    " · Alt+Up to edit"
+                } else {
+                    ""
+                };
+                format!("↳ {status}: {preview}{hint}")
+            });
+        self.shell.follow_up.set_text(label);
+        self.shell.resize(app.size().0, app.size().1);
+    }
+
+    fn queue_draft(&mut self, app: &App) {
+        let Some(owner) = self.running.as_ref() else {
+            return;
+        };
+        if owner.cancellation.requested() || self.invocations >= MAX_INVOCATIONS {
+            self.notice(app, "Follow-up unavailable · draft retained");
+            return;
+        }
+        let text = self.shell.draft.text();
+        if self.host.follow_ups.enqueue(&owner.route, &text).is_err() {
+            self.notice(app, "Could not queue request · draft retained");
+            return;
+        }
+        self.shell.draft.set_text("");
+        self.refresh_follow_up(app);
+    }
+
+    fn recover_follow_up(&mut self, app: &App) {
+        if !self.shell.draft.text().is_empty() {
+            self.notice(app, "Clear or submit current draft before editing queue");
+            return;
+        }
+        if let Some((text, uncertain)) = self.host.follow_ups.recover_for_edit() {
+            self.shell.draft.set_text(&text);
+            self.shell.draft.focus();
+            self.refresh_follow_up(app);
+            self.notice(
+                app,
+                if uncertain {
+                    "Draft restored · check prior task before resending"
+                } else {
+                    "Queued request restored to draft"
+                },
+            );
+        }
+    }
+
+    fn dispatch_follow_up(state: &Rc<RefCell<Self>>, app: &App) {
+        let text = {
+            let mut chat = state.borrow_mut();
+            if chat.running.is_some() || !chat.host.follow_ups.is_ready() {
+                return;
+            }
+            let route = chat.host.route.clone();
+            let text = chat.host.follow_ups.begin_dispatch(route.as_ref());
+            chat.refresh_follow_up(app);
+            text
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if !Self::start(state, app, text, false) {
+            let mut chat = state.borrow_mut();
+            chat.host
+                .follow_ups
+                .end_unacknowledged(LaunchOutcome::RejectedBeforeAdmission);
+            chat.refresh_follow_up(app);
+        }
+    }
+
     fn open_command(&mut self, app: &App, command: Command) {
         if self.menu.open_command(
             app,
@@ -492,38 +585,44 @@ impl Chat {
             chat.open_command(app, command);
             return;
         }
-        // A literal or unmatched slash token is ordinary input. Do not leave
-        // the completion overlay visible after committing the draft.
         chat.slash.close(app);
         if chat.running.is_some() {
-            // Do not silently submit a second independent invocation or
-            // represent it as steering. Keep the user's pending draft intact.
-            chat.notice(app, "Task active · draft retained · Esc to interrupt");
+            chat.queue_draft(app);
             return;
+        }
+        drop(chat);
+        Self::start(state, app, goal, true);
+    }
+
+    fn start(state: &Rc<RefCell<Self>>, app: &App, goal: String, clear_draft: bool) -> bool {
+        let mut chat = state.borrow_mut();
+        if chat.running.is_some() {
+            return false;
         }
         if chat.invocations >= MAX_INVOCATIONS {
             chat.notice(app, "Pilot history limit · restart to continue");
-            return;
+            return false;
         }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();
-            return;
+            return false;
         };
-        if goal.len() > 4096 || safe_text(&goal) != goal {
+        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
             chat.notice(app, "Enter a nonempty, bounded message");
-            return;
+            return false;
         }
         let workspace = chat.host.workspace.clone();
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
         let worker_goal = goal.clone();
+        let worker_route = route.clone();
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
                 let result = run_tui_session_message_events(
                     &workspace,
-                    &route,
+                    &worker_route,
                     &worker_goal,
                     &worker_control,
                     &mut |event| {
@@ -535,17 +634,20 @@ impl Chat {
             });
         let Ok(worker) = worker else {
             chat.notice(app, "Could not start task worker");
-            return;
+            return false;
         };
         chat.invocations += 1;
         let time = chat.shell.message_clock.capture(app);
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
-        chat.shell.draft.set_text("");
+        if clear_draft {
+            chat.shell.draft.set_text("");
+        }
         chat.shell.set_tokens(None);
         chat.notice(app, "Starting task…");
         chat.running = Some(Running {
+            route,
             rx,
             cancellation,
             worker,
@@ -559,11 +661,18 @@ impl Chat {
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
             tick.borrow_mut().drain(cx.app());
+            Self::dispatch_follow_up(&tick, cx.app());
         }));
+        true
     }
 
     fn cancel(&mut self, app: &App) {
+        self.host.follow_ups.hold();
+        self.refresh_follow_up(app);
         if let Some(running) = &self.running {
+            if running.projection.terminal.is_some() {
+                return;
+            }
             running.cancellation.request();
             self.shell.status.update(app, "Cancelling", false);
             let prefix = if running.started.is_none() {
@@ -592,6 +701,11 @@ impl Chat {
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
+                            self.host.follow_ups.acknowledge_start();
+                            let follow_up = self.host.follow_ups.preview();
+                            if follow_up.is_none() {
+                                self.shell.follow_up.set_text("");
+                            }
                             self.shell.set_tokens(None);
                             running.started.get_or_insert(received_at);
                             running.elapsed_success = None;
@@ -664,6 +778,9 @@ impl Chat {
         }
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
+        let cancelled = running.cancellation.requested();
+        let was_bound = running.cancellation.task_was_bound();
+        let launched_follow_up = self.host.follow_ups.is_launching();
         self.menu.refresh_commands(app, false);
         if self.slash.is_open() {
             self.slash.refresh(app, &self.shell.draft.text(), false);
@@ -682,8 +799,9 @@ impl Chat {
             && !delivery_incomplete
             && !reported_turn.is_some_and(|turn| turn.final_message.is_some())
             && projection.task.is_none()
-            && !running.cancellation.task_was_bound();
+            && !was_bound;
         let mut label = "Task result unavailable";
+        let mut verified_reply = false;
         let connection_changed = joined
             && result.as_ref().is_some_and(|result| {
                 result
@@ -710,6 +828,8 @@ impl Chat {
                             time.as_ref(),
                         );
                         label = if message.complete(&reply.text).is_ok() {
+                            verified_reply = projection.turn.as_deref()
+                                == Some(reply.turn_id.to_string().as_str());
                             if !delivery_incomplete {
                                 if let Some(elapsed) = running.elapsed_success {
                                     add_worked_line(app, &self.shell.transcript, elapsed);
@@ -733,13 +853,36 @@ impl Chat {
                 _ => {}
             }
         }
+        if launched_follow_up {
+            self.host
+                .follow_ups
+                .end_unacknowledged(if rejected_before_start {
+                    LaunchOutcome::RejectedBeforeAdmission
+                } else {
+                    LaunchOutcome::AdmissionUnknown
+                });
+        } else {
+            self.host
+                .follow_ups
+                .finish_parent(verified_reply && !cancelled && !delivery_incomplete);
+        }
+        self.refresh_follow_up(app);
         if rejected_before_start {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
                 if let Some(time) = running.prompt_time {
                     time.detach();
                 }
-                if self.shell.draft.text().is_empty() {
+                if launched_follow_up {
+                    // The queue owns recovery for this text; do not leave a
+                    // duplicate in history or overwrite the current draft.
+                    running.prompt.detach();
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model"
+                    } else {
+                        "Queued request not started · check model connection"
+                    };
+                } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
                     label = if connection_changed {
@@ -880,6 +1023,7 @@ mod tests {
             Host {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
                 route: None,
+                follow_ups: SessionFollowUpQueue::default(),
             },
         );
         let resize_chat = chat.clone();
@@ -895,6 +1039,11 @@ mod tests {
         let (_, rx) = mpsc::sync_channel(1);
         let cancellation = LocalReadCancellation::default();
         chat.running = Some(Running {
+            route: SessionModelRoute {
+                provider: "ollama".into(),
+                model: "fixture".into(),
+                connection_binding: None,
+            },
             rx,
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
@@ -959,6 +1108,31 @@ mod tests {
             Some(Err(io::Error::other("worker failed after start"))),
         );
         assert_eq!(chat.invocations, MAX_INVOCATIONS);
+    }
+
+    #[test]
+    fn rejected_queued_launch_refunds_last_slot_without_replacing_current_draft() {
+        let (app, chat) = test_chat(24);
+        {
+            let mut chat = chat.borrow_mut();
+            select_audio_only_fixture(&mut chat);
+            let route = chat.host.route.clone().unwrap();
+            chat.host.follow_ups.enqueue(&route, "queued goal").unwrap();
+            chat.host.follow_ups.finish_parent(true);
+            chat.invocations = MAX_INVOCATIONS - 1;
+        }
+        let baseline = chat.borrow().shell.transcript.children().len();
+        app.type_text("newer draft");
+        Chat::dispatch_follow_up(&chat, &app);
+        assert_eq!(chat.borrow().invocations, MAX_INVOCATIONS);
+        drain_until_idle(&app, &chat);
+
+        let chat = chat.borrow();
+        assert_eq!(chat.invocations, MAX_INVOCATIONS - 1);
+        assert_eq!(chat.shell.draft.text(), "newer draft");
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert!(chat.host.follow_ups.can_recover());
+        assert_eq!(chat.host.follow_ups.preview().unwrap().0, "queued goal");
     }
 
     #[test]
@@ -1592,6 +1766,56 @@ mod tests {
             terminal_outcome(&projection, &result),
             Some(TaskInvocationOutcome::Cancelled)
         );
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn queued_draft_is_visible_and_recovery_preserves_newer_draft() {
+        let app = opentui::testing::TestApp::new(80, 24);
+        let path = std::env::current_dir().unwrap();
+        let shell = Shell::mount(&app, &path, None);
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            connection_binding: None,
+        };
+        let host = Host {
+            workspace: LocalReadWorkspace::capture(&path).unwrap(),
+            route: Some(route.clone()),
+            follow_ups: SessionFollowUpQueue::default(),
+        };
+        let chat = Chat::install(&app, shell, host);
+        let (_send, rx) = mpsc::channel();
+        let mut state = chat.borrow_mut();
+        state.running = Some(Running {
+            route,
+            rx,
+            cancellation: LocalReadCancellation::default(),
+            worker: thread::spawn(|| {}),
+            prompt: View::new(&app),
+            prompt_time: None,
+            started: None,
+            elapsed_success: None,
+            submitted: None,
+            projection: Projection::default(),
+        });
+        state.shell.draft.set_text("queued draft");
+        state.queue_draft(&app);
+        assert_eq!(state.shell.draft.text(), "");
+        assert!(state
+            .shell
+            .follow_up
+            .text()
+            .contains("Queued next request: queued draft"));
+        state.shell.draft.set_text("newer draft");
+        state.cancel(&app);
+        state.recover_follow_up(&app);
+        assert_eq!(state.shell.draft.text(), "newer draft");
+        assert!(state.shell.follow_up.text().contains("Held request"));
+        state.shell.draft.set_text("");
+        state.recover_follow_up(&app);
+        assert_eq!(state.shell.draft.text(), "queued draft");
+        assert_eq!(state.shell.follow_up.text(), "");
     }
 
     #[test]
