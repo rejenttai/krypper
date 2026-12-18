@@ -972,7 +972,7 @@ fn finish_without_readers(
     })
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn stdout_bytes_to_string(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
