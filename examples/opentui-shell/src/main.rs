@@ -12,12 +12,16 @@ mod runtime_chat;
 #[allow(dead_code)]
 mod working_status;
 
-use opentui::prelude::*;
+mod appearance;
 #[cfg(feature = "runtime-host")]
+mod message_clock;
+mod transcript_layout;
+
+use appearance::RejenttDark;
+use opentui::prelude::*;
 use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
-#[cfg(feature = "runtime-host")]
 use std::rc::Rc;
 
 const COMPACT_MAX_ROWS: u16 = 20;
@@ -32,8 +36,12 @@ type SlashGeometry = (u16, u16, u16, u16);
 #[derive(Clone)]
 struct Shell {
     root: View,
-    workspace: Text,
+    workspace_header: View,
+    tokens: Text,
+    token_room: Rc<Cell<bool>>,
     transcript: ScrollBox,
+    #[cfg(feature = "runtime-host")]
+    message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
     follow_up: Text,
     prompt: Text,
@@ -54,7 +62,20 @@ impl Shell {
             .fg(app.theme().muted)
             .truncate(true)
             .height(1)
-            .shrink(0.0);
+            .min_width(0)
+            .grow(1.0);
+        let tokens = Text::new(app, "")
+            .height(1)
+            .shrink(0.0)
+            .fg(RejenttDark::SECONDARY)
+            .visible(false);
+        let workspace_header = View::new(app)
+            .row()
+            .gap(2)
+            .height(1)
+            .shrink(0.0)
+            .child(&workspace)
+            .child(&tokens);
         let transcript = ScrollBox::new(app)
             .axes(false, true)
             .sticky(true)
@@ -77,15 +98,18 @@ impl Shell {
             .min_height(0)
             .shrink(0.0)
             .visible(false);
-        let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
-            .fg(app.theme().muted)
-            .truncate(true)
-            .height(1)
-            .shrink(0.0);
+        let footer = Text::new(
+            app,
+            RejenttDark::shortcut("Draft only (not connected) · ", "Ctrl+C", " exit"),
+        )
+        .fg(app.theme().muted)
+        .truncate(true)
+        .height(1)
+        .shrink(0.0);
 
         let root = app.root();
         root.column()
-            .child(&workspace)
+            .child(&workspace_header)
             .child(&transcript)
             .child(status.widget())
             .child(&follow_up);
@@ -95,8 +119,12 @@ impl Shell {
 
         let shell = Self {
             root,
-            workspace,
+            workspace_header,
+            tokens,
+            token_room: Rc::new(Cell::new(false)),
             transcript,
+            #[cfg(feature = "runtime-host")]
+            message_clock: message_clock::MessageClock::default(),
             status,
             follow_up,
             prompt,
@@ -155,6 +183,17 @@ impl Shell {
         }
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn set_tokens(&self, label: Option<&str>) {
+        self.tokens.set_text(label.unwrap_or(""));
+        self.layout_tokens();
+    }
+
+    fn layout_tokens(&self) {
+        self.tokens
+            .visible(self.token_room.get() && !self.tokens.text().is_empty());
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
@@ -163,14 +202,20 @@ impl Shell {
             (if compact { 1 } else { OUTER_HORIZONTAL }).min(cols.saturating_sub(5) / 2);
         let vertical = if compact { 0 } else { OUTER_VERTICAL };
         self.root.padding_x(horizontal).padding_y(vertical);
+        transcript_layout::resize(&self.transcript, cols, horizontal);
+        #[cfg(feature = "runtime-host")]
+        self.message_clock.resize(cols);
         let cols = cols.saturating_sub(horizontal * 2);
         let rows = rows.saturating_sub(vertical * 2);
         let chrome = rows >= 6;
         let gap = if chrome { vertical } else { 0 };
-        self.workspace.margin_edge(Edge::Bottom, gap);
+        self.workspace_header.margin_edge(Edge::Bottom, gap);
         self.footer.margin_edge(Edge::Top, gap);
-        let border = cols >= 5 && rows >= 3;
-        self.workspace.visible(chrome);
+        // Keep a notice above the editor even in compact terminals. Drop
+        // the editor border only if it would crowd out the notice.
+        let notice_room = self.status.has_notice() && rows >= 2 && cols > 0;
+        let border = cols >= 5 && rows >= 3 + u16::from(notice_room);
+        self.workspace_header.visible(chrome);
         self.footer.visible(chrome);
         // Keep the prompt outside the editable buffer. Drop the inner
         // inset first on narrow screens, then the prompt if necessary.
@@ -178,10 +223,15 @@ impl Shell {
         self.composer
             .border_sides(if border { Sides::ALL } else { Sides::NONE })
             .padding_x(inset);
+        // The status strip shares the composer's inner edges, not its border.
+        self.status.widget().padding_x(u16::from(border) + inset);
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
         self.prompt.visible(content_cols >= 3);
 
-        self.status.set_room(rows >= 8 && cols >= 12);
+        self.token_room.set(chrome && cols >= 60);
+        self.layout_tokens();
+        self.status
+            .set_room(notice_room || (rows >= 8 && cols >= 12));
         self.follow_up
             .visible(rows >= 10 && cols >= 12 && !self.follow_up.text().is_empty());
         let reserved = u16::from(chrome) * 2
@@ -217,7 +267,7 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .max_length(4096)
         .wrap(WrapMode::Word)
         .placeholder(DRAFT_PLACEHOLDER)
-        .placeholder_color(theme.muted)
+        .placeholder_color(RejenttDark::SECONDARY)
         .colors(theme.foreground, theme.background)
         .focused_colors(theme.foreground, theme.background)
         .bind("shift+enter", EditorAction::Newline)
@@ -228,8 +278,8 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .row()
         .bg(theme.background)
         .border(BorderStyle::Rounded)
-        .border_color(theme.muted)
-        .focus_border_color(theme.focus)
+        .border_color(RejenttDark::COMPOSER_BORDER)
+        .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
         .child(&prompt)
         .child(&draft);
@@ -336,11 +386,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
-    // Read terminal colors for the activity pulse and heading shimmer.
-    let app = App::new(AppOptions {
-        palette_size: 1,
-        ..AppOptions::default()
-    })?;
+    let app = App::new(AppOptions::default().with_theme(RejenttDark::theme()))?;
     let home = std::env::home_dir();
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
@@ -367,6 +413,30 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
     use opentui::testing::TestApp;
+
+    #[cfg(feature = "runtime-host")]
+    #[test]
+    fn workspace_header_preserves_long_thai_path_and_token_alignment_when_resized() {
+        let app = TestApp::new(80, 24);
+        let path = format!("/ก/{}", "โครงการภาษาไทย".repeat(12));
+        let shell = Shell::mount(&app, Path::new(&path), None);
+        let label = "2.40k in · 105 out · last decision";
+        shell.set_tokens(Some(label));
+        let frame = app.render();
+        let row = frame.row(1);
+        assert!(
+            row.starts_with("  /ก/") && row.trim_end().ends_with(label),
+            "{row}"
+        );
+        assert_eq!(frame.text().matches(label).count(), 1);
+        app.resize(47, 16);
+        shell.resize(47, 16);
+        assert!(app.render().row(0).starts_with(" /ก/"));
+        assert!(!app.render().text().contains(label));
+        app.resize(80, 24);
+        shell.resize(80, 24);
+        assert!(app.render().row(1).trim_end().ends_with(label));
+    }
 
     #[test]
     fn native_editor_preserves_draft_across_resize() {
@@ -433,19 +503,25 @@ mod tests {
         let area = shell.composer.rect();
         let x = area.screen_x as u32 + 1;
         let y = area.screen_y as u32;
-        assert_eq!(focused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert_eq!(
+            focused.cell(x, y).unwrap().fg,
+            RejenttDark::COMPOSER_FOCUSED_BORDER
+        );
         assert!(shell.draft.is_focused());
 
         app.blur();
         let blurred = app.render();
-        assert_eq!(blurred.cell(x, y).unwrap().fg, app.theme().muted);
+        assert_eq!(blurred.cell(x, y).unwrap().fg, RejenttDark::COMPOSER_BORDER);
         assert!(!shell.draft.is_focused());
         assert_eq!(shell.draft.text(), "retained draft");
         assert_eq!(shell.draft.cursor_offset(), offset);
 
         shell.draft.focus();
         let refocused = app.render();
-        assert_eq!(refocused.cell(x, y).unwrap().fg, app.theme().focus);
+        assert_eq!(
+            refocused.cell(x, y).unwrap().fg,
+            RejenttDark::COMPOSER_FOCUSED_BORDER
+        );
         assert!(shell.draft.is_focused());
         assert_eq!(shell.draft.text(), "retained draft");
         assert_eq!(shell.draft.cursor_offset(), offset);
@@ -461,7 +537,7 @@ mod tests {
         app.render();
         assert!(shell.draft.rect().height >= 1.0);
         assert_eq!(shell.draft.text(), "draft");
-        assert!(!shell.workspace.is_visible());
+        assert!(!shell.workspace_header.is_visible());
         assert!(!shell.footer.is_visible());
     }
 
@@ -470,7 +546,7 @@ mod tests {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         app.render();
-        let header = shell.workspace.rect();
+        let header = shell.workspace_header.rect();
         let history = shell.transcript.rect();
         let composer = shell.composer.rect();
         let footer = shell.footer.rect();
@@ -497,8 +573,8 @@ mod tests {
         app.resize(36, 12);
         shell.resize(36, 12);
         app.render();
-        assert_eq!(shell.workspace.rect().screen_x, 1.0);
-        assert_eq!(shell.workspace.rect().screen_y, 0.0);
+        assert_eq!(shell.workspace_header.rect().screen_x, 1.0);
+        assert_eq!(shell.workspace_header.rect().screen_y, 0.0);
         assert_eq!(shell.composer.rect().width, 34.0);
         assert_eq!(shell.footer.rect().screen_y, 11.0);
     }
@@ -513,8 +589,8 @@ mod tests {
             app.resize(80, rows);
             shell.resize(80, rows);
             app.render();
-            assert_eq!(shell.workspace.rect().screen_x, inset);
-            assert_eq!(shell.workspace.rect().screen_y, top);
+            assert_eq!(shell.workspace_header.rect().screen_x, inset);
+            assert_eq!(shell.workspace_header.rect().screen_y, top);
             assert_eq!(shell.footer.rect().screen_y, footer);
             assert_eq!(shell.draft.text(), "retained draft");
         }
