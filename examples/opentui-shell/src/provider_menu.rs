@@ -243,7 +243,7 @@ struct Browser {
     query: String,
     generation: u64,
     on_activate: Option<Activation>,
-    detail_right_inset: u16,
+    slash_popup: bool,
 }
 
 impl Browser {
@@ -314,7 +314,7 @@ impl Browser {
             let detail = Text::new(app, row.description.clone())
                 .fg(theme.muted)
                 .max_width(Length::percent(45.0))
-                .margin_edge(Edge::Right, browser.detail_right_inset)
+                .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
                 .truncate(true);
             let item = View::new(app)
                 .row()
@@ -406,6 +406,15 @@ impl Browser {
             } else {
                 theme.foreground
             };
+            if self.slash_popup {
+                let weight = if active {
+                    Attributes::BOLD
+                } else {
+                    Attributes::NONE
+                };
+                item.label.attributes(weight);
+                item.detail.attributes(weight);
+            }
             item.container.bg(background);
             item.marker
                 .set_text(if active { "▏" } else { " " })
@@ -543,7 +552,7 @@ impl SlashMenu {
             list,
             content,
             browser: Rc::new(RefCell::new(Browser {
-                detail_right_inset: 2,
+                slash_popup: true,
                 ..Browser::default()
             })),
             open: false,
@@ -1506,6 +1515,35 @@ mod tests {
         assert_eq!(Command::parse("/settings "), Some(Command::Settings));
         assert!(slash_query("/tmp/path").is_none());
         assert!(slash_query("read /settings").is_none());
+    }
+
+    #[test]
+    fn only_the_current_slash_row_is_bold() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        app.render();
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = slash.browser.borrow();
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                for widget in [&row.label, &row.detail] {
+                    let rect = widget.rect();
+                    let cell = frame
+                        .cell(rect.screen_x as u32, rect.screen_y as u32)
+                        .unwrap();
+                    assert_eq!(cell.attributes.contains(Attributes::BOLD), index == active);
+                }
+            }
+            drop(browser);
+            if active == 0 {
+                slash.move_selection(&app, true);
+            }
+        }
+        assert_eq!(shell.draft.text(), "/");
+        assert!(shell.draft.is_focused());
     }
 
     #[test]
