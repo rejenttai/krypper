@@ -881,6 +881,8 @@ fn valid_workspace_relative_path(value: &str) -> bool {
 }
 
 #[cfg(target_os = "linux")]
+mod bubblewrap_runtime;
+#[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
 mod linux;

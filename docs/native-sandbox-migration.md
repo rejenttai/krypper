@@ -1,6 +1,7 @@
 # Native sandbox backend migration
 
-Status: partial source review recorded; implementation and platform support are not complete.
+Status: partial Linux implementation; cross-platform implementation, full
+execution parity, and runtime security acceptance are not complete.
 
 ## Objective
 
@@ -15,20 +16,22 @@ are verified. Abandoning this proposal must leave existing execution unchanged.
 
 - Preserve Tools authorization, task/turn/workspace binding, host-owned policy,
   validated execution contracts, typed outcomes and isolation evidence.
-- Keep a single shared sandbox interface; no second runtime, dispatcher or grant
-  authority. Adapt actual source, not a speculative recreation of mechanisms.
-- Inventory pinned source, dependency closure, platform helpers, unsafe assumptions
-  and applicable licenses before adoption. Retain required copyright, notices,
+- Keep one shared sandbox interface; do not add another runtime, dispatcher or
+  grant authority. Adapt actual source instead of recreating its mechanisms.
+- Inventory the pinned source, dependency closure, platform helpers, unsafe
+  assumptions and applicable licenses. Retain required copyright, notices,
   modification notices and corresponding-source distribution obligations.
 - Support compatible system and bundled helpers and native OS mechanisms.
   Negotiate host capabilities against the selected policy. Missing required
   controls must fail closed before payload execution, never fall back to
   unrestricted host execution.
-- Preserve resource budgets, bounded output, cancellation, process-tree
-  supervision, cleanup/recovery holds and existing execution profiles.
-  Explicitly authorized Full Access remains separate.
+- Preserve Rejentt authorization, execution contracts, resource budgets,
+  bounded output, cancellation, process-tree supervision, cleanup/recovery holds
+  and existing execution profiles. Explicitly authorized Full Access remains
+  separate.
 - Retain existing enforcement and regression tests until equivalent or stronger
-  replacement behavior has been demonstrated. No permanent duplicate backend.
+  replacement behavior has been demonstrated. Do not keep a permanent duplicate
+  backend.
 
 ## Acceptance
 
@@ -54,100 +57,90 @@ accepting migration. Document actual commands, environments, outcomes and
 limitations. Use manual full-platform qualification where required by existing
 policy. No release, version bump or host-privilege changes are implied.
 
-## Full execution behavior parity
-
-The acceptance baseline is the actual applicable behavior of the pinned
-reference, including permission, approval, resource and process execution,
-not merely the isolation backend. Match defaults, configuration semantics
-and observable outcomes using the relevant source and compatible dependency
-versions. Maintain the adapted implementation independently.
-
-- Separate approval policy from isolation policy. Match untrusted,
-  on-request, granular and never approval semantics, rules, scoped additional
-  permissions and authorized escalation/retry. Never-ask is not full access.
-- Match read-only, workspace-write, explicitly authorized full access and
-  external-sandbox scenarios, writable roots, protected paths, filesystem
-  and network policy, general shell/direct argv and interactive/background
-  process sessions through one trusted effect boundary.
-- Match reference timeouts, output buffering/truncation, yield/resume,
-  session limits, cancellation and process-tree cleanup. Do not impose
-  extra mandatory fixed command profiles, CPU/RAM/PID ceilings, systemd or
-  cgroup prerequisites on the reference-compatible path solely because the
-  previous implementation required them.
-- Keep explicitly selected stricter resource and supervision controls as
-  separate host-owned policy where applicable. Never silently remove required
-  controls, weaken existing authorized policy, or fall back to unrestricted
-  execution. Surface conflicts with mandatory security contracts for an explicit
-  decision; a conflicting or unavailable scenario is not parity.
-- Verify native host compatibility and helper selection, approval defaults,
-  permission changes, allowed and denied effects, interactive and long-running
-  commands, resource exhaustion, failure, cancellation and recovery on
-  equivalent hosts. Classify every mismatch or missing observation; no
-  source-only or compile-only parity claims.
-
-The acceptance criteria remain normative. The source review below is partial;
-implementation, dependency closure, source attribution and runtime verification
-are not complete.
-
 ## Full execution parity
 
-Match the applicable observable behavior of the pinned reference 1:1 across the complete execution path, not merely backend primitives. Adopt and adapt relevant source and compatible pinned dependency versions, then maintain independently.
+The reference baseline covers the complete applicable execution path, including
+permission, approval, resource and process behavior, rather than only isolation
+primitives. Match defaults, configuration semantics and observable outcomes using
+the pinned source and compatible dependency versions, then maintain the adapted
+implementation independently.
 
-- Separate approval policy from sandbox policy. Match untrusted, on-request, granular and never approval behavior, command rules, scoped permission requests, approved escalation and retry; never equate no approval prompts with unrestricted access.
-- Match read-only, workspace-write, full-access and external-sandbox semantics, writable roots, protected paths, filesystem and network permissions, general shell/direct argv execution, interactive PTY, background sessions and cancellation. Preserve one trusted authorization boundary.
-- Match resource and process semantics: configurable execution timeouts, output buffering/truncation, yield/resume, session limits, termination and cleanup. Do not impose extra mandatory fixed command profiles, CPU/RAM/PID ceilings, systemd or cgroup prerequisites on the parity path solely because the previous implementation used them. Preserve explicitly selected stricter controls where applicable. If an existing mandatory safety requirement conflicts with reference behavior, identify the conflict for maintainer resolution; do not silently weaken required controls or claim parity.
-- Match native host selection, supported helper versions and platform prerequisites. Verify actual positive, denial, failure, cancellation, resource and recovery outcomes against the pinned reference on comparable native hosts. Any unverified or mismatched scenario remains open.
-- Keep the existing backend until replacement acceptance; no automatic unrestricted fallback, host security changes or release. Complete the cohesive implementation in this draft.
+- Separate approval policy from sandbox policy. Match untrusted, on-request,
+  granular and never approval behavior, command rules, scoped permission
+  requests, approved escalation and retry. Never equate no approval prompts with
+  unrestricted access.
+- Match read-only, workspace-write, explicitly authorized full-access and
+  external-sandbox semantics; writable roots, protected paths, filesystem and
+  network permissions; general shell/direct argv, interactive PTY, background
+  sessions, yield/resume and cancellation. Preserve one trusted authorization
+  boundary.
+- Match applicable timeout, output buffering/truncation, session and process
+  lifetime behavior. Preserve Rejentt's host-owned resource and supervision
+  requirements. Do not silently remove fixed profiles, CPU/RAM/PID limits,
+  systemd or cgroup requirements; if they conflict with the reference behavior,
+  record the mismatch and surface it for an explicit decision. A conflicting or
+  unavailable scenario is not parity, and no path may fall back to unrestricted
+  execution.
+- Match native host selection, supported helper versions and platform
+  prerequisites. Verify allowed and denied effects, interactive and long-running
+  commands, resource exhaustion, failure, cancellation and recovery against the
+  pinned reference on comparable hosts. Classify every mismatch or missing
+  observation; source-only or compile-only evidence is insufficient.
+- Keep the existing backend until replacement acceptance. No host security
+  changes, release or merge are implied by this draft.
 
 ## Pinned source review
 
 The pinned technical reference is OpenAI Codex commit
 [`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
-The review was limited to source and dependency inspection; no Codex runtime or
-CLI is needed by Rejentt, and no Codex source has been copied into this change.
-At this PR base, the existing single dispatcher selects the Linux backend and
-returns the typed unavailable outcome on other operating systems; no native
-macOS or Windows backend is present.
+This change adapts executable discovery and host replacement checks from the
+pinned Linux source into a Linux-only module, called by the existing dispatcher
+and launch path. It has no Codex runtime or CLI dependency. The existing single
+dispatcher selects the Linux backend and returns the typed unavailable outcome
+on other operating systems; no native macOS or Windows backend is present.
 
 | Platform | Codex source inspected | Integration finding |
 | --- | --- | --- |
-| Linux | `codex-rs/sandboxing`, `codex-rs/linux-sandbox` | The manager transforms Codex permission and network types and launches a separate helper. The helper includes its own mounts, namespace setup, syscall policy, proxy stack and bundled Bubblewrap sealing. It is not a standalone library. Rejentt already has one Bubblewrap dispatcher with directory-handle mounts, fixed execution contracts, seccomp/Landlock, cgroup supervision and recovery; replacing it without matched runtime evidence would discard existing controls. |
-| macOS | `codex-rs/sandboxing/src/seatbelt.rs` and the adjacent SBPL policies | Seatbelt policy generation consumes Codex filesystem/network policy types and managed-proxy state. Rejentt's current profiles and captured directory descriptors are a different authority contract. Copying only the `sandbox-exec` command adapter would not preserve path identity, network policy or Rejentt resource and lifecycle controls. |
+| Linux | `codex-rs/sandboxing`, `codex-rs/linux-sandbox` | The manager transforms Codex permission and network types and launches a separate helper. The helper includes its own mounts, namespace setup, syscall policy, proxy stack and bundled Bubblewrap sealing. It is not a standalone library. Rejentt already has one Bubblewrap dispatcher with directory-handle mounts, fixed execution contracts, seccomp/Landlock, cgroup supervision and recovery. This port adds trusted system-helper discovery to that path; it retains Rejentt enforcement and does not yet adapt bundled-helper sealing or the remaining Codex mechanisms. |
+| macOS | `codex-rs/sandboxing/src/seatbelt.rs` and adjacent SBPL policies | Seatbelt policy generation consumes Codex filesystem/network policy types and managed-proxy state. Rejentt's current profiles and captured directory descriptors are a different authority contract. A command adapter alone would not preserve path identity, network policy or Rejentt resource and lifecycle controls. |
 | Windows | `codex-rs/mxc-sandbox`, `codex-rs/windows-sandbox-rs` | The source includes a large Windows helper library, setup/provisioning code, account and ACL management, service/elevated execution paths, process and network controls, and an MXC SDK dependency. It is not a self-contained restricted-token adapter. Its setup and host-side effects need a separate authority and lifecycle design before Product integration. |
 
 The Codex repository is Apache-2.0. The pinned Windows dependency is
 `mxc-sdk` from Microsoft MXC commit
 [`d666552e8d88074f337ac522973341221f5f15cb`](https://github.com/microsoft/mxc/tree/d666552e8d88074f337ac522973341221f5f15cb),
-whose `LICENSE.md` at that commit is MIT. Any future source adoption still
-needs a complete transitive license and notice inventory, retained copyright
-and modification notices, and any required corresponding-source packaging.
-The inspected `codex-sandboxing` and `codex-linux-sandbox` manifests also depend
-on multiple Codex-internal crates; the Windows source imports Codex process,
-PTY, path and telemetry crates. Dependency closure and standalone packaging
-have therefore not been established.
+whose `LICENSE.md` at that commit is MIT. Future source adoption needs a complete
+transitive license and notice inventory, retained copyright and modification
+notices, and any required corresponding-source packaging. The inspected
+`codex-sandboxing` and `codex-linux-sandbox` manifests also depend on multiple
+Codex-internal crates; the Windows source imports Codex process, PTY, path and
+telemetry crates. Dependency closure and standalone packaging have not been
+established.
 
 ## Verification recorded
 
-- REA statically inspected the host Bubblewrap executable and its ELF hardening
-  and dependency metadata. REA reported that function-level inspection providers
-  were unavailable, so this does not establish Bubblewrap runtime behavior or
+- The system-helper selection changes are source-adapted from the pinned
+  reference. Static inspection does not establish Bubblewrap runtime behavior or
   Rejentt sandbox confinement.
 - A trusted Bubblewrap namespace preflight inside a transient, bounded systemd
   service failed while configuring isolated loopback with
   `RTM_NEWADDR: Operation not permitted`. No persistent Host security setting
-  was changed. The transient services were collected and no service remained.
-- No sandbox implementation or ignored real-host fixture was run as part of
-  this source review. Exact-head Verify jobs do not enable
-  `REJENTT_REAL_SANDBOX`, so their build and test results cannot be treated as
-  host confinement evidence or a Codex behavior comparison.
-- `docs/real-sandbox-fixtures.md` states that required CI does not provision
-  Bubblewrap, a delegated cgroup v2 subtree or a user systemd manager. The
-  manual `full_platforms` Verify workflow does not opt into those ignored host
-  fixtures, so its platform jobs cannot substitute for real confinement tests.
+  was changed. A subsequent bounded test-service launch was rejected before
+  executing its command because the Host could not create the mount namespace
+  (`Operation not supported`). No transient service remains. These Host
+  restrictions block local runtime verification; they do not establish that the
+  implementation passes its security boundary.
+- A previous focused sandbox test run reported 126 passed before the latest
+  fail-closed resolver/test changes. The current revision could not be rerun in
+  the required OS sandbox and that earlier result is not current-head evidence.
+- Exact-head Verify jobs do not enable `REJENTT_REAL_SANDBOX`, so their build and
+  unit test results cannot be treated as host confinement evidence or a Codex
+  behavior comparison. Existing CI does not provision the Bubblewrap, delegated
+  cgroup v2 subtree or user systemd manager required by the ignored real-host
+  fixtures.
 
-The migration remains incomplete. The next implementation must adapt actual
-source into the existing dispatcher, preserve Rejentt's authority and execution
-contracts, close dependency and licensing obligations, and provide passing
-native security-boundary and lifecycle evidence on Linux, macOS and Windows.
-No unsupported-platform result, setup failure, skipped fixture, static source
-inspection or compile-only result may satisfy those runtime acceptance gates.
+The migration remains incomplete. Continue adapting source into the existing
+dispatcher, preserve Rejentt authority and execution contracts, close dependency
+and licensing obligations, and provide passing native security-boundary and
+lifecycle evidence on Linux, macOS and Windows. No unsupported-platform result,
+setup failure, skipped fixture, static source inspection or compile-only result
+may satisfy those runtime acceptance gates.

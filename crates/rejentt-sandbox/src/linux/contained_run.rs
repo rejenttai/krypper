@@ -35,6 +35,7 @@ struct PreparedRun {
     result: SandboxRunResult,
     evidence: SandboxIsolationEvidence,
     directories: crate::DirectoryDescriptors,
+    bubblewrap_executable: std::path::PathBuf,
     landlock_requirement: LandlockRequirement,
     requirements: crate::ValidatedExecutionRequirements,
     test_filter: Option<String>,
@@ -86,6 +87,14 @@ impl PreparedRun {
         if !contained {
             return Err(Box::new(finish_before_launch(result, evidence)));
         }
+        let bubblewrap_executable = match crate::bubblewrap_runtime::resolve_system_bubblewrap() {
+            Ok(executable) => executable,
+            Err(_) => {
+                evidence.unavailable(crate::SandboxControl::SandboxRuntime);
+                result.diagnostic = Some("trusted Bubblewrap runtime is unavailable".into());
+                return Err(Box::new(finish_before_launch(result, evidence)));
+            }
+        };
         let runner = match landlock_requirement {
             LandlockRequirement::Disabled => None,
             LandlockRequirement::Optional | LandlockRequirement::Required => {
@@ -124,6 +133,7 @@ impl PreparedRun {
             result,
             evidence,
             directories,
+            bubblewrap_executable,
             landlock_requirement,
             requirements,
             test_filter,
