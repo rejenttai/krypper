@@ -25,6 +25,39 @@ impl Source {
             Self::Live(events) => events.presentation(),
         }
     }
+    fn format_live(
+        events: &rejentt::frontend::event_viewer::live::LiveEvents,
+        folded: bool,
+    ) -> String {
+        let (_, _, text) = events.presentation();
+        if folded {
+            rejentt::frontend::event_viewer::diff::fold(
+                text,
+                events.reply_ranges(),
+                events.normalized_tab_offsets(),
+                events.reply_finished(),
+            )
+        } else {
+            text.to_owned()
+        }
+    }
+
+    fn text(&self, folded: bool) -> String {
+        use rejentt::frontend::event_viewer::diff::fold;
+        let (_, _, text) = self.presentation();
+        if !folded {
+            return text.to_owned();
+        }
+        match self {
+            Self::Recorded(events) => fold(
+                text,
+                std::slice::from_ref(&(0..text.len())),
+                events.normalized_tab_offsets(),
+                true,
+            ),
+            Self::Live(events) => Self::format_live(events, folded),
+        }
+    }
 }
 
 fn descriptor(arg: &OsString) -> io::Result<i32> {
@@ -86,7 +119,7 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         .min_height(0)
         .grow(1.0);
     view.child(&text);
-    let footer = Text::new(&app, "Esc exit · ↑/↓ scroll")
+    let footer = Text::new(&app, "Esc exit · ↑/↓ scroll · d fold diff")
         .height(1)
         .shrink(0.0);
     app.root()
@@ -97,6 +130,11 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         .child(&footer);
     set_status(&status_line, status, 80);
 
+    let state = Rc::new(RefCell::new(source));
+    let folded = Rc::new(Cell::new(false));
+    let key_state = state.clone();
+    let key_folded = folded.clone();
+    let key_text = text.clone();
     let interrupt = Rc::new(Cell::new(false));
     let interrupted = interrupt.clone();
     let scroll = view.clone();
@@ -105,6 +143,10 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
             interrupted.set(key.matches("ctrl+c"));
             cx.prevent_default();
             cx.app().quit();
+        } else if key.matches("d") && key.kind == opentui::input::KeyEventKind::Press {
+            let toggled = !key_folded.get();
+            key_folded.set(toggled);
+            key_text.set_text(key_state.borrow().text(toggled));
         } else if key.matches("up") {
             scroll.scroll_by(0.0, -1.0);
         } else if key.matches("down") {
@@ -120,7 +162,6 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
         }
     });
 
-    let state = Rc::new(RefCell::new(source));
     let width = Rc::new(Cell::new(80_u16));
     let resized = width.clone();
     let resize_state = state.clone();
@@ -155,8 +196,8 @@ pub(crate) fn run(args: &[OsString]) -> std::result::Result<(), Box<dyn std::err
                         return Ok(true);
                     };
                     if events.update()? {
-                        let (_, status, content) = events.presentation();
-                        text.set_text(content);
+                        let (_, status, _) = events.presentation();
+                        text.set_text(Source::format_live(events, folded.get()));
                         set_status(&status_line, status, width.get());
                     }
                     Ok(events.next_poll().is_none() && ready.is_none())

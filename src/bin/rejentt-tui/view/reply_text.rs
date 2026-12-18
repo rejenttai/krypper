@@ -2,6 +2,7 @@
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Text};
+use rejentt::frontend::event_viewer::diff::fence_prefix;
 use std::ops::Range;
 
 /// Style simple headings, checklists and complete fences in recorded reply text. Keep
@@ -302,25 +303,6 @@ fn diff_hunk_counts(text: &str) -> Option<(usize, usize)> {
         count(old.strip_prefix('-')?)?,
         count(new.strip_prefix('+')?)?,
     ))
-}
-
-fn fence_prefix(line: &str) -> Option<(usize, u8, usize, &str)> {
-    let indent = line
-        .bytes()
-        .take(4)
-        .take_while(|&byte| byte == b' ')
-        .count();
-    if indent == 4 {
-        return None;
-    }
-    let line = &line[indent..];
-    let kind = *line.as_bytes().first()?;
-    if !matches!(kind, b'`' | b'~') {
-        return None;
-    }
-    let width = line.bytes().take_while(|&byte| byte == kind).count();
-    // The counted prefix is ASCII, so width is a valid character boundary.
-    (width >= 3).then(|| (indent, kind, width, &line[width..]))
 }
 
 #[cfg(test)]

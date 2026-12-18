@@ -28,9 +28,13 @@ The candidate also accepts the same read-only event and checkpoint inputs:
   `--recover-incomplete-tail` is explicit.
 - `rejentt --take-terminal --follow-events-fd FD` follows a caller-owned
   nonblocking pipe; it supports the separate `--ready-fd FD` handshake.
-  Closing the viewer does not cancel the producer.
+  Closing the viewer does not cancel the producer. Press `d` to fold complete
+  diff fences while preserving the original capture.
+- `rejentt --take-terminal --read-local WORKSPACE` reads one explicitly
+  submitted workspace-relative path at a time using the existing bounded
+  local task host. No provider is started and no write is granted.
 
 The bounded parser, descriptor checks and checkpoint access remain shared.
 The existing bundle and `rejentt-tui` still work during qualification. This
-covers read-only text, status and scrolling; parity for diff folding, all
-existing opt-in modes, and native Windows remains separate.
+covers read-only text, status, scrolling and diff folding; the original
+opt-in bundle still provides its existing preview modes and Windows entry.

@@ -14,9 +14,11 @@ fn main() {
             .first()
             .is_some_and(|arg| arg == "--inspect-checkpoint")
             || (args.first().is_some_and(|arg| arg == "--take-terminal")
-                && args
-                    .get(1)
-                    .is_some_and(|arg| arg == "--view-events-fd" || arg == "--follow-events-fd"));
+                && args.get(1).is_some_and(|arg| {
+                    arg == "--view-events-fd"
+                        || arg == "--follow-events-fd"
+                        || arg == "--read-local"
+                }));
         if viewer {
             if let Err(error) = launch_chat("rejentt-opentui-shell", &args, None) {
                 eprintln!("rejentt: {error}");

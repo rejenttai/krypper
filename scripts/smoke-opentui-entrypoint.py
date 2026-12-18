@@ -77,7 +77,7 @@ def smoke_viewers(binary, workspace, env):
 
     event = (json.dumps({
         "version": 1, "sequence": 1, "type": "text_delta",
-        "item_id": "example", "text": "Recorded viewer fixture",
+        "item_id": "example", "text": "Recorded viewer fixture\n```diff\n- old\n+ new\n```\n",
     }) + "\n").encode()
     capture = Path(workspace) / "capture.jsonl"
     capture.write_bytes(event)
@@ -87,6 +87,8 @@ def smoke_viewers(binary, workspace, env):
             data = bytearray()
             read_until(fd, data, b"Recorded events (read-only)")
             read_until(fd, data, b"Recorded viewer fixture")
+            os.write(fd, b"d")
+            read_until(fd, data, b"[Diff hidden]")
             os.write(fd, b"\x1b")
             read_until(fd, data, b"\x1b[?1049l")
         assert source.tell() == 0
@@ -117,6 +119,24 @@ def smoke_viewers(binary, workspace, env):
     print("PASS: recorded/live OpenTUI viewers, caller readiness and restoration")
 
 
+def smoke_local_read(binary, workspace, env):
+    path = Path(workspace) / "fixture.txt"
+    secret = b"local-read-fixture-not-for-display"
+    path.write_bytes(secret)
+    with native_terminal(binary, ["--take-terminal", "--read-local", workspace], workspace, env) as fd:
+        data = bytearray()
+        read_until(fd, data, b"Local read (read-only)")
+        os.write(fd, b"fixture.txt\r")
+        # The incremental renderer may reuse the initial "Read" cells.
+        read_until(fd, data, b" completed")
+        read_until(fd, data, b"[File read]")
+        assert secret not in data
+        os.write(fd, b"\x1b")
+        read_until(fd, data, b"\x1b[?1049l")
+    assert path.read_bytes() == secret
+    print("PASS: local read via native OpenTUI, no file mutation or content disclosure")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
@@ -141,6 +161,7 @@ def main():
             os.write(fd, b"\x03")
             read_until(fd, data, b"\x1b[?1049l")
         smoke_viewers(binary, workspace, env)
+        smoke_local_read(binary, workspace, env)
     print("PASS: bare rejentt opened OpenTUI, echoed a draft, and restored the terminal")
 
 

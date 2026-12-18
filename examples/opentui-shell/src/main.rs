@@ -10,6 +10,11 @@ mod streaming_presentation;
     any(target_os = "linux", target_os = "macos")
 ))]
 mod event_viewer;
+#[cfg(all(
+    feature = "runtime-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod local_read_view;
 #[allow(dead_code)]
 mod motion;
 #[cfg(feature = "runtime-host")]
@@ -543,6 +548,11 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         any(target_os = "linux", target_os = "macos")
     ))]
     if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        if let [_, mode, workspace] = args.as_slice() {
+            if mode == "--read-local" {
+                return local_read_view::run(std::path::Path::new(workspace));
+            }
+        }
         return event_viewer::run(&args);
     }
     let runtime_requested = match args.as_slice() {
