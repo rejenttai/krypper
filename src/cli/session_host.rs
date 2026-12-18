@@ -317,6 +317,98 @@ pub fn run_tui_session_message_events(
     run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
 }
 
+/// Work mode selected by the user, independent of Permissions. The selection
+/// is copied once when a turn is admitted and cannot change mid-dispatch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TuiWorkMode {
+    Build,
+    Plan,
+}
+
+impl TuiWorkMode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Build => "Build",
+            Self::Plan => "Plan",
+        }
+    }
+}
+
+/// Runtime-owned mode selection for a single native chat session. This does
+/// not save preferences or affect other CLI/frontend invocations.
+pub struct TuiWorkModeState(TuiWorkMode);
+
+impl TuiWorkModeState {
+    pub fn new() -> Self {
+        Self(TuiWorkMode::Plan)
+    }
+
+    pub fn selected(&self) -> TuiWorkMode {
+        self.0
+    }
+
+    /// Only the embedding that actually supplies per-action approvals may
+    /// make Build available.
+    pub fn select(
+        &mut self,
+        mode: TuiWorkMode,
+        supports_build_approvals: bool,
+    ) -> io::Result<TuiWorkMode> {
+        if mode == TuiWorkMode::Build && !supports_build_approvals {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Build requires workspace approval support",
+            ));
+        }
+        self.0 = mode;
+        Ok(self.0)
+    }
+}
+
+impl Default for TuiWorkModeState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Decision for one exact registered workspace mutation. Errors deny the
+/// action and surface an unavailable frontend. No process requests are routed.
+pub type TuiBuildApproval<'a> = crate::harness::execution::PermissionPrompt<'a>;
+
+pub fn run_tui_work_mode_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    mode: TuiWorkMode,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    let input = [InputPart::Text(goal)];
+    let approval = match (mode, approval) {
+        (TuiWorkMode::Build, Some(approval)) => Some(approval),
+        (TuiWorkMode::Plan, _) => None,
+        (TuiWorkMode::Build, None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Build requires workspace approval support",
+            ))
+        }
+    };
+    run_session_message_turn_with_mode(
+        workspace,
+        route,
+        &input,
+        &mut sink,
+        cancellation,
+        true,
+        true,
+        Some(mode),
+        approval,
+    )
+}
+
 /// The authoritative turn result and a separate checkpoint write outcome.
 pub struct ChatMessageTurn {
     pub turn: MessageTurn,
@@ -551,6 +643,31 @@ fn run_session_message_turn(
     report_usage: bool,
     allow_catalog_profile: bool,
 ) -> io::Result<MessageTurn> {
+    run_session_message_turn_with_mode(
+        workspace,
+        route,
+        input,
+        events,
+        cancellation,
+        report_usage,
+        allow_catalog_profile,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_session_message_turn_with_mode(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    input: &[InputPart<'_>],
+    events: &mut dyn Write,
+    cancellation: &LocalReadCancellation,
+    report_usage: bool,
+    allow_catalog_profile: bool,
+    mode: Option<TuiWorkMode>,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+) -> io::Result<MessageTurn> {
     use crate::brain::ModelProvider;
 
     let goal = prepare_text_input(input)
@@ -589,10 +706,22 @@ fn run_session_message_turn(
             "catalog session providers require the TUI feature",
         ));
     };
+    let plan_goal;
+    let goal = if mode == Some(TuiWorkMode::Plan) {
+        plan_goal = format!("Plan this request. Inspect only as needed and return an actionable plan; do not implement it.\n\nUser request:\n{goal}");
+        plan_goal.as_str()
+    } else {
+        goal
+    };
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
-    let execution = super::task::run_pinned_frontend_task(
+    let mut approval = approval;
+    let has_approval = approval.is_some();
+    let mut relay = |task_id, turn_id, action: &crate::agent_loop::WorkspaceAction| {
+        approval.as_deref_mut().ok_or(())?(task_id, turn_id, action)
+    };
+    let execution = super::task::run_pinned_frontend_task_with_build_prompt(
         &args,
         events,
         session,
@@ -600,8 +729,11 @@ fn run_session_message_turn(
         &|session_id, task_id, turn_id, result| {
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
-        report_usage,
-        profile_source,
+        super::task::PinnedFrontendOptions {
+            frontend_usage: report_usage,
+            profile_source,
+            workspace_build_prompt: has_approval.then_some(&mut relay),
+        },
     );
     complete_frontend_result(execution, answer.into_inner())
 }

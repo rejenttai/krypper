@@ -478,6 +478,11 @@ where
         TaskCancellationSignal::register(cancellation)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
+    let mut workspace_build_prompt = host.workspace_build_prompt;
+    let has_workspace_build_prompt = workspace_build_prompt.is_some();
+    let mut workspace_build_approval = |task_id, turn_id, action: &WorkspaceAction| {
+        workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
+    };
     let mut permission_gate = match offline_process_configuration.as_ref() {
         Some(configuration) => ActionPermissionGate::with_offline_policy(
             permission_mode,
@@ -488,7 +493,11 @@ where
         None => ActionPermissionGate::new(permission_mode, false, None),
     };
     if host.workspace_reads_only {
-        permission_gate = permission_gate.with_workspace_reads_only();
+        permission_gate = if has_workspace_build_prompt {
+            permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
+        } else {
+            permission_gate.with_workspace_reads_only()
+        };
     }
     let mut writers = TaskOutput::new(output, error, json);
     writeln!(

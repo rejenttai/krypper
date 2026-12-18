@@ -3,7 +3,9 @@
 
 use crate::Shell;
 use opentui::prelude::*;
-use rejentt::cli::{configured_session_model_groups_for_current_user, PendingCatalogProfile};
+use rejentt::cli::{
+    configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiWorkMode,
+};
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
     provider_directory::{
@@ -139,15 +141,17 @@ pub(crate) enum Command {
     Connect,
     Models,
     Settings,
+    Mode,
 }
 
 impl Command {
-    const ALL: [Self; 3] = [Self::Connect, Self::Models, Self::Settings];
+    const ALL: [Self; 4] = [Self::Connect, Self::Models, Self::Settings, Self::Mode];
 
     pub(crate) fn slash(self) -> &'static str {
         match self {
             Self::Connect => "/connect",
             Self::Models => "/models",
+            Self::Mode => "/mode",
             Self::Settings => "/settings",
         }
     }
@@ -156,6 +160,7 @@ impl Command {
         match self {
             Self::Connect => "Connect provider",
             Self::Models => "Switch model",
+            Self::Mode => "Mode",
             Self::Settings => "Open settings",
         }
     }
@@ -179,7 +184,12 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
     let order = if slash {
         Command::ALL
     } else {
-        [Command::Models, Command::Connect, Command::Settings]
+        [
+            Command::Models,
+            Command::Connect,
+            Command::Settings,
+            Command::Mode,
+        ]
     };
     order
         .into_iter()
@@ -220,6 +230,7 @@ enum Target {
     Command(Command),
     FollowUpSettings,
     FollowUp(FollowUpBehavior),
+    WorkMode(TuiWorkMode),
 }
 
 #[derive(Clone)]
@@ -320,13 +331,12 @@ impl Browser {
                 .grow(1.0)
                 .truncate(true);
             // Keep aliases in the row for filtering, not as visible menu shortcuts.
-            let detail_text = if matches!(&row.target, Target::Command(_))
-                && row.description.starts_with('/')
-            {
-                ""
-            } else {
-                row.description.as_str()
-            };
+            let detail_text =
+                if matches!(&row.target, Target::Command(_)) && row.description.starts_with('/') {
+                    ""
+                } else {
+                    row.description.as_str()
+                };
             let detail = Text::new(app, detail_text.to_owned())
                 .fg(crate::RejenttDark::SECONDARY)
                 .max_width(Length::percent(45.0))
@@ -663,6 +673,7 @@ enum Page {
     AzureMapping(String),
     Review(PendingCatalogProfile),
     Info,
+    BuildApproval,
 }
 
 pub(crate) enum MenuAction {
@@ -670,6 +681,8 @@ pub(crate) enum MenuAction {
     Close,
     Select(SessionModelRoute),
     SetFollowUp(FollowUpBehavior),
+    SetMode(TuiWorkMode),
+    ApproveBuild(bool),
 }
 
 struct BrowseSnapshot {
@@ -693,6 +706,7 @@ pub(crate) struct ProviderMenu {
     browser: Rc<RefCell<Browser>>,
     page: Page,
     follow_up: FollowUpBehavior,
+    work_mode: TuiWorkMode,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
@@ -795,6 +809,7 @@ impl ProviderMenu {
             browser,
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
+            work_mode: TuiWorkMode::Plan,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
             history: Vec::new(),
@@ -851,8 +866,13 @@ impl ProviderMenu {
             return;
         }
         let width = dialog_width(DIALOG_WIDTH, cols);
-        let top = rows / 4;
-        let height = rows.saturating_sub(top).max(1);
+        let (top, height) = if matches!(self.page, Page::BuildApproval) {
+            let height = rows.saturating_sub(2).clamp(1, 16);
+            (rows.saturating_sub(height) / 2, height)
+        } else {
+            let top = rows / 4;
+            (top, rows.saturating_sub(top).max(1))
+        };
         self.panel
             .position(Edge::Left, cols.saturating_sub(width) / 2)
             .position(Edge::Top, top)
@@ -913,6 +933,12 @@ impl ProviderMenu {
         self.heading.set_text(title).visible(true);
         self.input.set_value("").placeholder(placeholder);
         self.list.visible(false);
+        self.details
+            .wrap(if matches!(self.page, Page::BuildApproval) {
+                WrapMode::Char
+            } else {
+                WrapMode::Word
+            });
         self.details.set_text(hint);
         self.details.visible(true);
         self.browser.borrow_mut().rows.clear();
@@ -983,8 +1009,59 @@ impl ProviderMenu {
         match command {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
+            Command::Mode => self.open_mode(app),
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
+        true
+    }
+
+    pub(crate) fn set_mode(&mut self, mode: TuiWorkMode) {
+        self.work_mode = mode;
+    }
+
+    fn open_mode(&mut self, app: &App) {
+        let rows = [TuiWorkMode::Build, TuiWorkMode::Plan]
+            .into_iter()
+            .map(|mode| Row {
+                label: mode.label().into(),
+                description: match mode {
+                    TuiWorkMode::Build => "Confirm each edit",
+                    TuiWorkMode::Plan => "No file edits",
+                }
+                .into(),
+                category: String::new(),
+                target: Target::WorkMode(mode),
+            })
+            .collect();
+        self.show_rows(app, "Mode", rows);
+        let mut browser = self.browser.borrow_mut();
+        let chosen = if self.work_mode == TuiWorkMode::Plan {
+            1
+        } else {
+            0
+        };
+        browser.select(app, &self.list, chosen);
+    }
+
+    pub(crate) fn open_build_approval(&mut self, app: &App, preview: &str) -> bool {
+        let (cols, rows) = app.size();
+        if cols < 36
+            || rows < 14
+            || preview.is_empty()
+            || preview.len() > 100
+            || !preview.is_ascii()
+            || preview.bytes().any(|b| b.is_ascii_control())
+        {
+            return false;
+        }
+        self.history.clear();
+        self.show_form(
+            app,
+            Page::BuildApproval,
+            "Approve workspace change?",
+            preview,
+            "Type approve · Esc denies",
+        );
         true
     }
 
@@ -1176,6 +1253,12 @@ impl ProviderMenu {
         match &self.page {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
+            Page::BuildApproval => {
+                let (cols, rows) = app.size();
+                MenuAction::ApproveBuild(
+                    cols >= 36 && rows >= 14 && self.input.value() == "approve",
+                )
+            }
             Page::Browse => {
                 if !self.browse_has_row_space(app) {
                     return MenuAction::Stay;
@@ -1201,6 +1284,11 @@ impl ProviderMenu {
                                 self.follow_up_capabilities,
                                 self.busy,
                             );
+                        }
+                    }
+                    Some(Target::WorkMode(mode)) => {
+                        if !self.busy {
+                            return MenuAction::SetMode(mode);
                         }
                     }
                     Some(Target::FollowUpSettings) => {
@@ -1674,7 +1762,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        assert_eq!(menu.browser.borrow().rows.len(), 4);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -1684,11 +1772,83 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 3);
+        assert_eq!(menu.browser.borrow().rows.len(), 4);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
         assert_eq!(shell.draft.text(), "retained draft");
+    }
+
+    #[test]
+    fn work_mode_menu_shows_runtime_selection_and_can_select_build() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_mode(TuiWorkMode::Plan);
+        assert!(menu.open_command(
+            &app,
+            Command::Mode,
+            FollowUpBehavior::default(),
+            FollowUpCapabilities::default(),
+            false
+        ));
+        app.render();
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetMode(TuiWorkMode::Plan)
+        ));
+        menu.move_selection(&app, false);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetMode(TuiWorkMode::Build)
+        ));
+        assert_eq!(Command::parse("/mode"), Some(Command::Mode));
+        assert_eq!(Command::parse("draft /mode"), None);
+        assert!(slash_query("draft /mode").is_none());
+    }
+
+    #[test]
+    fn build_approval_requires_explicit_input_and_resets_for_each_request() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_build_approval(&app, "Create notes.txt");
+        app.render();
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ApproveBuild(false)
+        ));
+        menu.input.set_value("approve");
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ApproveBuild(true)
+        ));
+        menu.open_build_approval(&app, "Modify README.md");
+        app.render();
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ApproveBuild(false)
+        ));
+    }
+
+    #[test]
+    fn smallest_actionable_build_dialog_shows_the_whole_bounded_preview() {
+        let app = TestApp::new(36, 14);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        let preview = format!("START{}END", "x".repeat(92));
+        assert!(menu.open_build_approval(&app, &preview));
+        let frame = app.render();
+        let all_rows = (0..14).map(|y| frame.row(y)).collect::<Vec<_>>().join("\n");
+        assert!(all_rows.contains("START") && all_rows.contains("END"));
+        assert_eq!(all_rows.bytes().filter(|b| *b == b'x').count(), 92);
+        menu.input.set_value("approve");
+        app.resize(35, 14);
+        menu.resize(35, 14);
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::ApproveBuild(false)
+        ));
     }
 
     #[test]

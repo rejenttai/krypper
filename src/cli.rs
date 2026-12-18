@@ -41,8 +41,10 @@ pub use self::session_host::run_session_input_events;
 pub use self::session_host::{
     run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
     run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
-    run_tui_session_turn, ChatMessageTurn, FinalMessage, LocalReadCancellation, LocalReadWorkspace,
-    MessageTurn, SessionTurn, TuiChatMessageTurn, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
+    run_tui_session_turn, run_tui_work_mode_message_events, ChatMessageTurn, FinalMessage,
+    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiBuildApproval,
+    TuiChatMessageTurn, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn, TuiWorkMode,
+    TuiWorkModeState,
 };
 mod task_routing_state;
 use self::help::{

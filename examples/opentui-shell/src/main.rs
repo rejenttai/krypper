@@ -48,6 +48,10 @@ struct Shell {
     draft: Textarea,
     composer: View,
     #[cfg(feature = "runtime-host")]
+    work_mode: Rc<Cell<Option<&'static str>>>,
+    #[cfg(feature = "runtime-host")]
+    mode_room: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
     slash_slot: View,
     #[cfg(feature = "runtime-host")]
     slash_rows: Rc<Cell<u16>>,
@@ -131,6 +135,10 @@ impl Shell {
             draft,
             composer,
             #[cfg(feature = "runtime-host")]
+            work_mode: Rc::new(Cell::new(None)),
+            #[cfg(feature = "runtime-host")]
+            mode_room: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
             slash_slot,
             #[cfg(feature = "runtime-host")]
             slash_rows: Rc::new(Cell::new(0)),
@@ -194,6 +202,19 @@ impl Shell {
             .visible(self.token_room.get() && !self.tokens.text().is_empty());
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn set_work_mode(&self, label: Option<&'static str>) {
+        self.work_mode.set(label);
+        self.layout_work_mode();
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn layout_work_mode(&self) {
+        let title = self.work_mode.get().filter(|_| self.mode_room.get());
+        self.composer
+            .bottom_title(title.map_or_else(String::new, |label| format!(" {label} ")));
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
@@ -223,6 +244,11 @@ impl Shell {
         self.composer
             .border_sides(if border { Sides::ALL } else { Sides::NONE })
             .padding_x(inset);
+        #[cfg(feature = "runtime-host")]
+        {
+            self.mode_room.set(border && cols >= 11);
+            self.layout_work_mode();
+        }
         // The status strip shares the composer's inner edges, not its border.
         self.status.widget().padding_x(u16::from(border) + inset);
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
@@ -278,6 +304,7 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .row()
         .bg(theme.background)
         .border(BorderStyle::Rounded)
+        .bottom_title_alignment(Alignment::Right)
         .border_color(RejenttDark::COMPOSER_BORDER)
         .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
@@ -466,6 +493,26 @@ mod tests {
         assert!(bottom.contains('╰') && bottom.contains('╯'));
         assert!(area.screen_y + f64::from(area.height) <= 21.0);
         assert!(shell.draft.text().is_empty());
+    }
+
+    #[cfg(feature = "runtime-host")]
+    #[test]
+    fn runtime_mode_uses_right_side_of_bottom_border_without_moving_the_editor() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("Keep this draft");
+        shell.set_work_mode(Some("Build"));
+        let frame = app.render();
+        let area = shell.composer.rect();
+        let row = (area.screen_y + f64::from(area.height) - 1.0) as u32;
+        let bottom = frame.row(row);
+        assert!(bottom.find("Build").unwrap() > 40);
+        assert!(bottom.contains('╯'));
+        shell.set_work_mode(Some("Plan"));
+        assert!(app.render().row(row).contains("Plan"));
+        assert_eq!(shell.draft.text(), "Keep this draft");
+        shell.set_work_mode(None);
+        assert!(!app.render().row(row).contains("Plan"));
     }
 
     #[test]
