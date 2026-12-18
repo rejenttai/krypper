@@ -5,6 +5,8 @@
 //! request and only reaches the host after TaskSession's Full Access authorization.
 
 mod shell;
+#[cfg(windows)]
+mod windows;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 #[cfg(unix)]
@@ -380,7 +382,7 @@ pub(crate) fn run_observed(
     )
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 fn run_with_limits(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
@@ -736,7 +738,26 @@ fn run_with_limits_and_observer(
     result
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn run_with_limits_and_observer(
+    request: &HostProcessRequest,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: Duration,
+    output_limit: usize,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    windows::run_with_limits_and_observer(
+        request,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+    )
+}
+
+#[cfg(not(any(unix, windows)))]
 fn run_with_limits_and_observer(
     _request: &HostProcessRequest,
     _cancelled: Arc<AtomicBool>,

@@ -91,6 +91,15 @@ zbus-secret-service-keyring-store = { version = "1.0.1", default-features = fals
 apple-native-keyring-store = { version = "1.0.3", features = ["keychain"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 windows-native-keyring-store = "1.1.0"
 
 [dev-dependencies]
