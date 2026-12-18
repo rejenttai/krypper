@@ -1,4 +1,10 @@
-//! Narrow task host entry for the interactive frontend's local read pilot.
+//! Renderer-independent session host over the existing runtime and task runner.
+//! Legacy TUI-named entry points are compatibility shims, not UI policy.
+
+pub use ChatMessageTurn as TuiChatMessageTurn;
+pub use FinalMessage as TuiFinalMessage;
+pub use MessageTurn as TuiMessageTurn;
+pub use SessionTurn as TuiSessionTurn;
 
 use crate::task_lifecycle::TaskSession;
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
@@ -218,7 +224,7 @@ pub fn run_tui_local_model_read_only(
 }
 
 /// An actual task outcome and optional final reply, separate from JSONL history.
-pub struct TuiSessionTurn {
+pub struct SessionTurn {
     pub exit_code: i32,
     pub final_answer: Option<String>,
 }
@@ -228,7 +234,7 @@ pub struct TuiSessionTurn {
 /// The tuple (session_id, task_id, turn_id) identifies this final reply only;
 /// multiple assistant items within a turn require a separate item identity.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TuiFinalMessage {
+pub struct FinalMessage {
     pub session_id: uuid::Uuid,
     pub task_id: uuid::Uuid,
     pub turn_id: uuid::Uuid,
@@ -237,9 +243,9 @@ pub struct TuiFinalMessage {
     pub truncated: bool,
 }
 
-pub struct TuiMessageTurn {
+pub struct MessageTurn {
     pub exit_code: i32,
-    pub final_message: Option<TuiFinalMessage>,
+    pub final_message: Option<FinalMessage>,
     /// An incomplete presentation stream does not invalidate this host result.
     /// Never replay task effects to recover an undelivered notification.
     pub event_delivery_error: Option<io::Error>,
@@ -255,7 +261,7 @@ pub fn run_tui_session_turn(
     goal: &str,
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-) -> io::Result<TuiSessionTurn> {
+) -> io::Result<SessionTurn> {
     let turn = run_session_message_turn(
         workspace,
         route,
@@ -265,7 +271,7 @@ pub fn run_tui_session_turn(
         false,
         true,
     )?;
-    Ok(TuiSessionTurn {
+    Ok(SessionTurn {
         exit_code: turn.exit_code,
         final_answer: turn.final_message.map(|message| message.text),
     })
@@ -284,7 +290,7 @@ pub fn run_tui_session_message_turn(
     goal: &str,
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     run_session_message_turn(
         workspace,
         route,
@@ -306,21 +312,160 @@ pub fn run_tui_session_message_events(
     goal: &str,
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+/// The authoritative turn result and a separate checkpoint write outcome.
+pub struct ChatMessageTurn {
+    pub turn: MessageTurn,
+    pub save_error: Option<io::Error>,
+    pub context: super::ChatContextReport,
+    pub title_job: Option<super::ThreadTitleJob>,
+    pub title_error: Option<io::Error>,
+}
+
+/// Execute a submission through the existing task host while borrowing the
+/// chat's TaskSession. No new TaskSession is created here. The read-only
+/// permission boundary and existing per-invocation cancellation are retained.
+///
+/// Previous completed user messages and canonical final replies are projected
+/// into the model goal under a conservative catalog-derived history budget.
+/// When the estimated budget is exceeded, a tool-free semantic summary is
+/// prepared using the authorized connection. This is not provider-native replay.
+pub fn run_chat_session_message_events(
+    chat: &mut super::ChatSession,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<ChatMessageTurn> {
+    use crate::brain::ModelProvider;
+
+    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a built-in session provider",
+        )
+    })?;
+    crate::brain::validate_model_name_for_provider(&route.model, provider)
+        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
+        .map_err(io::Error::other)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            InputError::IncompatibleTextToolModel,
+        ));
+    }
+    validate_model_goal(goal)?;
+    let first_submission = !chat.has_first_submission();
+    let previous_count = chat.session().list_tasks().len();
+    let context_report = std::cell::RefCell::new(None);
+    let args = session_turn_arguments(route, goal);
+    let admitted = std::cell::Cell::new(false);
+    let prepared = std::cell::RefCell::new(None);
+    let title = std::cell::RefCell::new(None);
+    let mut deliver_admission = |frame: crate::streaming::StreamEnvelope| {
+        let starting = matches!(
+            frame.event,
+            crate::streaming::StreamEvent::TurnStarted { .. }
+        );
+        if starting && !admitted.get() && cancellation.requested() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "chat admission cancelled",
+            ));
+        }
+        deliver(frame)?;
+        if starting && !admitted.replace(true) && !cancellation.requested() {
+            *title.borrow_mut() = prepared.borrow_mut().take().map(
+                |request: io::Result<super::thread_title::PreparedTitle>| {
+                    request.and_then(super::thread_title::PreparedTitle::start)
+                },
+            );
+        }
+        Ok(())
+    };
+    let mut sink = FrontendFrameSink::new(&mut deliver_admission);
+    let answer = std::cell::RefCell::new(None);
+    let execution = super::task::run_pinned_frontend_task_in_chat(
+        &args,
+        &mut sink,
+        super::task::RetainedChat {
+            chat,
+            route,
+            cancelled: &|| cancellation.requested(),
+            report: &context_report,
+            on_admission: &|admitted, source| {
+                if first_submission && !cancellation.requested() {
+                    *prepared.borrow_mut() = Some(super::thread_title::PreparedTitle::prepare(
+                        admitted, source,
+                    ));
+                }
+            },
+        },
+        &|flag| cancellation.bind(flag),
+        &|session_id, task_id, turn_id, result| {
+            *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
+        },
+    );
+    if !admitted.get() {
+        // No decision or title request can run before the initial delivery
+        // succeeds. Roll back only the new, unexecuted task.
+        chat.restore_unadmitted(previous_count, first_submission)?;
+    }
+    let turn = match complete_frontend_result(execution, answer.into_inner()) {
+        Ok(turn) => turn,
+        Err(cause) => {
+            if let Err(recovery) = chat.finalize_failed_submission(previous_count, first_submission)
+            {
+                return Err(io::Error::new(
+                    cause.kind(),
+                    format!("{cause}; chat recovery failed: {}", recovery.kind()),
+                ));
+            }
+            return Err(cause);
+        }
+    };
+    let save_error = if turn.exit_code != 0 {
+        chat.finalize_failed_submission(previous_count, first_submission)
+            .err()
+    } else {
+        chat.save().err()
+    };
+    let (title_job, title_error) = if save_error.is_none() && !cancellation.requested() {
+        match title.into_inner() {
+            Some(Ok(job)) => (Some(job), None),
+            Some(Err(error)) => (None, Some(error)),
+            None => (None, None),
+        }
+    } else {
+        (None, None)
+    };
+    Ok(ChatMessageTurn {
+        turn,
+        save_error,
+        context: context_report
+            .into_inner()
+            .ok_or_else(|| io::Error::other("runtime did not prepare chat context"))?,
+        title_job,
+        title_error,
+    })
 }
 
 /// Submit ordered input against the existing explicit session route. Text is
 /// the only executable input today; asset references never cause I/O. The
 /// caller still owns the surrounding thread/UI, and receives typed metadata.
+#[cfg(feature = "tui")]
 pub fn run_session_input_events(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     input: &[InputPart<'_>],
     cancellation: &LocalReadCancellation,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     run_session_message_turn(
         workspace,
@@ -405,7 +550,7 @@ fn run_session_message_turn(
     cancellation: &LocalReadCancellation,
     report_usage: bool,
     allow_catalog_profile: bool,
-) -> io::Result<TuiMessageTurn> {
+) -> io::Result<MessageTurn> {
     use crate::brain::ModelProvider;
 
     let goal = prepare_text_input(input)
@@ -429,12 +574,20 @@ fn run_session_message_turn(
                 "expected a built-in session provider",
             ));
         }
-        Some(super::model_selection::prepare_session_profile_source(
-            &route.provider,
-            &route.model,
-            SESSION_MAX_ACTIONS,
-            route.connection_binding,
-        )?)
+        #[cfg(feature = "tui")]
+        {
+            Some(super::model_selection::prepare_session_profile_source(
+                &route.provider,
+                &route.model,
+                SESSION_MAX_ACTIONS,
+                route.connection_binding,
+            )?)
+        }
+        #[cfg(not(feature = "tui"))]
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "catalog session providers require the TUI feature",
+        ));
     };
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
@@ -455,8 +608,8 @@ fn run_session_message_turn(
 
 fn complete_frontend_result(
     execution: io::Result<i32>,
-    final_message: Option<TuiFinalMessage>,
-) -> io::Result<TuiMessageTurn> {
+    final_message: Option<FinalMessage>,
+) -> io::Result<MessageTurn> {
     let (exit_code, event_delivery_error) = match execution {
         Ok(code) => (code, None),
         Err(cause) => {
@@ -469,7 +622,7 @@ fn complete_frontend_result(
             (failure.exit_code, Some(cause))
         }
     };
-    Ok(TuiMessageTurn {
+    Ok(MessageTurn {
         exit_code,
         final_message,
         event_delivery_error,
@@ -508,13 +661,13 @@ fn final_message(
     task_id: uuid::Uuid,
     turn_id: uuid::Uuid,
     result: &str,
-) -> TuiFinalMessage {
+) -> FinalMessage {
     let mut clean = result.chars().filter(|ch| {
         !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
             || *ch == '\n'
     });
     let text = clean.by_ref().take(4096).collect();
-    TuiFinalMessage {
+    FinalMessage {
         session_id,
         task_id,
         turn_id,
@@ -557,7 +710,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
     fn typed_submission_rejects_non_executable_input_before_binding_or_delivery() {
         let root = crate::test_support::TempDir::with_prefix("rejentt-typed-admission-");
         let workspace = super::LocalReadWorkspace::capture(root.path()).unwrap();
