@@ -24,6 +24,10 @@ impl RejenttDark {
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
     #[cfg(feature = "runtime-host")]
     pub(super) const MENU_OVERLAY: Color = Color::rgba(0, 0, 0, 115);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const MENU_ACTIVE_DESCRIPTION: Color = Color::hex(0x7ab8ff);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const MENU_HIGHLIGHT: Color = Color::hex(0x39393d);
 
     pub(super) fn shortcut(
         prefix: impl Into<String>,

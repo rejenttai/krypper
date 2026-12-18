@@ -111,7 +111,6 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
         u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
     });
     let reserve = u16::from(menu_hints_fit(cols, rows))
-        + u16::from(browser.detail_fits(cols, rows))
         + if browser.full_disclosure && full_notice_fits(cols, rows) {
             FULL_NOTICE_ROWS
         } else {
@@ -132,7 +131,6 @@ fn layout_browse(
     rows: u16,
 ) {
     let geometry = browse_geometry(heading, browser, cols, rows);
-    browser.show_selected_description(cols, rows);
     panel
         .position(Edge::Left, geometry.left)
         .position(Edge::Top, geometry.top)
@@ -372,34 +370,9 @@ struct Browser {
     full_disclosure: bool,
     full_fit: bool,
     slash_popup: bool,
-    selection_detail: Option<Text>,
 }
 
 impl Browser {
-    fn detail_fits(&self, cols: u16, rows: u16) -> bool {
-        cols >= 32
-            && rows >= if self.full_disclosure { 18 } else { 12 }
-            && self.selection_detail.is_some()
-            && self.selected_row(self.selected_index).is_some()
-    }
-
-    fn show_selected_description(&self, cols: u16, rows: u16) {
-        let has_footer = self.detail_fits(cols, rows);
-        if let Some(detail) = &self.selection_detail {
-            detail.visible(has_footer);
-        }
-        for (index, item) in self.items.iter().enumerate() {
-            // A settings value is not an explanation. Keep it discoverable
-            // while only the focused option gets descriptive text.
-            item.detail.visible(
-                item.is_setting_value
-                    || (!has_footer
-                        && index == self.selected_index
-                        && self.selected_row(index).is_some()),
-            );
-        }
-    }
-
     // Render real category headings separately from selectable rows. Use
     // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
@@ -559,7 +532,6 @@ impl Browser {
         }
         list.scroll_to(0.0, 0.0);
         browser.select(app, list, selected);
-        browser.show_selected_description(app.size().0, app.size().1);
     }
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
@@ -569,13 +541,10 @@ impl Browser {
         let theme = app.theme();
         self.selected_index = index;
         self.selected_target = self.selected(index);
-        if let (Some(detail), Some(row)) = (&self.selection_detail, self.selected_row(index)) {
-            detail.set_text(row.selection_explanation());
-        }
         for (position, item) in self.items.iter().enumerate() {
             let active = position == index;
             let background = if active {
-                theme.highlight_bg
+                crate::RejenttDark::MENU_HIGHLIGHT
             } else {
                 theme.surface
             };
@@ -587,14 +556,16 @@ impl Browser {
             item.container.bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
-                .fg(if active {
+                .visible(active || item.is_setting_value)
+                .fg(if active && !item.is_setting_value {
+                    crate::RejenttDark::MENU_ACTIVE_DESCRIPTION
+                } else if active {
                     foreground
                 } else {
                     crate::RejenttDark::SECONDARY
                 })
                 .bg(background);
         }
-        self.show_selected_description(app.size().0, app.size().1);
         self.keep_selection_visible(list);
     }
 
@@ -882,7 +853,6 @@ pub(crate) struct ProviderMenu {
     list: ScrollBox,
     content: View,
     details: Text,
-    selection_detail: Text,
     full_disclosure: Text,
     key_hints: Text,
     browser: Rc<RefCell<Browser>>,
@@ -946,12 +916,6 @@ impl ProviderMenu {
             .min_height(0)
             .grow(1.0)
             .visible(false);
-        let selection_detail = Text::new(app, "")
-            .fg(theme.muted)
-            .height(1)
-            .shrink(0.0)
-            .truncate(true)
-            .visible(false);
         let full_disclosure = Text::new(app, FULL_NOTICE)
             .fg(theme.foreground)
             .wrap(WrapMode::Word)
@@ -981,16 +945,12 @@ impl ProviderMenu {
             .min_height(0)
             .child(&header)
             .child(&list)
-            .child(&selection_detail)
             .child(&full_disclosure)
             .child(&key_hints)
             .child(&details)
             .visible(false);
         shell.root.child(&backdrop).child(&panel);
-        let browser = Rc::new(RefCell::new(Browser {
-            selection_detail: Some(selection_detail.clone()),
-            ..Browser::default()
-        }));
+        let browser = Rc::new(RefCell::new(Browser::default()));
         let filter = browser.clone();
         let results = list.clone();
         let entries = content.clone();
@@ -1021,7 +981,6 @@ impl ProviderMenu {
             list,
             content,
             details,
-            selection_detail,
             full_disclosure,
             key_hints,
             browser,
@@ -1097,10 +1056,6 @@ impl ProviderMenu {
         self.key_hints.visible(show_keys);
         if show_keys {
             let mut hints = crate::RejenttDark::shortcut("", "↑/↓", " move  ");
-            if cols >= 60 {
-                hints.extend(crate::RejenttDark::shortcut("", "PgUp/PgDn", " page  "));
-                hints.extend(crate::RejenttDark::shortcut("", "Home/End", " jump  "));
-            }
             hints.extend(crate::RejenttDark::shortcut("", "Enter", " select"));
             self.key_hints.set_text(hints);
         }
@@ -1192,7 +1147,6 @@ impl ProviderMenu {
         self.heading.set_text(title).visible(true);
         self.input.set_value("").placeholder(placeholder);
         self.list.visible(false);
-        self.selection_detail.visible(false);
         self.details
             .wrap(if matches!(self.page, Page::BuildApproval) {
                 WrapMode::Char
@@ -2135,15 +2089,44 @@ mod tests {
         assert!(frame.contains("Switch model"));
         assert!(frame.contains("Choose a configured model."));
         assert!(!frame.contains("Check provider setup options."));
-        assert!(frame.contains("PgUp/PgDn"));
+        assert!(!frame.contains("PgUp/PgDn"));
         assert!(frame.contains("Enter select"));
         assert!(!frame.contains("/models"));
-        assert!(menu
-            .browser
-            .borrow()
-            .items
-            .iter()
-            .all(|item| !item.detail.is_visible()));
+        {
+            let browser = menu.browser.borrow();
+            assert!(browser.items[0].detail.is_visible());
+            assert!(browser
+                .items
+                .iter()
+                .skip(1)
+                .all(|item| !item.detail.is_visible()));
+            let first = &browser.items[0];
+            let cells = app.render();
+            let description = first.detail.rect();
+            let title = first.label.rect();
+            assert_eq!(description.screen_y, title.screen_y);
+            assert_eq!(
+                cells
+                    .cell(description.screen_x as u32, description.screen_y as u32)
+                    .unwrap()
+                    .fg,
+                crate::RejenttDark::MENU_ACTIVE_DESCRIPTION
+            );
+            assert_eq!(
+                cells
+                    .cell(title.screen_x as u32, title.screen_y as u32)
+                    .unwrap()
+                    .fg,
+                app.theme().highlight_fg
+            );
+            assert_eq!(
+                cells
+                    .cell(title.screen_x as u32, title.screen_y as u32)
+                    .unwrap()
+                    .bg,
+                crate::RejenttDark::MENU_HIGHLIGHT
+            );
+        }
         menu.move_selection(&app, true);
         let frame = app.render().text();
         assert!(frame.contains("Check provider setup options."));
@@ -2185,7 +2168,15 @@ mod tests {
         menu.open_permissions(&app);
         let frame = app.render().text();
         assert!(frame.contains("Ask before file edits."));
-        assert!(!menu.selection_detail.is_visible());
+        assert!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count()
+                <= 1
+        );
         assert_eq!(
             menu.browser
                 .borrow()
@@ -2258,7 +2249,15 @@ mod tests {
         app.paste("zzzz");
         let frame = app.render().text();
         assert!(frame.contains("No results found"));
-        assert!(!menu.selection_detail.is_visible());
+        assert!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count()
+                <= 1
+        );
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
 
         assert!(menu.back(&app));
