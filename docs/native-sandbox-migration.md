@@ -89,6 +89,40 @@ implementation independently.
 - Keep the existing backend until replacement acceptance. No host security
   changes, release or merge are implied by this draft.
 
+## Integrated runtime migration
+
+Deliver the complete shared execution path, not only a sandbox backend. Update
+affected existing runtime components and contracts to match applicable reference
+behavior. Legacy fixed profile shapes, numeric limits and caller interfaces are
+not immutable; preserve verified security outcomes and explicit authority.
+
+| Existing boundary | Required integration |
+| --- | --- |
+| Core and session lifecycle | Task/turn ownership, effective permission state, session lifetime, cancellation and recovery. |
+| Brain and Harness | Actual tool schemas, command decisions, execution orchestration, approved retries and process observations. |
+| Tools and policy | General shell/direct argv, approval rules, scoped grants, policy resolution, workspace identity and effect-boundary authorization. |
+| Process management | PTY and pipe I/O, buffering/streaming, yield/resume, background sessions, timeouts, resource policies and process-tree cleanup. |
+| Sandbox and OS helpers | Validated policy translation, native enforcement, typed outcomes and actual isolation evidence. |
+| CLI, TUI and App Server | Shared permission settings, approval prompts, output/status and lifecycle interactions where applicable; no separate execution or authorization engine. |
+
+Trace the actual callers and adapt relevant pinned reference source and contracts
+where needed. Preserve a single trusted authority and existing component ownership;
+do not import a competing agent runtime. Replace superseded fixed-profile internals
+or migrate them to compatible presets after regression verification. No model
+self-approval, silent policy downgrade or unrestricted fallback. Resolve conflicts
+with mandatory safety requirements explicitly. Update affected configuration,
+migration, request/result/event contracts, documentation, build/install and tests.
+
+Verify through actual supported entry points down to OS effects: permission
+defaults, commands, approvals, terminal sessions, outputs, denied operations,
+timeouts, cancellation, recovery, and comparable host behavior. Test necessary
+compatibility migrations and rollback. Keep unrelated model/provider, context,
+conversation and UI design changes out of scope. Frontends must consume the
+shared runtime rather than implement enforcement. All required integration
+belongs in this draft; documentation, backend-only tests and deferred mandatory
+integration are not completion. If native hosts are unavailable, continue
+independent implementation and verification, but keep affected claims open.
+
 ## Pinned source review
 
 The pinned technical reference is OpenAI Codex commit
