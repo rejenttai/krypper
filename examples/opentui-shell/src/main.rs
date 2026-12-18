@@ -259,8 +259,8 @@ impl Shell {
                 let (label, label_color) = match permission {
                     TuiWorkspacePermission::ReadOnly => ("Read", border_color),
                     TuiWorkspacePermission::Ask => ("Ask", RejenttDark::theme().success),
-                    TuiWorkspacePermission::Auto => ("Auto", RejenttDark::WORK_MODE_LABEL),
-                    TuiWorkspacePermission::FullAccess => ("Full", RejenttDark::WORK_MODE_LABEL),
+                    TuiWorkspacePermission::Auto => ("Auto", RejenttDark::AUTO_PERMISSION_LABEL),
+                    TuiWorkspacePermission::FullAccess => ("Full", RejenttDark::FULL_PERMISSION_LABEL),
                 };
                 (
                     format!(" {label} • {mode} "),
@@ -602,10 +602,11 @@ mod tests {
             let start = bottom[..start].chars().count() as u32;
             for column in start..start + label.chars().count() as u32 {
                 let cell = frame.cell(column, row).unwrap();
-                let color = if permission == TuiWorkspacePermission::Ask {
-                    RejenttDark::theme().success
-                } else {
-                    RejenttDark::WORK_MODE_LABEL
+                let color = match permission {
+                    TuiWorkspacePermission::Ask => RejenttDark::theme().success,
+                    TuiWorkspacePermission::Auto => Color::hex(0xffc107),
+                    TuiWorkspacePermission::FullAccess => Color::hex(0xff7133),
+                    _ => RejenttDark::WORK_MODE_LABEL,
                 };
                 assert_eq!(cell.fg, color);
                 assert!(!cell.attributes.contains(Attributes::BOLD));

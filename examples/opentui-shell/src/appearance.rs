@@ -11,6 +11,10 @@ impl RejenttDark {
     pub(super) const COMPOSER_FOCUSED_BORDER: Color = Color::hex(0x505058);
     #[cfg(feature = "runtime-host")]
     pub(super) const WORK_MODE_LABEL: Color = Color::hex(0xff304f);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const AUTO_PERMISSION_LABEL: Color = Color::hex(0xffc107);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const FULL_PERMISSION_LABEL: Color = Color::hex(0xff7133);
 
     #[cfg(feature = "runtime-host")]
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
