@@ -1991,6 +1991,113 @@ mod text_stream_tests {
     }
 
     #[test]
+    fn native_build_rejected_approval_emits_exactly_one_terminal_outcome() {
+        use crate::streaming::TaskInvocationOutcome;
+
+        for (approval_result, cancel, expected_state, expected_outcome) in [
+            // Denial and timeout share the native callback's false result.
+            (
+                Ok(false),
+                false,
+                TaskState::Failed,
+                TaskInvocationOutcome::Failed,
+            ),
+            (
+                Err(()),
+                false,
+                TaskState::Failed,
+                TaskInvocationOutcome::Failed,
+            ),
+            (
+                Ok(false),
+                true,
+                TaskState::Cancelled,
+                TaskInvocationOutcome::Cancelled,
+            ),
+        ] {
+            let workspace = crate::test_support::TempDir::with_prefix("rejentt-build-approval-");
+            let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+            let (task_id, turn_id) = {
+                let task = session.create_task("try a workspace change");
+                task.transition(TaskState::Running).unwrap();
+                let id = task.id();
+                let turn = task.create_turn().unwrap();
+                task.transition_turn(turn, TurnState::Running).unwrap();
+                (id, turn)
+            };
+            session
+                .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+                .unwrap();
+            let flag = session.task_cancellation_flag(task_id).unwrap();
+            let mut prompts = 0;
+            let mut approval = |task, turn, action: &WorkspaceAction| {
+                assert_eq!((task, turn), (task_id, turn_id));
+                assert!(matches!(action, WorkspaceAction::CreateDirectory { .. }));
+                prompts += 1;
+                if cancel {
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                approval_result
+            };
+            let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None)
+                .with_approved_workspace_build(&mut approval);
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            let mut input = &b"mkdir forbidden\n"[..];
+            run_task_turns(
+                &mut session,
+                BufReader::new(&mut input),
+                &mut TaskOutput::new(&mut stdout, &mut stderr, true),
+                &mut gate,
+                TaskTurnOptions {
+                    task_id,
+                    goal: "try a workspace change",
+                    pending_chat_context: None,
+                    max_actions: 2,
+                    verified: false,
+                    verify_files: &[],
+                    checkpoint_out: None,
+                    activity_jsonl: false,
+                    stream_events_jsonl: true,
+                    stream_text_jsonl: false,
+                    task_start_event: true,
+                    task_outcome_events: true,
+                    task_history_events: false,
+                    history_start: None,
+                    model_usage_jsonl: false,
+                    frontend_progress: false,
+                    usage_route: None,
+                },
+                TaskTurnSources {
+                    turn_id,
+                    model_source: &mut None,
+                    task_decision_source: &mut None,
+                    task_cancellation: Some(flag.as_ref()),
+                    initial_selection: None,
+                },
+            )
+            .expect("an admitted native Build turn must end in a report");
+            assert_eq!(prompts, 1);
+            assert_eq!(session.get_task(task_id).unwrap().state(), expected_state);
+            assert!(!workspace.path().join("forbidden").exists());
+
+            let mut reader = crate::streaming::JsonlEventReader::new(
+                stdout.as_slice(),
+                std::num::NonZeroUsize::new(4096).unwrap(),
+            );
+            let first = reader.next_event().unwrap().unwrap();
+            assert!(matches!(first.event, StreamEvent::TurnStarted { .. }));
+            let mut outcomes = Vec::new();
+            while let Some(frame) = reader.next_event().unwrap() {
+                if let StreamEvent::TaskOutcome { outcome, .. } = frame.event {
+                    outcomes.push(outcome);
+                }
+            }
+            assert_eq!(outcomes, [expected_outcome]);
+        }
+    }
+
+    #[test]
     fn task_model_usage_reports_available_counts_for_a_cancelled_decision() {
         let flag = std::sync::Arc::new(AtomicBool::new(false));
         let source = ModelDecisionSource::from_source_for_test(

@@ -10,6 +10,10 @@ mod dto;
 mod errors;
 mod http;
 mod limits;
+#[cfg(feature = "tui")]
+mod ollama_thinking;
+#[cfg(feature = "tui")]
+pub(crate) use ollama_thinking::probe as probe_ollama_thinking;
 mod parse;
 mod parse_anthropic;
 mod parse_gemini;

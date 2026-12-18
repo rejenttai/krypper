@@ -11,8 +11,9 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_session_message_events, session_model_default, LocalReadCancellation,
-    LocalReadWorkspace, TuiMessageTurn,
+    run_tui_work_mode_message_events_with_reasoning, session_model_default, tui_reasoning_options,
+    LocalReadCancellation, LocalReadWorkspace, TuiMessageTurn, TuiReasoning, TuiReasoningState,
+    TuiWorkModeState,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -20,8 +21,8 @@ use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, Tas
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -55,6 +56,13 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    Approval {
+        task_id: String,
+        turn_id: String,
+        preview: String,
+        expires_at: Instant,
+        response: SyncSender<bool>,
+    },
 }
 
 struct Running {
@@ -218,12 +226,67 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
     }
 }
 
+// Decline if the entire effect cannot be presented. Do not truncate the
+// path or content and ask the user to approve an unseen change.
+fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> Option<String> {
+    use rejentt::agent_loop::WorkspaceAction;
+    let preview = match action {
+        WorkspaceAction::CreateDirectory { path } => format!("Make directory {:?}", path),
+        WorkspaceAction::CreateFile { path, contents } => {
+            format!("Create {:?} = {:?}", path, contents)
+        }
+        WorkspaceAction::ReplaceText {
+            path,
+            match_text,
+            replacement_text,
+        } => {
+            format!(
+                "Edit {:?}: {:?} -> {:?}",
+                path, match_text, replacement_text
+            )
+        }
+        WorkspaceAction::ApplyPatch { path, patch } => format!("Patch {:?}: {:?}", path, patch),
+        _ => return None,
+    };
+    // Escape Unicode and control characters so terminal width and the
+    // material contents of an approval never depend on terminal rendering.
+    let mut visible = String::new();
+    for c in preview.chars() {
+        if c.is_ascii() && !c.is_control() {
+            visible.push(c);
+        } else {
+            visible.extend(c.escape_unicode());
+        }
+        if visible.len() > 100 {
+            return None;
+        }
+    }
+    Some(visible)
+}
+
+enum ReasoningReply {
+    Options(io::Result<Vec<TuiReasoning>>),
+    Selected(io::Result<(TuiReasoningState, TuiReasoning)>),
+}
+
+struct ReasoningPending {
+    route: SessionModelRoute,
+    rx: Receiver<ReasoningReply>,
+    timer: TimerId,
+}
+
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
     menu: ProviderMenu,
     slash: SlashMenu,
     follow_up: FollowUpBehavior,
+    mode: TuiWorkModeState,
+    reasoning: TuiReasoningState,
+    shown_reasoning: Option<TuiReasoning>,
+    reasoning_pending: Option<ReasoningPending>,
+    weak_self: Weak<RefCell<Self>>,
+    approval: Option<(Instant, SyncSender<bool>)>,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -241,12 +304,25 @@ impl Chat {
             menu,
             slash,
             follow_up: FollowUpBehavior::default(),
+            mode: TuiWorkModeState::new(),
+            reasoning: TuiReasoningState::default(),
+            shown_reasoning: None,
+            reasoning_pending: None,
+            weak_self: Weak::new(),
+            approval: None,
             running: None,
             timer: None,
             invocations: 0,
             last_unstarted_prompt: None,
         }));
-        state.borrow().idle_footer();
+        {
+            let mut chat = state.borrow_mut();
+            chat.weak_self = Rc::downgrade(&state);
+            let mode = chat.mode.selected();
+            chat.menu.set_mode(mode);
+            chat.shell.set_work_mode(Some(mode.label()));
+            chat.idle_footer();
+        }
         let weak = Rc::downgrade(&state);
         state.borrow().menu.on_activate(move |app| {
             if let Some(state) = weak.upgrade() {
@@ -428,12 +504,42 @@ impl Chat {
             MenuAction::Close => self.close_menu(app),
             MenuAction::Select(route) => {
                 if self.running.is_none() {
+                    if self.host.route.as_ref() != Some(&route) {
+                        self.reasoning.clear();
+                        self.shown_reasoning = None;
+                    }
                     self.host.route = Some(route);
                     self.shell.set_tokens(None);
                     self.notice(app, "");
                     self.close_menu(app);
                     self.idle_footer();
                 }
+            }
+            MenuAction::SetMode(mode) => {
+                if self.running.is_none() {
+                    if let Ok(selected) = self.mode.select(mode, true) {
+                        self.menu.set_mode(selected);
+                        self.shell.set_work_mode(Some(selected.label()));
+                        self.close_menu(app);
+                        self.idle_footer();
+                    }
+                }
+            }
+            MenuAction::OpenReasoning => {
+                self.request_reasoning(app, None);
+            }
+            MenuAction::SetReasoning(choice) => {
+                self.request_reasoning(app, Some(choice));
+            }
+            MenuAction::ApproveBuild(allowed) => {
+                if let Some((deadline, response)) = self.approval.take() {
+                    let active = self
+                        .running
+                        .as_ref()
+                        .is_some_and(|run| !run.cancellation.requested());
+                    let _ = response.try_send(allowed && active && Instant::now() < deadline);
+                }
+                self.close_menu(app);
             }
             MenuAction::SetFollowUp(behavior) => {
                 self.follow_up = behavior;
@@ -451,22 +557,33 @@ impl Chat {
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
+        if let Some((_, response)) = self.approval.take() {
+            let _ = response.try_send(false);
+        }
     }
 
     fn idle_footer(&self) {
-        let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · ".to_owned(),
-            |route| {
-                format!(
-                    "{} · {} · Ask / read-only · ",
-                    safe_text(&route.provider),
-                    safe_text(&route.model),
-                )
-            },
-        );
+        let mut model = Vec::new();
+        let hint = if let Some(route) = &self.host.route {
+            model.push(Span::raw(safe_text(&route.model)));
+            if let Some(reasoning) = self.shown_reasoning {
+                model.push(Span::raw(" · "));
+                model.push(Span::styled(
+                    reasoning.label(),
+                    Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
+                ));
+            }
+            match self.mode.selected() {
+                rejentt::cli::TuiWorkMode::Plan => "Ask / read-only · ",
+                rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes · ",
+            }
+        } else {
+            "Manual model required · "
+        };
+        self.shell.set_footer_model(model);
         self.shell
             .footer
-            .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
+            .set_text(crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands"));
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -478,6 +595,99 @@ impl Chat {
         };
         self.shell.status.notice(app, spans);
         self.shell.resize(app.size().0, app.size().1);
+    }
+
+    fn request_reasoning(&mut self, app: &App, choice: Option<TuiReasoning>) -> bool {
+        if self.running.is_some() || self.reasoning_pending.is_some() {
+            self.notice(app, "Reasoning is busy");
+            return false;
+        }
+        let Some(route) = self.host.route.clone() else {
+            self.menu
+                .reasoning_information(app, "Select a model first.");
+            return true;
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker_route = route.clone();
+        let mut reasoning = self.reasoning.clone();
+        if thread::Builder::new()
+            .name("opentui-reasoning".into())
+            .spawn(move || {
+                let reply = match choice {
+                    None => ReasoningReply::Options(tui_reasoning_options(&worker_route)),
+                    Some(choice) => {
+                        let selected = reasoning
+                            .select(&worker_route, choice)
+                            .map(|confirmed| (reasoning, confirmed));
+                        ReasoningReply::Selected(selected)
+                    }
+                };
+                let _ = tx.try_send(reply);
+            })
+            .is_err()
+        {
+            self.menu
+                .reasoning_information(app, "Could not check reasoning options.");
+            return true;
+        }
+
+        self.menu
+            .open_reasoning_wait(app, "Checking model options…");
+        let weak = self.weak_self.clone();
+        let timer = app.set_interval(TICK, move |cx| {
+            if let Some(chat) = weak.upgrade() {
+                chat.borrow_mut().drain_reasoning(cx.app());
+            }
+        });
+        self.reasoning_pending = Some(ReasoningPending { route, rx, timer });
+        true
+    }
+
+    fn drain_reasoning(&mut self, app: &App) {
+        let Some(pending) = &self.reasoning_pending else {
+            return;
+        };
+        let reply = match pending.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.reasoning_pending.take() else {
+            return;
+        };
+        app.cancel_timer(pending.timer);
+        if !self.menu.waiting_for_reasoning()
+            || self.running.is_some()
+            || self.host.route.as_ref() != Some(&pending.route)
+        {
+            return;
+        }
+        match reply {
+            Some(ReasoningReply::Options(Ok(options))) => {
+                let selected = self.reasoning.selected(&pending.route);
+                if !options.contains(&selected)
+                    || !options
+                        .iter()
+                        .any(|choice| *choice != TuiReasoning::Default)
+                {
+                    self.reasoning.clear();
+                    self.shown_reasoning = None;
+                    self.idle_footer();
+                }
+                self.menu
+                    .show_reasoning(app, options, self.reasoning.selected(&pending.route));
+            }
+            Some(ReasoningReply::Selected(Ok((reasoning, confirmed)))) => {
+                self.reasoning = reasoning;
+                self.shown_reasoning = Some(confirmed);
+                self.idle_footer();
+                self.close_menu(app);
+            }
+            _ => self
+                .menu
+                .reasoning_information(app, "Could not verify reasoning for this model."),
+        }
     }
 
     fn refresh_follow_up(&self, app: &App) {
@@ -561,6 +771,13 @@ impl Chat {
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::Reasoning {
+            if self.request_reasoning(app, None) {
+                self.slash.close(app);
+                self.shell.draft.set_text("");
+            }
+            return;
+        }
         if self.menu.open_command(
             app,
             command,
@@ -612,6 +829,8 @@ impl Chat {
             return false;
         }
         let workspace = chat.host.workspace.clone();
+        let mode = chat.mode.selected();
+        let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
@@ -620,11 +839,47 @@ impl Chat {
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let result = run_tui_session_message_events(
+                let approve: &mut rejentt::cli::TuiBuildApproval<'_> =
+                    &mut |task_id, turn_id, action| {
+                        let Some(preview) = workspace_approval_preview(action) else {
+                            return Ok(false);
+                        };
+                        if worker_control.requested() {
+                            return Ok(false);
+                        }
+                        let (response, reply) = mpsc::sync_channel(1);
+                        let expires_at = Instant::now() + Duration::from_secs(60);
+                        tx.send(Update::Approval {
+                            task_id: task_id.to_string(),
+                            turn_id: turn_id.to_string(),
+                            preview,
+                            expires_at,
+                            response,
+                        })
+                        .map_err(|_| ())?;
+                        loop {
+                            if worker_control.requested() || Instant::now() >= expires_at {
+                                return Ok(false);
+                            }
+                            match reply.recv_timeout(TICK) {
+                                Ok(approved) => {
+                                    return Ok(approved
+                                        && !worker_control.requested()
+                                        && Instant::now() < expires_at)
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => return Err(()),
+                            }
+                        }
+                    };
+                let result = run_tui_work_mode_message_events_with_reasoning(
                     &workspace,
                     &worker_route,
                     &worker_goal,
+                    mode,
+                    reasoning,
                     &worker_control,
+                    Some(approve),
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -689,6 +944,13 @@ impl Chat {
     }
 
     fn drain(&mut self, app: &App) {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+        {
+            self.close_menu(app);
+        }
         for _ in 0..EVENTS_PER_TICK {
             let Some(running) = &mut self.running else {
                 return;
@@ -756,6 +1018,26 @@ impl Chat {
                         }
                     }
                 }
+                Ok(Update::Approval {
+                    task_id,
+                    turn_id,
+                    preview,
+                    expires_at,
+                    response,
+                }) => {
+                    let valid = running.projection.task.as_ref() == Some(&task_id)
+                        && running.projection.turn.as_ref() == Some(&turn_id)
+                        && !running.cancellation.requested()
+                        && Instant::now() < expires_at
+                        && self.approval.is_none()
+                        && !self.menu.is_open();
+                    if valid && self.menu.open_build_approval(app, &preview) {
+                        self.slash.close(app);
+                        self.approval = Some((expires_at, response));
+                    } else {
+                        let _ = response.try_send(false);
+                    }
+                }
                 Ok(Update::Finished(result)) => {
                     self.finish(app, Some(result));
                     return;
@@ -770,6 +1052,9 @@ impl Chat {
     }
 
     fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+        if self.approval.is_some() {
+            self.close_menu(app);
+        }
         let Some(running) = self.running.take() else {
             return;
         };
@@ -919,6 +1204,7 @@ impl Chat {
     // never access the closed native scene after terminal restoration.
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
+        self.reasoning_pending.take();
         if let Some(running) = self.running.take() {
             running.cancellation.request();
             // This executable owns a read-only host worker, not an external
@@ -1075,6 +1361,41 @@ mod tests {
             chat.borrow_mut().drain(app);
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn confirmed_reasoning_appears_beside_the_model_without_changing_work_access() {
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        chat.host.route = Some(SessionModelRoute {
+            provider: "ollama".into(),
+            model: "qwen3:0.6b".into(),
+            connection_binding: None,
+        });
+        chat.shown_reasoning = Some(TuiReasoning::Thinking);
+        chat.idle_footer();
+        let footer = chat.shell.footer.text();
+        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b · Thinking");
+        assert!(!footer.contains("ollama"));
+        let frame = app.render();
+        let model = chat.shell.model_footer.rect();
+        let row = frame.row(model.screen_y as u32);
+        let thinking = row.find("Thinking").unwrap();
+        let thinking = row[..thinking].chars().count() as u32;
+        let cell = frame.cell(thinking, model.screen_y as u32).unwrap();
+        assert_eq!(cell.fg, Color::hex(0xffffff));
+        assert!(cell.attributes.contains(Attributes::BOLD));
+        let shell = chat.shell.composer.rect();
+        assert_eq!(
+            model.screen_x + f64::from(model.width),
+            shell.screen_x + f64::from(shell.width)
+        );
+        assert!(!frame.text().contains("ollama · qwen3:0.6b"));
+        assert!(footer.contains("Ask / read-only"));
+        chat.shown_reasoning = None;
+        chat.idle_footer();
+        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b");
+        assert!(chat.shell.footer.text().contains("Ask / read-only"));
     }
 
     #[test]

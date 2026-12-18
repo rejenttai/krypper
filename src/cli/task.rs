@@ -98,6 +98,9 @@ where
         TaskHost {
             use_config,
             workspace_reads_only: false,
+            #[cfg(feature = "tui")]
+            reasoning: None,
+            workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
             pinned_setup_source: None,
@@ -155,6 +158,9 @@ struct PendingChatContext<'a> {
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
+    #[cfg(feature = "tui")]
+    reasoning: Option<bool>,
+    workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
     pinned_session: Option<TaskSession>,
     retained_chat: Option<RetainedChat<'a>>,
     pinned_setup_source: Option<ModelDecisionSource>,
@@ -179,6 +185,9 @@ pub(super) fn run_pinned_setup_probe(
         TaskHost {
             use_config: false,
             workspace_reads_only: true,
+            #[cfg(feature = "tui")]
+            reasoning: None,
+            workspace_build_prompt: None,
             pinned_session: None,
             retained_chat: None,
             pinned_setup_source: Some(source),
@@ -207,6 +216,9 @@ pub(super) fn run_pinned_local_task(
         TaskHost {
             use_config: false,
             workspace_reads_only,
+            #[cfg(feature = "tui")]
+            reasoning: None,
+            workspace_build_prompt: None,
             pinned_session: Some(session),
             retained_chat: None,
             pinned_setup_source: None,
@@ -218,14 +230,22 @@ pub(super) fn run_pinned_local_task(
     )
 }
 
-pub(super) fn run_pinned_frontend_task(
+pub(super) struct PinnedFrontendOptions<'a> {
+    pub(super) frontend_usage: bool,
+    pub(super) profile_source: Option<ModelDecisionSource>,
+    #[cfg(feature = "tui")]
+    pub(super) reasoning: Option<bool>,
+    pub(super) workspace_build_prompt:
+        Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
+}
+
+pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     arguments: &[OsString],
     output: &mut dyn Write,
     session: TaskSession,
-    bind_cancellation: &BindCancellation<'_>,
-    on_answer: &DeliverAnswer<'_>,
-    frontend_usage: bool,
-    profile_source: Option<ModelDecisionSource>,
+    bind_cancellation: &'a BindCancellation<'a>,
+    on_answer: &'a DeliverAnswer<'a>,
+    options: PinnedFrontendOptions<'a>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -236,12 +256,15 @@ pub(super) fn run_pinned_frontend_task(
         TaskHost {
             use_config: true,
             workspace_reads_only: true,
+            #[cfg(feature = "tui")]
+            reasoning: options.reasoning,
+            workspace_build_prompt: options.workspace_build_prompt,
             pinned_session: Some(session),
             retained_chat: None,
-            pinned_setup_source: profile_source,
+            pinned_setup_source: options.profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
-            frontend_usage,
+            frontend_usage: options.frontend_usage,
         },
         |_| Ok(None),
     )
@@ -264,6 +287,9 @@ pub(super) fn run_pinned_frontend_task_in_chat(
             use_config: true,
             workspace_reads_only: true,
             pinned_session: None,
+            workspace_build_prompt: None,
+            #[cfg(feature = "tui")]
+            reasoning: None,
             retained_chat: Some(retained),
             pinned_setup_source: None,
             bind_cancellation: Some(bind_cancellation),

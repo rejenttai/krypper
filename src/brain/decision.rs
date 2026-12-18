@@ -89,6 +89,8 @@ pub struct OllamaDecisionSource {
     pub(super) address: SocketAddr,
     profile_endpoint: Option<String>,
     streaming_enabled: bool,
+    #[cfg(feature = "tui")]
+    think: Option<bool>,
     last_token_usage: Option<ModelTokenUsage>,
     pub(super) agent: Agent,
     pub(super) remaining_decisions: usize,
@@ -188,6 +190,8 @@ impl OllamaDecisionSource {
             address,
             profile_endpoint: None,
             streaming_enabled,
+            #[cfg(feature = "tui")]
+            think: None,
             last_token_usage: None,
             agent: model_agent(),
             remaining_decisions: action_budget,
@@ -206,6 +210,8 @@ impl OllamaDecisionSource {
             address: OLLAMA_ADDRESS,
             profile_endpoint: Some(endpoint),
             streaming_enabled: false,
+            #[cfg(feature = "tui")]
+            think: None,
             last_token_usage: None,
             agent: hosted_model_agent(),
             remaining_decisions: action_budget,
@@ -220,6 +226,30 @@ impl OllamaDecisionSource {
 
     pub(crate) fn clear_repository_context(&mut self) {
         self.repository_context = None;
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn select_thinking(&mut self, think: bool) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        if !self.has_builtin_endpoint() || self.address != OLLAMA_ADDRESS {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "reasoning requires the built-in local Ollama route",
+            ));
+        }
+        let supported = super::probe_ollama_thinking(&self.model)?;
+        if !(if think {
+            supported.enable
+        } else {
+            supported.disable
+        }) {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "reasoning option no longer supported by the active Ollama model",
+            ));
+        }
+        self.think = Some(think);
+        Ok(())
     }
 
     pub(crate) fn has_builtin_endpoint(&self) -> bool {
@@ -619,6 +649,8 @@ impl OllamaDecisionSource {
                 &self.extension_declarations,
             )?
         };
+        #[cfg(feature = "tui")]
+        let request = super::ollama_thinking::request_override(request, self.think)?;
         let advertised_tools = AdvertisedToolNames::from_request(&request)?;
         if streaming {
             let mut tool_calls = Vec::new();
