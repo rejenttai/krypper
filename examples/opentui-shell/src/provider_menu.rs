@@ -1015,7 +1015,9 @@ impl ProviderMenu {
         self.page = Page::Browse;
         self.header.direction(FlexDirection::ColumnReverse);
         self.follow_up_submenu = false;
-        self.heading.set_text(title).visible(!title.is_empty());
+        // The selected command already names the browse page. Retain its
+        // identity for back navigation, but don't repeat it in the dialog.
+        self.heading.set_text(title).visible(false);
         self.input.set_value("").placeholder("Search...");
         self.list.visible(true).margin_edge(Edge::Top, 1);
         self.details.visible(false);
@@ -1567,7 +1569,9 @@ impl ProviderMenu {
                             return MenuAction::SetFollowUp(behavior);
                         }
                         self.heading
-                            .set_text("Unavailable in this runtime · Esc back");
+                            .set_text("Unavailable in this runtime · Esc back")
+                            .visible(true);
+                        self.resize(app.size().0, app.size().1);
                     }
                     Some(Target::Provider(id)) => {
                         if !self.busy {
@@ -1953,7 +1957,7 @@ mod tests {
     }
 
     #[test]
-    fn searchable_dialogs_put_the_search_row_before_titles_and_options() {
+    fn searchable_dialogs_hide_redundant_titles_but_keep_options_and_disclosures() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
@@ -1961,14 +1965,17 @@ mod tests {
         menu.open_permissions(&app);
         app.render();
         let search = menu.input.rect().screen_y;
-        assert!(search < menu.heading.rect().screen_y);
-        assert!(menu.heading.rect().screen_y < menu.list.rect().screen_y);
+        assert!(!menu.heading.is_visible());
+        assert!(search < menu.list.rect().screen_y);
+        let frame = app.render().text();
+        assert!(!frame.contains("Permissions"));
+        assert!(frame.contains("Confirm each file edit"));
         assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
         assert!(menu.input.is_focused());
         menu.open_mode(&app);
         app.render();
-        assert!(menu.input.rect().screen_y < menu.heading.rect().screen_y);
-        assert!(menu.heading.rect().screen_y < menu.list.rect().screen_y);
+        assert!(!menu.heading.is_visible());
+        assert!(menu.input.rect().screen_y < menu.list.rect().screen_y);
         assert!(menu.open_build_approval(&app, "example pending edit"));
         app.render();
         assert!(menu.heading.rect().screen_y < menu.input.rect().screen_y);
@@ -2072,6 +2079,7 @@ mod tests {
         app.click(escape.screen_x as u16, escape.screen_y as u16);
         app.render();
         assert_eq!(menu.borrow().heading.text(), "Settings");
+        assert!(!menu.borrow().heading.is_visible());
         assert!(menu.borrow().is_open());
     }
 
