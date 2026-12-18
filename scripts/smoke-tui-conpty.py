@@ -2,6 +2,7 @@
 """Exercise the scripted TUI preview using Windows' native pseudoconsole APIs."""
 
 import argparse
+import codecs
 import ctypes as C
 from ctypes import wintypes as W
 from contextlib import ExitStack
@@ -13,6 +14,7 @@ import subprocess
 import sys
 from threading import Event, Thread
 from time import monotonic
+from unicodedata import combining, east_asian_width
 
 TIMEOUT = 12
 CHUNK = 4096
@@ -108,14 +110,106 @@ def hresult(value):
         raise RuntimeError(f"ConPTY API failed: HRESULT 0x{value & 0xffffffff:08x}")
 
 
+class StatusScreen:
+    """Replay visible cells so a cursor skip can retain an unchanged letter."""
+
+    control = re.compile(r"\x1b\[([0-?]*)([ -/]*)([@-~])|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[78=>]")
+
+    def __init__(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.r = self.c = 1
+        self.revision = 0
+        self.cells = {}
+        self.pending = ""
+        self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
+
+    def resize(self, cols, rows):
+        self.cols, self.rows = cols, rows
+        self.cells = {(r, c): cell for (r, c), cell in self.cells.items()
+                      if r <= rows and c <= cols}
+
+    def feed(self, data):
+        text = self.pending + self.decoder.decode(data)
+        self.pending = ""
+        i = 0
+        while i < len(text):
+            ch = text[i]
+            i += 1
+            if ch == "\x1b":
+                match = self.control.match(text, i - 1)
+                if match is None:
+                    self.pending = text[i - 1:]
+                    if len(self.pending) > 1024:
+                        raise AssertionError("unexpected unbounded console control sequence")
+                    return
+                i = match.end()
+                params, _, final = match.groups()
+                if final is None:
+                    continue
+                if final in "HfABCDGd" and re.fullmatch(r"[0-9;]*", params):
+                    args = [int(arg or "0") or 1 for arg in params.split(";")]
+                    n = args[0]
+                    if final in "Hf":
+                        self.r, self.c = n, args[1] if len(args) > 1 else 1
+                    elif final == "A":
+                        self.r -= n
+                    elif final == "B":
+                        self.r += n
+                    elif final == "C":
+                        self.c += n
+                    elif final == "D":
+                        self.c -= n
+                    elif final == "G":
+                        self.c = n
+                    else:
+                        self.r = n
+                    self.r = max(1, min(self.r, self.rows))
+                    self.c = max(1, min(self.c, self.cols))
+                if (final == "J" and params in ("2", "3")) or (final in "hl" and params == "?1049"):
+                    self.cells.clear()
+                if final in "KX" and re.fullmatch(r"[0-9]*", params):
+                    n = int(params or "0")
+                    start = 1 if final == "K" and n in (1, 2) else self.c
+                    end = min(self.cols, self.c + max(n, 1) - 1) if final == "X" else (
+                        self.c if n == 1 else self.cols)
+                    for c in range(start, end + 1):
+                        self.cells.pop((self.r, c), None)
+            elif ch == "\r":
+                self.c = 1
+            elif ch == "\n":
+                self.r = min(self.rows, self.r + 1)
+            elif ch == "\b":
+                self.c = max(1, self.c - 1)
+            elif ch.isprintable() and not combining(ch) and self.c <= self.cols:
+                self.revision += 1
+                self.cells[self.r, self.c] = (ch, self.revision)
+                if east_asian_width(ch) in ("W", "F"):
+                    self.cells.pop((self.r, self.c + 1), None)
+                    self.c += 2
+                else:
+                    self.c += 1
+
+    def find_fresh(self, marker, after):
+        for r in range(1, self.rows + 1):
+            row = [self.cells.get((r, c), (" ", 0)) for c in range(1, self.cols + 1)]
+            text = "".join(ch for ch, _ in row)
+            for match in re.finditer(re.escape(marker), text):
+                revision = max(rev for _, rev in row[match.start():match.end()])
+                if revision > after:
+                    return revision
+        return None
+
+
 class Output:
     """Consume each marker exactly once, even across a read boundary."""
 
-    def __init__(self):
+    def __init__(self, cols, rows, *, replay_status=False):
         self.chunks = Queue(maxsize=32)
         self.remaining = b""
+        self.screen = StatusScreen(cols, rows) if replay_status else None
+        self.status_seen = 0
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, status=False):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -125,7 +219,14 @@ class Output:
             if allow_cursor_visibility else None
         )
         while True:
-            if pattern is None:
+            if status and self.screen:
+                revision = self.screen.find_fresh(marker.decode("ascii"), self.status_seen)
+                if revision is not None:
+                    self.status_seen = revision
+                    self.remaining = b""
+                    return
+                end = None
+            elif pattern is None:
                 index = data.find(marker)
                 end = index + len(marker) if index >= 0 else None
             else:
@@ -142,6 +243,8 @@ class Output:
                 raise AssertionError(f"ConPTY closed before showing {marker!r}; tail={data[-320:]!r}")
             if isinstance(chunk, OSError):
                 raise chunk
+            if self.screen:
+                self.screen.feed(chunk)
             data = (data[-CHUNK:] + chunk)
             if monotonic() >= deadline:
                 raise AssertionError(f"Timed out waiting for {marker!r}; tail={data[-320:]!r}")
@@ -170,6 +273,8 @@ class Console:
 
     def resize(self, cols, rows):
         hresult(self.kernel.ResizePseudoConsole(self.handle, Coord(cols, rows)))
+        if self.output.screen:
+            self.output.screen.resize(cols, rows)
 
     def wait(self, milliseconds):
         result = self.kernel.WaitForSingleObject(self.process, milliseconds)
@@ -189,10 +294,10 @@ def exercise(c):
     c.write(b"\r")
     c.output.expect(b"scripted")
     c.write(b"\x03")
-    c.output.expect(b"cancelled")
+    c.output.expect(b"cancelled", status=True)
     c.resize(100, 30)
     c.write(b"another fixture\r")
-    c.output.expect(b"succeeded")
+    c.output.expect(b"succeeded", status=True)
     exit_with_escape(c)
 
 
@@ -201,8 +306,8 @@ def exercise_compact(c):
     # These markers must come from this console, not the earlier wide session.
     c.output.expect(b"preview")
     c.write(b"compact success\r")
-    c.output.expect(b"running")
-    c.output.expect(b"succeeded")
+    c.output.expect(b"running", status=True)
+    c.output.expect(b"succeeded", status=True)
     # In the compact composer, Ctrl+O starts a second draft line without
     # submitting. Moving up must reveal the first line again before Enter.
     # Use single tokens so a rendered space need not be a literal byte.
@@ -217,9 +322,9 @@ def exercise_compact(c):
     # cells only, so the suffix may already be present and not sent again.
     c.output.expect(b"first", allow_cursor_visibility=True)
     c.write(b"\r")
-    c.output.expect(b"running")
+    c.output.expect(b"running", status=True)
     c.write(b"\x03")
-    c.output.expect(b"cancelled")
+    c.output.expect(b"cancelled", status=True)
     exit_with_escape(c)
 
 
@@ -260,8 +365,8 @@ def exercise_opentui_compact_palette(c):
     c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
     c.write(b"End\r")
     c.write(b"freshpalette\r")
-    c.output.expect(b"running")
-    c.output.expect(b"succeeded")
+    c.output.expect(b"running", status=True)
+    c.output.expect(b"succeeded", status=True)
     exit_with_escape(c)
 
 
@@ -489,7 +594,7 @@ def drain_pipe(k, handle, output, draining):
 
 def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
     kernel = configure_kernel()
-    output = Output()
+    output = Output(cols, rows, replay_status=opentui_preview)
     draining = Event()
     with ExitStack() as resources:
         def pipe():
