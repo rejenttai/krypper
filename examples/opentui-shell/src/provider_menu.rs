@@ -406,15 +406,13 @@ impl Browser {
             } else {
                 theme.foreground
             };
-            if self.slash_popup {
-                let weight = if active {
-                    Attributes::BOLD
-                } else {
-                    Attributes::NONE
-                };
-                item.label.attributes(weight);
-                item.detail.attributes(weight);
-            }
+            let weight = if active {
+                Attributes::BOLD
+            } else {
+                Attributes::NONE
+            };
+            item.label.attributes(weight);
+            item.detail.attributes(weight);
             item.container.bg(background);
             item.marker
                 .set_text(if active { "▏" } else { " " })
@@ -1544,6 +1542,35 @@ mod tests {
         }
         assert_eq!(shell.draft.text(), "/");
         assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn centered_menu_uses_the_same_selection_weight_as_slash() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = menu.browser.borrow();
+            assert!(browser.items.len() >= 2);
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.label.rect();
+                let cell = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(cell.attributes.contains(Attributes::BOLD), active == index);
+            }
+            drop(browser);
+            if active == 0 {
+                menu.move_selection(&app, true);
+            }
+        }
     }
 
     #[test]
