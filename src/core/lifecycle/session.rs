@@ -1021,6 +1021,74 @@ impl TaskSession {
             .unwrap_or_default()
     }
 
+    /// Roll back only a read-only chat submission whose initial event was
+    /// never accepted. The synchronous host guarantees that no model or
+    /// workspace action ran. Never replace historical tasks or their epoch.
+    pub(crate) fn rollback_unadmitted_chat(
+        &mut self,
+        previous_count: usize,
+        initial: bool,
+        initial_description: &str,
+    ) -> Result<(), &'static str> {
+        let reset_initial = initial && previous_count == 1 && self.tasks.len() == 1;
+        let appended = self.tasks.len() == previous_count.saturating_add(1);
+        if !reset_initial && !appended {
+            return if self.tasks.len() == previous_count {
+                Ok(())
+            } else {
+                Err("chat admission task count changed")
+            };
+        }
+        let task = self.tasks.last().ok_or("chat admission task missing")?;
+        if reset_initial && task.state == TaskState::Pending && task.turns.is_empty() {
+            return Ok(());
+        }
+        if !matches!(task.state, TaskState::Pending | TaskState::Running)
+            || !task.activity_history.is_empty()
+            || task.turns.iter().any(|turn| {
+                turn.outcome.is_some()
+                    || !turn.activity_history.is_empty()
+                    || !matches!(turn.state, TurnState::Pending | TurnState::Running)
+            })
+        {
+            return Err("cannot roll back an executed chat task");
+        }
+        let task_id = task.id;
+        let grants = self
+            .process_grants
+            .get_mut()
+            .map_err(|_| "task grant state is unavailable")?;
+        if grants.contains_key(&task_id) {
+            return Err("cannot roll back a task with process grants");
+        }
+        {
+            let mut snapshots = self
+                .permission_modes
+                .lock()
+                .map_err(|_| "task permission state is unavailable")?;
+            if snapshots
+                .get(&task_id)
+                .is_some_and(|snapshot| snapshot.active_host_cancellation.is_some())
+            {
+                return Err("cannot roll back a task with active host work");
+            }
+            if let Some(snapshot) = snapshots.remove(&task_id) {
+                snapshot.task_cancellation.store(true, Ordering::SeqCst);
+            }
+        }
+        if reset_initial {
+            let task = self.tasks.last_mut().ok_or("chat admission task missing")?;
+            task.description = initial_description.to_owned();
+            task.state = TaskState::Pending;
+            task.events.clear();
+            task.history.clear();
+            task.turns.clear();
+        } else {
+            let _ = self.tasks.pop();
+        }
+        Ok(())
+    }
+
     /// Returns the tasks in creation order as a read-only slice.
     pub fn list_tasks(&self) -> &[Task] {
         &self.tasks

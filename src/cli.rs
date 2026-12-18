@@ -2,6 +2,10 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
+mod chat_context;
+pub use self::chat_context::ChatContextReport;
+mod chat_session;
+pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
@@ -29,20 +33,27 @@ mod setup_probe;
 mod task;
 mod task_args;
 mod task_history;
-#[cfg(feature = "tui")]
-mod tui_local_read;
+mod thread_title;
+pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
+mod session_host;
 #[cfg(feature = "tui")]
 mod tui_reasoning;
 #[cfg(feature = "tui")]
-pub use self::tui_local_read::{
-    prepare_tui_full_access_confirmation, run_session_input_events, run_tui_access_message_events,
-    run_tui_access_message_events_with_full_access, run_tui_local_model_read_only,
-    run_tui_local_read, run_tui_local_read_cancellable, run_tui_session_message_events,
-    run_tui_session_message_turn, run_tui_session_turn, run_tui_work_mode_message_events,
-    run_tui_work_mode_message_events_with_reasoning, tui_full_access_supported,
-    LocalReadCancellation, LocalReadWorkspace, TuiBuildApproval, TuiFinalMessage,
-    TuiFullAccessConfirmation, TuiFullAccessSession, TuiMessageTurn, TuiSandboxScope,
-    TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState, TuiWorkspacePermission,
+pub use self::session_host::run_session_input_events;
+pub use self::session_host::{
+    prepare_tui_full_access_confirmation, run_chat_session_message_events,
+    run_tui_local_model_read_only, run_tui_local_read, run_tui_local_read_cancellable,
+    run_tui_session_message_events, run_tui_session_message_turn, run_tui_session_turn,
+    run_tui_work_mode_message_events, tui_full_access_supported, ChatMessageTurn, FinalMessage,
+    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiBuildApproval,
+    TuiChatMessageTurn, TuiFinalMessage, TuiFullAccessConfirmation, TuiFullAccessSession,
+    TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
+    TuiWorkspacePermission,
+};
+#[cfg(feature = "tui")]
+pub use self::session_host::{
+    run_tui_access_message_events, run_tui_access_message_events_with_full_access,
+    run_tui_work_mode_message_events_with_reasoning,
 };
 #[cfg(feature = "tui")]
 pub use self::tui_reasoning::{

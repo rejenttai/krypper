@@ -107,6 +107,7 @@ mod tests {
         SessionModelRoute {
             provider: provider.into(),
             model: "fixture".into(),
+            connection_binding: None,
         }
     }
 

@@ -1,6 +1,6 @@
 # Rejentt — Repository and code review guidance
 
-Consult [DEVELOPMENT.md](DEVELOPMENT.md), [CONTRIBUTING.md](CONTRIBUTING.md), and relevant technical contracts. Review current behavior rather than assuming proposed features are implemented.
+Consult [DEVELOPMENT.md](DEVELOPMENT.md), [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and relevant technical contracts. Review current behavior rather than assuming proposed features are implemented.
 
 ## Shared RejenttAI standards
 
@@ -25,7 +25,7 @@ Apply to changed source, runtime, interfaces, tests, dependencies, documentation
 
 - **Correctness and reliability:** Flag introduced bugs, regressions, invalid state transitions, races, resource leaks and incorrect error handling. Check cancellation, interruption, retries, recovery and partial failures where affected; never silently convert failed or unknown outcomes to success.
 - **Architecture:** Preserve Core, Brain, Harness, Tools and interface responsibilities, provider-independent contracts and existing state ownership. Flag competing runtimes, duplicate implementations, circular dependencies and alternative permission authorities. Extend suitable existing components rather than creating parallel ones.
-- **Security:** Flag authorization bypass, privilege escalation, workspace escapes, unsafe paths, sandbox weaknesses, unapproved effects, sensitive logging, credential exposure and unintended transfers. Enforce authority locally at effect boundaries; models, skills, plugins, hooks and untrusted inputs must not elevate it. Fail closed where required controls cannot be established. Distinguish explicitly authorized, documented Full Access from a sandbox escape; flag bypasses of its required confirmation or scope.
+- **Security:** Apply [SECURITY.md](SECURITY.md#security-review-standard) and its product security requirements to every review, proportionately to the affected boundaries. Trace authority to the actual effect boundary, distinguish explicitly authorized Full Access from a sandbox escape, and inspect relevant abuse and denial paths. Report sensitive findings privately as directed by the policy; retain the shared severity, evidence and acceptance rules.
 - **Platform compatibility:** Review Linux, macOS and Windows against their actual current contracts. Preserve typed unavailable outcomes where support is absent; flag unconfined fallbacks. Compilation alone is not runtime verification. Require relevant evidence for changed platform-support claims.
 - **Maintainability:** Flag oversized or complex files when mixed responsibilities, coupling or navigation materially harms maintainability. Prefer cohesive modules, focused functions, clear ownership, narrow interfaces and meaningful comments. Avoid duplicate logic, speculative abstractions and unrelated refactoring. Preserve compatibility facades where needed; no arbitrary line-count limits.
 - **Verification:** Flag missing or weakened tests for consequential changes, including relevant normal, denial, failure, cancellation, recovery and regression paths. Separate offline fixtures, mocks, host-level sandbox tests, live providers and platform evidence. Skipped, ignored, stale, unrelated and unexecuted checks are not passes. Required CI and independent review must apply to the relevant PR head.
