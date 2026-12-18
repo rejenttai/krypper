@@ -7,6 +7,7 @@ pub use MessageTurn as TuiMessageTurn;
 pub use SessionTurn as TuiSessionTurn;
 
 use crate::task_lifecycle::TaskSession;
+use crate::tools::permission_policy::{NetworkPolicy, SandboxMode};
 use crate::tools::{capture_workspace_root_at, WorkspaceRoot};
 use crate::{prepare_text_input, InputError, InputPart};
 use std::io::{self, Write};
@@ -1232,7 +1233,7 @@ fn run_session_message_turn_with_mode(
         goal
     };
     let full_access = permission == TuiWorkspacePermission::FullAccess;
-    let args = session_turn_arguments_with_permission(route, goal, full_access);
+    let args = session_turn_arguments_with_permission(route, goal, permission);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
     let mut approval = approval;
@@ -1290,20 +1291,33 @@ const SESSION_MAX_ACTIONS: usize = 4;
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
-) -> [std::ffi::OsString; 14] {
-    session_turn_arguments_with_permission(route, goal, false)
+) -> Vec<std::ffi::OsString> {
+    session_turn_arguments_with_permission(route, goal, TuiWorkspacePermission::ReadOnly)
 }
 
 fn session_turn_arguments_with_permission(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
-    full_access: bool,
-) -> [std::ffi::OsString; 14] {
+    permission: TuiWorkspacePermission,
+) -> Vec<std::ffi::OsString> {
     // This sink carries bounded metadata. The host delivers the final reply
     // separately, so raw provider deltas must never compete with the outcome.
+    let (sandbox, network) = match permission {
+        TuiWorkspacePermission::ReadOnly => (SandboxMode::ReadOnly, NetworkPolicy::Restricted),
+        TuiWorkspacePermission::Ask | TuiWorkspacePermission::Auto => {
+            (SandboxMode::WorkspaceWrite, NetworkPolicy::Restricted)
+        }
+        TuiWorkspacePermission::FullAccess => {
+            (SandboxMode::DangerFullAccess, NetworkPolicy::Enabled)
+        }
+    };
     [
-        "--permission-mode",
-        if full_access { "full-access" } else { "ask" },
+        "--approval-policy",
+        "on-request",
+        "--sandbox-mode",
+        sandbox.as_str(),
+        "--network-policy",
+        network.as_str(),
         "--provider",
         &route.provider,
         "--model",
@@ -1318,6 +1332,7 @@ fn session_turn_arguments_with_permission(
         "--task-outcome-events",
     ]
     .map(std::ffi::OsString::from)
+    .into()
 }
 
 fn final_message(
@@ -1886,9 +1901,37 @@ mod tests {
             assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));
             assert!(args.iter().any(|arg| arg == "--task-outcome-events"));
             assert!(args.iter().any(|arg| arg == "--task-history-events"));
-            assert_eq!(args[3], provider);
-            assert_eq!(args[7], "Fixture goal");
+            assert!(args.iter().any(|arg| arg == "--approval-policy"));
+            assert!(args.iter().any(|arg| arg == "on-request"));
+            assert!(args.iter().any(|arg| arg == "--sandbox-mode"));
+            assert!(args.iter().any(|arg| arg == "read-only"));
+            assert!(args.iter().any(|arg| arg == "--network-policy"));
+            assert!(args.iter().any(|arg| arg == "restricted"));
+            assert_eq!(args[7], provider);
+            assert_eq!(args[11], "Fixture goal");
         }
+    }
+
+    #[test]
+    fn tui_full_access_translates_to_codex_sandbox_mode_without_changing_approval() {
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        let args = session_turn_arguments_with_permission(
+            &route,
+            "Fixture goal",
+            TuiWorkspacePermission::FullAccess,
+        );
+
+        let value_after = |flag: &str| {
+            let index = args.iter().position(|arg| arg == flag).expect("flag");
+            args[index + 1].to_str().expect("UTF-8 value")
+        };
+        assert_eq!(value_after("--approval-policy"), "on-request");
+        assert_eq!(value_after("--sandbox-mode"), "danger-full-access");
+        assert_eq!(value_after("--network-policy"), "enabled");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

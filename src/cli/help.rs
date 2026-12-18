@@ -37,7 +37,7 @@ pub(super) fn usage_error(
         Some("providers") => super::providers::USAGE,
         Some("setup") => "usage: rejentt setup [--status [--json] | --reset | --add-profile [CATALOG_ID] | --disable-profile ID | --enable-profile ID | --list-local-models ollama|lmstudio | --save-key PROVIDER | --remove-key PROVIDER | --recover-key PROVIDER | --routing-mode manual|automatic [--allow-cross-provider] [--fallback-budget-usd USD] | --permission-mode ask|risk-based|full-access | --offline-process --toolchain-root PATH --registry-root PATH]",
         Some("task") => {
-            "usage: rejentt task [-h] [--goal GOAL] --max-actions N [--workspace PATH] [--model NAME] [--provider NAME] [--permission-mode ask|risk-based|full-access] [--sandbox-profile offline] [--verified --verify-file PATH ...] [--no-config] [--checkpoint-out PATH] [--resume PATH] [--activity-jsonl] [--stream-events-jsonl | --json [--task-start-event] [--task-model-usage-events] [--task-outcome-events] [--task-history-events [--task-history-after CURSOR [--cursor-errors json]]] [--stream-text-jsonl]] [--model-usage-jsonl] [--repository-context-json PATH]"
+            "usage: rejentt task [-h] [--goal GOAL] --max-actions N [--workspace PATH] [--model NAME] [--provider NAME] [--permission-mode ask|risk-based|full-access] [--approval-policy untrusted|on-request|granular|never] [--sandbox-mode read-only|workspace-write|danger-full-access] [--network-policy restricted|enabled] [--sandbox-profile offline] [--verified --verify-file PATH ...] [--no-config] [--checkpoint-out PATH] [--resume PATH] [--activity-jsonl] [--stream-events-jsonl | --json [--task-start-event] [--task-model-usage-events] [--task-outcome-events] [--task-history-events [--task-history-after CURSOR [--cursor-errors json]]] [--stream-text-jsonl]] [--model-usage-jsonl] [--repository-context-json PATH]"
         }
         Some("task-history") => super::task_history::USAGE,
         Some("context") => {
@@ -72,10 +72,13 @@ pub(super) fn write_context_help(output: &mut dyn Write) -> io::Result<()> {
 pub(super) fn write_task_help(output: &mut dyn Write) -> io::Result<()> {
     output.write_all(
         concat!(
-            "usage: rejentt task [-h] [--goal GOAL] --max-actions N [--workspace PATH] [--model NAME] [--provider NAME] [--permission-mode ask|risk-based|full-access] [--sandbox-profile offline] [--verified --verify-file PATH ...] [--no-config] [--checkpoint-out PATH] [--resume PATH] [--activity-jsonl] [--stream-events-jsonl | --json [--task-start-event] [--task-model-usage-events] [--task-outcome-events] [--task-history-events [--task-history-after CURSOR [--cursor-errors json]]] [--stream-text-jsonl]] [--model-usage-jsonl] [--repository-context-json PATH] [--observation-context-budget-bytes N]\n\n",
+            "usage: rejentt task [-h] [--goal GOAL] --max-actions N [--workspace PATH] [--model NAME] [--provider NAME] [--permission-mode ask|risk-based|full-access] [--approval-policy untrusted|on-request|granular|never] [--sandbox-mode read-only|workspace-write|danger-full-access] [--network-policy restricted|enabled] [--sandbox-profile offline] [--verified --verify-file PATH ...] [--no-config] [--checkpoint-out PATH] [--resume PATH] [--activity-jsonl] [--stream-events-jsonl | --json [--task-start-event] [--task-model-usage-events] [--task-outcome-events] [--task-history-events [--task-history-after CURSOR [--cursor-errors json]]] [--stream-text-jsonl]] [--model-usage-jsonl] [--repository-context-json PATH] [--observation-context-budget-bytes N]\n\n",
             "run a bounded task in the selected workspace or current directory\n\n",
             "options:\n  --goal GOAL          task goal (required unless --resume is used)\n",
-            "  --permission-mode MODE use ask, risk-based, or full-access for this task; defaults to this user's saved mode\n",
+            "  --permission-mode MODE use ask, risk-based, or the legacy full-access preset; defaults to this user's saved mode\n",
+            "  --approval-policy MODE use untrusted, on-request, granular, or never; overrides only approval\n",
+            "  --sandbox-mode MODE use read-only, workspace-write, or danger-full-access; overrides only sandbox\n",
+            "  --network-policy MODE use restricted or enabled; overrides only network access\n",
             "  --sandbox-profile offline opt in to the configured Linux offline process sandbox for this task\n",
             "  --max-actions N      required positive action limit for this invocation\n",
             "  --workspace PATH     use an existing directory as the captured task workspace\n",

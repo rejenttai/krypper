@@ -12,7 +12,7 @@ use crate::tools::capability_policy::{CapabilityContext, CapabilityGrant};
 use crate::tools::extension_contract::{
     ExtensionAuthority, ExtensionDescriptor, ExtensionEffect, EXTENSION_CONTRACT_VERSION,
 };
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{PermissionMode, SandboxMode, TaskExecutionPolicy};
 use serde_json::{json, Value};
 use std::cell::Cell;
 
@@ -146,6 +146,33 @@ fn ask_and_risk_based_allow_existing_bounded_workspace_actions_without_prompting
         let mut gate = ActionPermissionGate::new(mode, false, None);
         assert_eq!(gate.authorize(task_id, turn_id, &action, None), Ok(()));
     }
+}
+
+#[test]
+fn explicit_read_only_sandbox_denies_workspace_mutations_even_with_legacy_approval() {
+    let task_id = Uuid::new_v4();
+    let turn_id = Uuid::new_v4();
+    let action = WorkspaceAction::CreateFile {
+        path: "blocked.txt".into(),
+        contents: "blocked".into(),
+    };
+    let policy = TaskExecutionPolicy {
+        sandbox: SandboxMode::ReadOnly,
+        ..TaskExecutionPolicy::from_legacy_mode(PermissionMode::Ask)
+    };
+    let mut gate = ActionPermissionGate::with_execution_policy_preserving_legacy_approval(
+        policy,
+        PermissionMode::Ask,
+        false,
+        None,
+    );
+
+    assert!(matches!(
+        gate.authorize(task_id, turn_id, &action, None),
+        Err(GoalTurnError::PermissionDenied {
+            action: "create_file"
+        })
+    ));
 }
 
 #[test]

@@ -42,6 +42,9 @@ fn process_result_summary(result: &crate::ProcessResult) -> String {
         crate::contracts::process_execution::ProcessExecutionProfile::FullAccessHostProcessV1 => {
             format!("Full Access host process {:?}", result.outcome)
         }
+        crate::contracts::process_execution::ProcessExecutionProfile::SandboxedExecCommandV1 => {
+            format!("sandboxed command {:?}", result.outcome)
+        }
     }
 }
 

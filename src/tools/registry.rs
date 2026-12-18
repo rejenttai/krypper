@@ -73,7 +73,7 @@ impl EffectClass {
                 "direct-argv host process with current-user filesystem and network access"
             }
             Self::ExecCommand => {
-                "host shell command with current-user filesystem and network access"
+                "shell command routed through the task's selected sandbox, network, approval, resource, and cancellation policies"
             }
         }
     }
@@ -487,10 +487,9 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run one shell command using the selected or default user shell. This is host execution with current-user filesystem and network access, without Rejentt sandboxing or egress restrictions; it is available only after trusted Full Access task confirmation.",
+        description: "Run one shell command using the selected or default user shell. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
         effect_class: EffectClass::ExecCommand,
-        authorization_prerequisite:
-            AuthorizationPrerequisite::FullAccessConfirmed,
+        authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
             string("cmd"),
             optional_string("shell"),
@@ -604,7 +603,7 @@ mod tests {
                 (
                     "exec_command",
                     EffectClass::ExecCommand,
-                    AuthorizationPrerequisite::FullAccessConfirmed,
+                    AuthorizationPrerequisite::TaskScoped,
                 ),
             ]
         );
@@ -744,7 +743,7 @@ mod tests {
         assert_eq!(operation.effect_class(), EffectClass::ExecCommand);
         assert_eq!(
             operation.authorization_prerequisite,
-            AuthorizationPrerequisite::FullAccessConfirmed
+            AuthorizationPrerequisite::TaskScoped
         );
     }
 }

@@ -14,7 +14,7 @@ use super::super::settings::{
 use super::options::TaskArguments;
 use super::repository_context::read_repository_context_json;
 use crate::brain::{ModelDecisionSource, ModelProvider};
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{PermissionMode, TaskExecutionPolicy};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -26,6 +26,9 @@ pub(super) struct ResolvedTaskOptions {
     pub(super) arguments: TaskArguments,
     pub(super) max_actions: usize,
     pub(super) permission_mode: PermissionMode,
+    pub(super) execution_policy: TaskExecutionPolicy,
+    pub(super) has_explicit_execution_policy: bool,
+    pub(super) has_explicit_approval_policy: bool,
     pub(super) offline_process_configuration: Option<OfflineProcessConfiguration>,
     pub(super) offline_process_settings_path: Option<PathBuf>,
     pub(super) repository_context: Option<serde_json::Value>,
@@ -123,6 +126,26 @@ where
         }
         None => PermissionMode::Ask,
     };
+    let mut execution_policy = TaskExecutionPolicy::from_legacy_mode(permission_mode);
+    if let Some(approval) = arguments.requested_approval_policy {
+        execution_policy.approval = approval;
+    }
+    if let Some(sandbox) = arguments.requested_sandbox_mode {
+        execution_policy.sandbox = sandbox;
+        if sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess
+            && arguments.requested_network_policy.is_none()
+        {
+            execution_policy.network = crate::tools::permission_policy::NetworkPolicy::Enabled;
+        }
+    }
+    if let Some(network) = arguments.requested_network_policy {
+        execution_policy.network = network;
+    }
+    execution_policy
+        .validate()
+        .map_err(TaskOptionError::usage)?;
+    let has_explicit_execution_policy = arguments.has_explicit_execution_policy;
+    let has_explicit_approval_policy = arguments.has_explicit_approval_policy;
 
     let Some(max_actions) = arguments.max_actions else {
         return Err(TaskOptionError::usage(
@@ -273,6 +296,9 @@ where
         arguments,
         max_actions,
         permission_mode,
+        execution_policy,
+        has_explicit_execution_policy,
+        has_explicit_approval_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -332,4 +358,84 @@ pub(super) fn prepare_model_source(
     }
 
     Ok(model_source)
+}
+
+#[cfg(test)]
+mod execution_policy_tests {
+    use super::*;
+    use crate::tools::permission_policy::{ApprovalPolicy, NetworkPolicy, SandboxMode};
+    use std::ffi::OsString;
+
+    fn resolve(args: &[&str]) -> Result<ResolvedTaskOptions, TaskOptionError> {
+        let args = super::super::options::parse_task_arguments(
+            &args.iter().map(OsString::from).collect::<Vec<_>>(),
+        )
+        .expect("task arguments parse");
+        resolve_task_options(args, false, &mut Vec::new(), |_| Ok(None))
+    }
+
+    #[test]
+    fn danger_full_access_defaults_network_to_enabled_and_keeps_approval_separate() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "danger-full-access",
+        ])
+        .expect("valid policy combination");
+
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
+        assert_eq!(
+            resolved.execution_policy.sandbox,
+            SandboxMode::DangerFullAccess
+        );
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Enabled);
+        assert!(resolved.has_explicit_execution_policy);
+        assert!(!resolved.has_explicit_approval_policy);
+    }
+
+    #[test]
+    fn restricted_network_cannot_be_claimed_for_unconfined_full_access() {
+        assert!(resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--sandbox-mode",
+            "danger-full-access",
+            "--network-policy",
+            "restricted",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn sandbox_override_does_not_replace_saved_approval_selection() {
+        let resolved = resolve(&[
+            "--goal",
+            "review",
+            "--max-actions",
+            "1",
+            "--permission-mode",
+            "risk-based",
+            "--sandbox-mode",
+            "read-only",
+        ])
+        .expect("valid independent overrides");
+
+        assert_eq!(resolved.permission_mode, PermissionMode::RiskBased);
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::Granular(
+                crate::tools::permission_policy::GranularApprovalPolicy::default()
+            )
+        );
+        assert_eq!(resolved.execution_policy.sandbox, SandboxMode::ReadOnly);
+        assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
+    }
 }

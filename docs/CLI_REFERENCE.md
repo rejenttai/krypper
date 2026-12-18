@@ -103,7 +103,23 @@ rejentt setup --permission-mode full-access
 rejentt setup --offline-process --toolchain-root /opt/rejentt/toolchain --registry-root /opt/rejentt/cargo/registry
 rejentt task --goal "Review this workspace" --max-actions 5 --permission-mode ask
 rejentt task --goal "Review and test this workspace" --max-actions 5 --sandbox-profile offline
+rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy on-request --sandbox-mode read-only --network-policy restricted
 ```
+
+Task-level `--approval-policy untrusted|on-request|granular|never`,
+`--sandbox-mode read-only|workspace-write|danger-full-access`, and
+`--network-policy restricted|enabled` select independent policy axes. An
+explicit axis overrides only that part of the legacy permission preference.
+`--permission-mode full-access` is a compatibility preset mapping to on-request
+approval, `danger-full-access`, and enabled network access; prefer the separate
+Codex-style policy flags when selecting the axes independently. The trusted
+per-task confirmation remains required.
+`--approval-policy never` never grants Full Access or bypasses that
+confirmation. `granular` enables all five Codex approval categories;
+`granular:none` disables their prompts, and
+`granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
+selects individual categories. Use a comma-separated subset of those exact
+names to enable only the listed categories.
 
 The permission preference is stored in a separate per-user file, independent of
 provider credentials and model defaults. `REJENTT_CONFIG`, workspace files,
@@ -176,8 +192,11 @@ provider or over the process's unrestricted network access.
 fields and uses the TaskSession workspace when `workdir` is omitted. Its current
 implementation is a synchronous Unix host process: PTY, `write_stdin`,
 background-session resume, and sandboxed general shell execution remain
-unimplemented. Ask mode does not silently route it to host execution; the tool
-is unavailable unless the whole task was explicitly confirmed for Full Access.
+unimplemented. In `read-only` and `workspace-write`, general shell dispatch
+returns a typed sandbox-unavailable result until the native backend is
+implemented; it never falls back to the host. Only
+`danger-full-access` after the trusted per-task confirmation uses the host
+process path.
 
 ### Verified planning and correction
 

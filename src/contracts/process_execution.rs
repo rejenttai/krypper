@@ -57,6 +57,8 @@ pub enum ProcessExecutionProfile {
     OfflineBoundedWorkspaceExecV1,
     /// Direct host process execution after task-level Full Access confirmation.
     FullAccessHostProcessV1,
+    /// General command execution within a selected native sandbox profile.
+    SandboxedExecCommandV1,
 }
 
 impl ProcessExecutionProfile {
@@ -179,6 +181,27 @@ impl ProcessResult {
         result.recovery_hold = true;
         result.diagnostic = Some(
             "host process was not started because cleanup of an earlier host process was not confirmed; a detached descendant may remain".into(),
+        );
+        result
+    }
+
+    pub(crate) fn sandbox_exec_unavailable(diagnostic: impl Into<String>) -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::SandboxUnavailable,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(diagnostic.into());
+        result
+    }
+
+    pub(crate) fn denied_sandbox_exec_command() -> Self {
+        let mut result = Self::empty_for_profile(
+            ProcessOutcome::Denied,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.diagnostic = Some(
+            "exec_command requires a current, exact, one-shot sandbox grant for this task and turn"
+                .into(),
         );
         result
     }

@@ -382,6 +382,20 @@ pub(crate) fn run_observed(
     )
 }
 
+/// Execute through a native sandbox selected by the task's independent sandbox policy.
+/// This entry point fails closed until a platform backend has produced its own OS-level
+/// command wrapper; it must never route to the Full Access process supervisor.
+pub(crate) fn run_sandboxed_exec_command_observed(
+    _request: &HostProcessRequest,
+    _cancelled: Arc<AtomicBool>,
+    _spawn_gate: SpawnAuthorizationGate,
+    _observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    ProcessResult::sandbox_exec_unavailable(
+        "no native sandbox backend is available for general exec_command on this host",
+    )
+}
+
 #[cfg(all(test, any(unix, windows)))]
 fn run_with_limits(
     request: &HostProcessRequest,
@@ -1041,6 +1055,32 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[test]
+    fn unavailable_general_sandbox_never_falls_back_to_host_spawn() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::tools::process::discard_process_output;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new("/usr/bin/true".into(), Vec::new(), "/tmp".into())
+            .expect("valid request");
+        let spawn_calls = Arc::new(AtomicUsize::new(0));
+        let spawn_calls_for_gate = Arc::clone(&spawn_calls);
+        let spawn_gate = Box::new(move |_command, _spawn| {
+            spawn_calls_for_gate.fetch_add(1, Ordering::SeqCst);
+            Err(rejentt_sandbox::SpawnGateError::Denied)
+        });
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            spawn_gate,
+            &mut discard_process_output,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::SandboxUnavailable);
+        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
     }
 
     #[cfg(target_os = "macos")]

@@ -92,7 +92,7 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
             },
             {
                 "name":"exec_command",
-                "description":"Run one shell command using the selected or default user shell. This is host execution with current-user filesystem and network access, without Rejentt sandboxing or egress restrictions; it is available only after trusted Full Access task confirmation.",
+                "description":"Run one shell command using the selected or default user shell. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
                 "parameters":{"type":"object","properties":{"cmd":{"type":"string"},"login":{"type":"boolean"},"shell":{"type":"string"},"workdir":{"type":"string"}},"required":["cmd"],"additionalProperties":false}
             }
         ])

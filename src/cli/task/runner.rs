@@ -26,7 +26,7 @@ use crate::agent_loop::WorkspaceAction;
 use crate::brain::{ModelDecisionSource, ModelProvider};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::TaskState;
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::SandboxMode;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -92,7 +92,9 @@ where
         None
     };
 
-    let full_access_confirmed = if resolved.permission_mode == PermissionMode::FullAccess {
+    let full_access_confirmed = if resolved.execution_policy.sandbox
+        == SandboxMode::DangerFullAccess
+    {
         if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return usage_error(
                 error,
@@ -268,6 +270,9 @@ where
             },
         max_actions,
         permission_mode,
+        execution_policy,
+        has_explicit_execution_policy,
+        has_explicit_approval_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -373,7 +378,7 @@ where
         }
     }
     session
-        .set_task_permission_mode(task_id, permission_mode, full_access_confirmed)
+        .set_task_execution_policy(task_id, execution_policy, full_access_confirmed)
         .map_err(io::Error::other)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
@@ -515,12 +520,40 @@ where
         workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
     };
     let mut permission_gate = match offline_process_configuration.as_ref() {
+        Some(configuration) if has_explicit_approval_policy => {
+            ActionPermissionGate::with_offline_execution_policy(
+                execution_policy,
+                &configuration.policy,
+                Some(&mut offline_permission_prompt),
+            )
+            .with_process_interrupt_registrar(&mut offline_interrupt_registrar)
+        }
+        Some(configuration) if has_explicit_execution_policy => {
+            ActionPermissionGate::with_offline_policy_preserving_legacy_approval(
+                execution_policy,
+                permission_mode,
+                &configuration.policy,
+                Some(&mut offline_permission_prompt),
+            )
+            .with_process_interrupt_registrar(&mut offline_interrupt_registrar)
+        }
         Some(configuration) => ActionPermissionGate::with_offline_policy(
             permission_mode,
             &configuration.policy,
             Some(&mut offline_permission_prompt),
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
+        None if has_explicit_approval_policy => {
+            ActionPermissionGate::with_execution_policy(execution_policy, false, None)
+        }
+        None if has_explicit_execution_policy => {
+            ActionPermissionGate::with_execution_policy_preserving_legacy_approval(
+                execution_policy,
+                permission_mode,
+                false,
+                None,
+            )
+        }
         None => ActionPermissionGate::new(permission_mode, false, None),
     };
     if host.workspace_reads_only {
@@ -535,11 +568,30 @@ where
         };
     }
     let mut writers = TaskOutput::new(output, error, json);
-    writeln!(
-        writers.human(),
-        "Permission mode: {}",
-        permission_mode.display_name()
-    )?;
+    if !has_explicit_execution_policy {
+        writeln!(
+            writers.human(),
+            "Permission mode: {}",
+            permission_mode.display_name()
+        )?;
+    }
+    if has_explicit_execution_policy {
+        writeln!(
+            writers.human(),
+            "Approval policy: {}",
+            execution_policy.approval.as_str()
+        )?;
+        writeln!(
+            writers.human(),
+            "Sandbox mode: {}",
+            execution_policy.sandbox.as_str()
+        )?;
+        writeln!(
+            writers.human(),
+            "Network policy: {}",
+            execution_policy.network.as_str()
+        )?;
+    }
     if full_access_confirmed {
         writeln!(
             writers.human(),
