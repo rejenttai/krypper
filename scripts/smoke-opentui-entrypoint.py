@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise bare rejentt in a disposable native Linux PTY without a provider."""
+"""Exercise bare rejentt in a disposable native Unix PTY without a provider."""
 import errno
 import os
 from pathlib import Path
@@ -21,7 +21,7 @@ def read_until(fd, data, marker, timeout=12):
         try:
             chunk = os.read(fd, 65536)
         except OSError as exc:
-            if exc.errno != errno.EIO:  # Linux PTY EOF.
+            if exc.errno != errno.EIO:  # Some Unix PTYs report EIO at EOF.
                 raise
             break
         if not chunk:

@@ -20,8 +20,10 @@ fn main() {
 
 #[cfg(all(
     feature = "opentui-launcher",
-    target_os = "linux",
-    target_arch = "x86_64"
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
 ))]
 fn open_chat() -> io::Result<()> {
     launch_chat("rejentt-opentui-shell", &["--runtime-chat"], None)
@@ -32,8 +34,10 @@ fn open_chat() -> io::Result<()> {
     any(target_os = "linux", target_os = "macos"),
     not(all(
         feature = "opentui-launcher",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     ))
 ))]
 fn open_chat() -> io::Result<()> {
@@ -48,8 +52,10 @@ fn open_chat() -> io::Result<()> {
     all(feature = "tui", any(target_os = "linux", target_os = "macos")),
     all(
         feature = "opentui-launcher",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     )
 ))]
 fn launch_chat(
@@ -81,8 +87,10 @@ fn launch_chat(
     any(target_os = "linux", target_os = "macos"),
     not(all(
         feature = "opentui-launcher",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     ))
 ))]
 fn open_chat() -> io::Result<()> {

@@ -173,6 +173,10 @@ jobs:
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
         run: python3 scripts/smoke-portable-bundle.py target/debug/rejentt target/debug/rejentt-tui --native-pty
+      - name: Qualify the OpenTUI candidate bundle on macOS ARM64
+        if: runner.os == 'macOS'
+        timeout-minutes: 15
+        run: bash scripts/check-opentui-shell.sh
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
