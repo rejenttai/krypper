@@ -30,6 +30,7 @@ pub(crate) struct ActionPermissionGate<'a> {
     mode: PermissionMode,
     offline_process_available: bool,
     workspace_reads_only: bool,
+    auto_workspace_build: bool,
     workspace_build_prompt: Option<&'a mut PermissionPrompt<'a>>,
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
@@ -46,6 +47,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available,
             workspace_reads_only: false,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             offline_policy: None,
             prompt,
@@ -64,6 +66,7 @@ impl<'a> ActionPermissionGate<'a> {
             mode,
             offline_process_available: true,
             workspace_reads_only: false,
+            auto_workspace_build: false,
             workspace_build_prompt: None,
             offline_policy: Some(offline_policy),
             prompt,
@@ -75,6 +78,8 @@ impl<'a> ActionPermissionGate<'a> {
     /// This cannot grant capabilities or replace the selected permission mode.
     pub(crate) fn with_workspace_reads_only(mut self) -> Self {
         self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
+        self.workspace_build_prompt = None;
         self
     }
 
@@ -85,7 +90,20 @@ impl<'a> ActionPermissionGate<'a> {
         prompt: &'a mut PermissionPrompt<'a>,
     ) -> Self {
         self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
         self.workspace_build_prompt = Some(prompt);
+        self
+    }
+
+    /// Allow the existing bounded file operations without the frontend
+    /// approval prompt. Everything else retains pinned read-only limits.
+    pub(crate) fn with_auto_workspace_build(
+        mut self,
+        prompt: Option<&'a mut PermissionPrompt<'a>>,
+    ) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = true;
+        self.workspace_build_prompt = prompt;
         self
     }
 
@@ -279,6 +297,14 @@ impl<'a> ActionPermissionGate<'a> {
                 crate::tools::registry::effect_class_for(action_name),
                 Some(crate::tools::registry::EffectClass::WorkspaceMutation)
             ) {
+                let auto_risk = self
+                    .auto_workspace_build
+                    .then(|| workspace_edit_risk(action));
+                if auto_risk == Some(AutoWorkspaceEditRisk::Deny) {
+                    return Err(GoalTurnError::PermissionDenied {
+                        action: action_name,
+                    });
+                }
                 match decide(self.mode, classify_registered_operation(action_name)) {
                     PermissionDecision::Deny => {
                         return Err(GoalTurnError::PermissionDenied {
@@ -289,6 +315,9 @@ impl<'a> ActionPermissionGate<'a> {
                         return Err(GoalTurnError::PermissionUnavailable {
                             action: action_name,
                         });
+                    }
+                    PermissionDecision::Allow if auto_risk == Some(AutoWorkspaceEditRisk::Low) => {
+                        return Ok(false);
                     }
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
@@ -366,6 +395,88 @@ impl<'a> ActionPermissionGate<'a> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoWorkspaceEditRisk {
+    Low,
+    Ask,
+    Deny,
+}
+
+/// Conservative automated edit lane: create small plain documents or
+/// ordinary directories only. Rewrite and config/hidden edits use the exact
+/// same approval channel as Ask. This is not the containment boundary: the
+/// existing descriptor-bound executor still checks every path and effect.
+fn workspace_edit_risk(action: &WorkspaceAction) -> AutoWorkspaceEditRisk {
+    use std::path::Component;
+    let (path, ordinary_create) = match action {
+        WorkspaceAction::CreateDirectory { path } => (path, true),
+        WorkspaceAction::CreateFile { path, contents } => {
+            let extension = path.extension().and_then(|value| value.to_str());
+            let plain = contents.len() <= 4096
+                && contents
+                    .chars()
+                    .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
+                && matches!(extension, Some("txt" | "md"));
+            (path, plain)
+        }
+        WorkspaceAction::ReplaceText { path, .. } | WorkspaceAction::ApplyPatch { path, .. } => {
+            (path, false)
+        }
+        _ => return AutoWorkspaceEditRisk::Deny,
+    };
+    let mut ordinary = ordinary_create;
+    let mut components = 0;
+    for component in path.components() {
+        let Component::Normal(name) = component else {
+            return AutoWorkspaceEditRisk::Deny;
+        };
+        components += 1;
+        let Some(name) = name.to_str() else {
+            ordinary = false;
+            continue;
+        };
+        if name.contains('\0')
+            || name.eq_ignore_ascii_case(".git")
+            || name.eq_ignore_ascii_case(".rejentt")
+        {
+            return AutoWorkspaceEditRisk::Deny;
+        }
+        let folded = name.to_ascii_lowercase();
+        if !name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+            || !name
+                .bytes()
+                .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'.' | b'_' | b'-'))
+            || [
+                "agent",
+                "claude",
+                "copilot",
+                "skill",
+                "config",
+                "credential",
+                "hook",
+                "secret",
+                "policy",
+                "prompt",
+                "setting",
+            ]
+            .into_iter()
+            .any(|pattern| folded.contains(pattern))
+        {
+            ordinary = false;
+        }
+    }
+    if components == 0 {
+        AutoWorkspaceEditRisk::Deny
+    } else if ordinary {
+        AutoWorkspaceEditRisk::Low
+    } else {
+        AutoWorkspaceEditRisk::Ask
+    }
+}
+
 #[cfg(test)]
 mod work_mode_tests {
     use super::*;
@@ -420,5 +531,66 @@ mod work_mode_tests {
             .is_err());
         assert!(!gate.allows_automatic_project_guidance());
         assert_eq!(requests, [allowed.clone(), allowed, denied]);
+    }
+    #[test]
+    fn auto_workspace_build_only_allows_bounded_registered_file_effects() {
+        let id = Uuid::new_v4();
+        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None)
+            .with_auto_workspace_build(None);
+        let path = "file.txt".into();
+        let write = WorkspaceAction::CreateFile {
+            path,
+            contents: "test".into(),
+        };
+        assert!(gate.authorize(id, id, &write, None).is_ok());
+        assert!(gate
+            .authorize(
+                id,
+                id,
+                &WorkspaceAction::OfflineCargoTest { test_filter: None },
+                None
+            )
+            .is_err());
+        assert!(gate
+            .authorize(
+                id,
+                id,
+                &WorkspaceAction::Extension {
+                    name: "not-granted".into(),
+                    arguments: serde_json::Value::Null
+                },
+                None
+            )
+            .is_err());
+        assert!(!gate.allows_automatic_project_guidance());
+        assert!(gate
+            .with_workspace_reads_only()
+            .authorize(id, id, &write, None)
+            .is_err());
+    }
+    #[test]
+    fn auto_prompts_only_for_risky_workspace_edits_and_denies_outside() {
+        let id = Uuid::new_v4();
+        let mut requests = Vec::new();
+        let mut confirm = |_, _, action: &WorkspaceAction| {
+            requests.push(action.clone());
+            Ok(true)
+        };
+        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None)
+            .with_auto_workspace_build(Some(&mut confirm));
+        let creation = |path: &str| WorkspaceAction::CreateFile {
+            path: path.into(),
+            contents: "note".into(),
+        };
+        assert!(gate.authorize(id, id, &creation("notes.txt"), None).is_ok());
+        assert!(gate.authorize(id, id, &creation("AGENTS.md"), None).is_ok());
+        assert!(gate.authorize(id, id, &creation(".env"), None).is_ok());
+        assert!(gate
+            .authorize(id, id, &creation("../outside.txt"), None)
+            .is_err());
+        assert!(gate
+            .authorize(id, id, &creation(".git/config"), None)
+            .is_err());
+        assert_eq!(requests, [creation("AGENTS.md"), creation(".env")]);
     }
 }

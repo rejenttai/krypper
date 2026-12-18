@@ -100,23 +100,41 @@ where
                 "Full Access host execution is currently available only on Linux; no task was started",
             );
         }
-        match confirm_full_access_for_task() {
-            Ok(true) => true,
-            Ok(false) => {
-                return usage_error(
-                    error,
-                    Some("task"),
-                    "Full Access was not confirmed; no task was started",
-                );
+        if host.pinned_session.is_some() {
+            if !host.frontend_full_access_confirmed
+                || host.workspace_reads_only
+                || host.auto_workspace_build
+                || host.workspace_build_prompt.is_some()
+                || !matches!(
+                    resolved.arguments.provider,
+                    Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Full Access requires a trusted confirmation for the pinned local turn",
+                ));
             }
-            Err(cause) => {
-                return usage_error(
+            true
+        } else {
+            match confirm_full_access_for_task() {
+                Ok(true) => true,
+                Ok(false) => {
+                    return usage_error(
+                        error,
+                        Some("task"),
+                        "Full Access was not confirmed; no task was started",
+                    );
+                }
+                Err(cause) => {
+                    return usage_error(
                     error,
                     Some("task"),
                     &format!(
                         "Full Access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
                     ),
                 );
+                }
             }
         }
     } else {
@@ -361,7 +379,7 @@ where
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;
     }
-    let _task_cancellation_signal = if full_access_confirmed
+    let _task_cancellation_signal = if (full_access_confirmed && host.bind_cancellation.is_none())
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
         || local_interrupt_enabled
@@ -506,7 +524,11 @@ where
         None => ActionPermissionGate::new(permission_mode, false, None),
     };
     if host.workspace_reads_only {
-        permission_gate = if has_workspace_build_prompt {
+        permission_gate = if host.auto_workspace_build {
+            permission_gate.with_auto_workspace_build(
+                has_workspace_build_prompt.then_some(&mut workspace_build_approval),
+            )
+        } else if has_workspace_build_prompt {
             permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
         } else {
             permission_gate.with_workspace_reads_only()

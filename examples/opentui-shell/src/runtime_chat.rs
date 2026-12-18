@@ -11,9 +11,10 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_work_mode_message_events_with_reasoning, session_model_default, tui_reasoning_options,
-    LocalReadCancellation, LocalReadWorkspace, TuiMessageTurn, TuiReasoning, TuiReasoningState,
-    TuiWorkModeState,
+    run_tui_access_message_events_with_full_access, session_model_default,
+    tui_full_access_supported, tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace,
+    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState,
+    TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -287,6 +288,7 @@ pub(crate) struct Chat {
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
+    full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -295,7 +297,8 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
-        let menu = ProviderMenu::mount(app, &shell);
+        let mut menu = ProviderMenu::mount(app, &shell);
+        menu.set_active_model(host.route.clone());
         let slash = SlashMenu::mount(app, &shell);
         let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
@@ -310,6 +313,7 @@ impl Chat {
             reasoning_pending: None,
             weak_self: Weak::new(),
             approval: None,
+            full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
             invocations: 0,
@@ -320,8 +324,10 @@ impl Chat {
             chat.weak_self = Rc::downgrade(&state);
             let mode = chat.mode.selected();
             chat.menu.set_mode(mode);
-            chat.shell.set_work_mode(Some(mode.label()));
-            chat.idle_footer();
+            let permission = chat.mode.build_approval();
+            chat.menu.set_build_permission(permission);
+            chat.refresh_full_access_availability();
+            chat.refresh_access_display();
         }
         let weak = Rc::downgrade(&state);
         state.borrow().menu.on_activate(move |app| {
@@ -386,8 +392,9 @@ impl Chat {
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.cancel(cx.app());
-                    cx.app().quit();
+                    if !chat.menu.clear_filter_or_input(cx.app()) {
+                        chat.back_or_close_menu(cx.app());
+                    }
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -399,6 +406,14 @@ impl Chat {
                     cx.prevent_default();
                     cx.stop_propagation();
                     chat.menu.move_selection(cx.app(), key.matches("down"));
+                } else if let Some(action) = ["pageup", "pagedown", "home", "end"]
+                    .into_iter()
+                    .find(|action| key.matches(*action))
+                {
+                    if chat.menu.navigate_list(cx.app(), action) {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                    }
                 } else if (key.matches("left") || key.matches("right"))
                     && chat.menu.cycle_choice(cx.app(), key.matches("right"))
                 {
@@ -434,9 +449,7 @@ impl Chat {
                 if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    let mut chat = keys.borrow_mut();
-                    chat.slash.close(cx.app());
-                    chat.cancel(cx.app());
+                    keys.borrow_mut().slash.close(cx.app());
                     return;
                 }
                 if key.matches("tab") {
@@ -494,8 +507,8 @@ impl Chat {
         state
     }
 
-    pub(crate) fn resize_menu(&self, cols: u16, rows: u16) {
-        self.menu.resize(cols, rows);
+    pub(crate) fn resize_menu(&self, app: &App, cols: u16, rows: u16) {
+        self.menu.resize_with_app(app, cols, rows);
     }
 
     fn activate_menu(&mut self, app: &App) {
@@ -505,25 +518,62 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
+                        self.full_access_session.revoke();
+                        if self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+                            let _ = self
+                                .mode
+                                .select_build_approval(TuiWorkspacePermission::Ask, true);
+                            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+                        }
                         self.reasoning.clear();
                         self.shown_reasoning = None;
                     }
+                    self.menu.set_active_model(Some(route.clone()));
                     self.host.route = Some(route);
+                    self.refresh_full_access_availability();
                     self.shell.set_tokens(None);
                     self.notice(app, "");
                     self.close_menu(app);
-                    self.idle_footer();
+                    self.refresh_access_display();
                 }
             }
             MenuAction::SetMode(mode) => {
                 if self.running.is_none() {
                     if let Ok(selected) = self.mode.select(mode, true) {
                         self.menu.set_mode(selected);
-                        self.shell.set_work_mode(Some(selected.label()));
                         self.close_menu(app);
-                        self.idle_footer();
+                        self.refresh_access_display();
                     }
                 }
+            }
+            MenuAction::SetWorkspacePermission(permission) => {
+                if self.running.is_some()
+                    || (permission == TuiWorkspacePermission::FullAccess
+                        && !self.full_access_available())
+                {
+                    return;
+                }
+                let previous = self.mode.build_approval();
+                if self.mode.select_build_approval(permission, true).is_err() {
+                    return;
+                }
+                if permission == TuiWorkspacePermission::FullAccess {
+                    let granted = self.host.route.as_ref().is_some_and(|route| {
+                        self.full_access_session
+                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .is_ok()
+                    });
+                    if !granted {
+                        let _ = self.mode.select_build_approval(previous, true);
+                        self.notice(app, "Full Access could not be granted for this session");
+                        return;
+                    }
+                } else {
+                    self.full_access_session.revoke();
+                }
+                self.menu.set_build_permission(permission);
+                self.close_menu(app);
+                self.refresh_access_display();
             }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
@@ -562,6 +612,32 @@ impl Chat {
         }
     }
 
+    fn full_access_available(&self) -> bool {
+        self.host
+            .route
+            .as_ref()
+            .is_some_and(tui_full_access_supported)
+    }
+
+    fn refresh_full_access_availability(&mut self) {
+        let available = self.full_access_available();
+        self.menu.set_full_access_available(available);
+        if !available && self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+            let _ = self
+                .mode
+                .select_build_approval(TuiWorkspacePermission::Ask, true);
+            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+        }
+    }
+
+    fn refresh_access_display(&self) {
+        let mode = self.mode.selected();
+        let permission = self.mode.snapshot().effective_permission();
+        self.shell
+            .set_work_mode(Some(mode.label()), Some(permission));
+        self.idle_footer();
+    }
+
     fn idle_footer(&self) {
         let mut model = Vec::new();
         let hint = if let Some(route) = &self.host.route {
@@ -573,10 +649,7 @@ impl Chat {
                     Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
                 ));
             }
-            match self.mode.selected() {
-                rejentt::cli::TuiWorkMode::Plan => "Ask / read-only · ",
-                rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes · ",
-            }
+            ""
         } else {
             "Manual model required · "
         };
@@ -829,7 +902,22 @@ impl Chat {
             return false;
         }
         let workspace = chat.host.workspace.clone();
-        let mode = chat.mode.selected();
+        let access = chat.mode.snapshot();
+        let confirmation = if access.effective_permission() == TuiWorkspacePermission::FullAccess {
+            let Ok(proof) = chat
+                .full_access_session
+                .prepare_turn(&workspace, &route, &goal, access)
+            else {
+                chat.notice(
+                    app,
+                    "Select Full in Permissions for this session · draft retained",
+                );
+                return false;
+            };
+            Some(proof)
+        } else {
+            None
+        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -872,14 +960,15 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_work_mode_message_events_with_reasoning(
+                let result = run_tui_access_message_events_with_full_access(
                     &workspace,
                     &worker_route,
                     &worker_goal,
-                    mode,
+                    access,
                     reasoning,
                     &worker_control,
                     Some(approve),
+                    confirmation,
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -1313,9 +1402,9 @@ mod tests {
             },
         );
         let resize_chat = chat.clone();
-        app.on_resize(move |_, cols, rows| {
+        app.on_resize(move |cx, cols, rows| {
             shell.resize(cols, rows);
-            resize_chat.borrow().resize_menu(cols, rows);
+            resize_chat.borrow().resize_menu(cx.app(), cols, rows);
         });
         app.render();
         (app, chat)
@@ -1361,41 +1450,6 @@ mod tests {
             chat.borrow_mut().drain(app);
             thread::yield_now();
         }
-    }
-
-    #[test]
-    fn confirmed_reasoning_appears_beside_the_model_without_changing_work_access() {
-        let (app, chat) = test_chat(24);
-        let mut chat = chat.borrow_mut();
-        chat.host.route = Some(SessionModelRoute {
-            provider: "ollama".into(),
-            model: "qwen3:0.6b".into(),
-            connection_binding: None,
-        });
-        chat.shown_reasoning = Some(TuiReasoning::Thinking);
-        chat.idle_footer();
-        let footer = chat.shell.footer.text();
-        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b · Thinking");
-        assert!(!footer.contains("ollama"));
-        let frame = app.render();
-        let model = chat.shell.model_footer.rect();
-        let row = frame.row(model.screen_y as u32);
-        let thinking = row.find("Thinking").unwrap();
-        let thinking = row[..thinking].chars().count() as u32;
-        let cell = frame.cell(thinking, model.screen_y as u32).unwrap();
-        assert_eq!(cell.fg, Color::hex(0xffffff));
-        assert!(cell.attributes.contains(Attributes::BOLD));
-        let shell = chat.shell.composer.rect();
-        assert_eq!(
-            model.screen_x + f64::from(model.width),
-            shell.screen_x + f64::from(shell.width)
-        );
-        assert!(!frame.text().contains("ollama · qwen3:0.6b"));
-        assert!(footer.contains("Ask / read-only"));
-        chat.shown_reasoning = None;
-        chat.idle_footer();
-        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b");
-        assert!(chat.shell.footer.text().contains("Ask / read-only"));
     }
 
     #[test]
@@ -1520,20 +1574,41 @@ mod tests {
     }
 
     #[test]
-    fn modal_ctrl_c_and_first_busy_slash_escape_signal_cancellation() {
+    fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
         app.type_text("/");
         app.render();
         assert!(chat.borrow().slash.is_visible(&app));
         app.press("esc");
-        assert!(cancellation.requested());
+        assert!(!cancellation.requested());
         assert!(!chat.borrow().slash.is_open());
-        chat.borrow_mut().finish(&app, None);
-        let cancel_on_quit = idle_worker(&app, &mut chat.borrow_mut());
+        assert_eq!(chat.borrow().shell.draft.text(), "/");
+        app.press("esc");
+        assert!(cancellation.requested());
+    }
+
+    #[test]
+    fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
+        let (app, chat) = test_chat(24);
+        let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("retained draft");
         app.press("ctrl+p");
+        app.type_text("xxxx");
+        app.render();
+        assert!(app.text().contains("xxxx"));
         app.press("ctrl+c");
-        assert!(cancel_on_quit.requested());
+        app.render();
+        assert!(chat.borrow().menu.is_open());
+        assert!(!app.text().contains("xxxx"));
+        assert!(!cancellation.requested());
+        app.press("ctrl+c");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+        assert_eq!(chat.borrow().shell.draft.text(), "retained draft");
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(cancellation.requested());
     }
 
     #[test]
@@ -1872,6 +1947,54 @@ mod tests {
                 assert!(!current.shell.status.widget().is_visible());
             }
         }
+    }
+
+    #[test]
+    fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
+        use rejentt::cli::{TuiWorkMode, TuiWorkspacePermission};
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        chat.host.route = Some(SessionModelRoute {
+            provider: "ollama".into(),
+            model: "qwen3:0.6b".into(),
+            connection_binding: None,
+        });
+        chat.shell
+            .set_work_mode(Some("Build"), Some(TuiWorkspacePermission::Ask));
+        chat.shown_reasoning = Some(TuiReasoning::Thinking);
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
+            chat.mode.select_build_approval(choice, true).unwrap();
+            chat.refresh_access_display();
+            assert_eq!(chat.shell.footer.text(), "Ctrl+P commands");
+            assert!(app
+                .render()
+                .text()
+                .contains(&format!("{} • Build", choice.label())));
+            let frame = app.render();
+            assert!(!frame.text().contains("Build · Thinking"));
+            assert!(frame.text().contains("qwen3:0.6b · Thinking"));
+            assert!(!frame.text().contains("ollama · qwen3:0.6b"));
+            let model = chat.shell.model_footer.rect();
+            let row = frame.row(model.screen_y as u32);
+            let thinking = row.find("Thinking").unwrap();
+            let thinking = row[..thinking].chars().count() as u32;
+            let cell = frame.cell(thinking, model.screen_y as u32).unwrap();
+            assert_eq!(cell.fg, Color::hex(0xffffff));
+            assert!(cell.attributes.contains(Attributes::BOLD));
+            let shell = chat.shell.composer.rect();
+            assert_eq!(
+                model.screen_x + f64::from(model.width),
+                shell.screen_x + f64::from(shell.width)
+            );
+        }
+        chat.mode.select(TuiWorkMode::Plan, true).unwrap();
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Read • Plan"));
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Auto • Build"));
+        assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
     #[test]

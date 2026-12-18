@@ -5,7 +5,7 @@ use crate::Shell;
 use opentui::prelude::*;
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
-    TuiWorkMode,
+    TuiWorkMode, TuiWorkspacePermission,
 };
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
@@ -17,13 +17,23 @@ use rejentt::frontend::{
     session_model::SessionModelRoute,
 };
 use std::cell::RefCell;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 // Width classes and terminal-relative geometry follow the pinned dialog
 // reference. All current dialogs use Medium; wider pages can opt in later.
 const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
+const FULL_NOTICE_ROWS: u16 = 5;
+const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
+
+fn menu_hints_fit(cols: u16, rows: u16) -> bool {
+    cols >= 25 && rows >= 10
+}
+
+fn full_notice_fits(cols: u16, rows: u16) -> bool {
+    cols >= 44 && rows >= 16
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct DialogGeometry {
@@ -37,6 +47,33 @@ struct DialogGeometry {
 
 fn dialog_width(preferred: u16, cols: u16) -> u16 {
     preferred.min(cols.saturating_sub(2)).max(1)
+}
+
+// The native widget wraps on words. Count non-ASCII scalars conservatively
+// here to reserve room without expanding a short notice into an empty panel.
+fn wrapped_info_rows(text: &str, columns: u16) -> u16 {
+    let columns = usize::from(columns.max(1));
+    let mut rows = 0_u16;
+    for line in text.split('\n') {
+        rows = rows.saturating_add(1);
+        let mut used = 0;
+        for word in line.split_whitespace() {
+            let cells: usize = word.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum();
+            let gap = usize::from(used != 0);
+            if used + gap + cells <= columns {
+                used += gap + cells;
+            } else {
+                if used != 0 {
+                    rows = rows.saturating_add(1);
+                }
+                rows = rows.saturating_add(
+                    u16::try_from(cells.saturating_sub(1) / columns).unwrap_or(u16::MAX),
+                );
+                used = (cells.saturating_sub(1) % columns) + 1;
+            }
+        }
+    }
+    rows
 }
 
 fn list_geometry(
@@ -78,31 +115,45 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
     let content_rows = browser.items.last().map_or(1, |item| {
         u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
     });
-    list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible())
+    let reserve = u16::from(menu_hints_fit(cols, rows))
+        + if browser.show_full_notice(cols, rows) {
+            FULL_NOTICE_ROWS
+        } else {
+            0
+        };
+    let mut geometry = list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible());
+    geometry.height = geometry.height.saturating_add(reserve).min(rows);
+    geometry.top = geometry.top.min(rows.saturating_sub(geometry.height));
+    geometry
 }
 
-fn layout_browse(
-    panel: &View,
-    heading: &Text,
-    list: &ScrollBox,
-    browser: &Browser,
-    cols: u16,
-    rows: u16,
-) {
-    let geometry = browse_geometry(heading, browser, cols, rows);
-    panel
-        .position(Edge::Left, geometry.left)
-        .position(Edge::Top, geometry.top)
-        .width(geometry.width)
-        .height(geometry.height);
-    crate::RejenttDark::menu_insets(
-        panel,
-        DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
-        u16::from(!geometry.tight),
-    );
-    list.height(geometry.list_rows)
-        .margin_edge(Edge::Top, u16::from(!geometry.tight))
-        .grow(0.0);
+struct BrowseLayout {
+    panel: View,
+    heading: Text,
+    list: ScrollBox,
+    full_notice: Text,
+}
+
+impl BrowseLayout {
+    fn refresh(&self, browser: &Browser, cols: u16, rows: u16) {
+        let geometry = browse_geometry(&self.heading, browser, cols, rows);
+        self.full_notice
+            .visible(browser.show_full_notice(cols, rows));
+        self.panel
+            .position(Edge::Left, geometry.left)
+            .position(Edge::Top, geometry.top)
+            .width(geometry.width)
+            .height(geometry.height);
+        crate::RejenttDark::menu_insets(
+            &self.panel,
+            DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+            u16::from(!geometry.tight),
+        );
+        self.list
+            .height(geometry.list_rows)
+            .margin_edge(Edge::Top, u16::from(!geometry.tight))
+            .grow(0.0);
+    }
 }
 
 /// How Enter handles a follow-up while an invocation is active.
@@ -144,15 +195,17 @@ pub(crate) enum Command {
     Settings,
     Mode,
     Reasoning,
+    Permissions,
 }
 
 impl Command {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 6] = [
         Self::Connect,
         Self::Models,
         Self::Settings,
         Self::Mode,
         Self::Reasoning,
+        Self::Permissions,
     ];
 
     pub(crate) fn slash(self) -> &'static str {
@@ -161,6 +214,7 @@ impl Command {
             Self::Models => "/models",
             Self::Mode => "/mode",
             Self::Reasoning => "/reasoning",
+            Self::Permissions => "/permissions",
             Self::Settings => "/settings",
         }
     }
@@ -171,6 +225,7 @@ impl Command {
             Self::Models => "Switch model",
             Self::Mode => "Mode",
             Self::Reasoning => "Reasoning",
+            Self::Permissions => "Permissions",
             Self::Settings => "Open settings",
         }
     }
@@ -200,6 +255,7 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             Command::Settings,
             Command::Mode,
             Command::Reasoning,
+            Command::Permissions,
         ]
     };
     order
@@ -215,10 +271,27 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             description: if slash {
                 command.title()
             } else {
-                command.slash()
+                match command {
+                    Command::Connect => "Configure a connection",
+                    Command::Models => "Choose a model",
+                    Command::Mode => "Switch between Plan and Build",
+                    Command::Reasoning => "Choose model reasoning",
+                    Command::Permissions => "Choose Build access",
+                    Command::Settings => "Choose follow-up behavior",
+                }
             }
             .into(),
-            category: if slash { "" } else { "Suggested" }.into(),
+            category: if slash {
+                ""
+            } else if matches!(
+                command,
+                Command::Connect | Command::Models | Command::Settings
+            ) {
+                "Suggested"
+            } else {
+                "Session"
+            }
+            .into(),
             target: Target::Command(command),
         })
         .collect()
@@ -243,6 +316,7 @@ enum Target {
     FollowUp(FollowUpBehavior),
     WorkMode(TuiWorkMode),
     Reasoning(TuiReasoning),
+    WorkspacePermission(TuiWorkspacePermission),
 }
 
 #[derive(Clone)]
@@ -253,13 +327,42 @@ struct Row {
     target: Target,
 }
 
+impl Row {
+    fn selection_explanation(&self) -> &str {
+        match &self.target {
+            Target::Command(Command::Models) => "Choose a configured model.",
+            Target::Command(Command::Connect) => "Check provider setup options.",
+            Target::Command(Command::Settings) => "Open session preferences.",
+            Target::Command(Command::Mode) => "Switch between Build and Plan.",
+            Target::Command(Command::Reasoning) => "See model-supported reasoning.",
+            Target::Command(Command::Permissions) => "Set when Build asks for approval.",
+            Target::Connect => "Find a provider to connect.",
+            Target::FollowUpSettings => "Set how follow-up input is handled.",
+            Target::FollowUp(_) => &self.description,
+            Target::WorkMode(TuiWorkMode::Build) => "Use your Build permission.",
+            Target::WorkMode(TuiWorkMode::Plan) => "Plan without editing files.",
+            Target::WorkspacePermission(TuiWorkspacePermission::Ask) => "Ask before file edits.",
+            Target::WorkspacePermission(TuiWorkspacePermission::Auto) => "Edit here; ask on risk.",
+            Target::WorkspacePermission(TuiWorkspacePermission::FullAccess) => {
+                "Run unsandboxed for this session."
+            }
+            Target::WorkspacePermission(TuiWorkspacePermission::ReadOnly) => {
+                "Read without editing."
+            }
+            Target::Reasoning(TuiReasoning::Default) => "Use the model default.",
+            Target::Reasoning(TuiReasoning::Off) => "Disable model reasoning.",
+            Target::Reasoning(TuiReasoning::Thinking) => "Enable model reasoning.",
+            Target::Provider(_) | Target::Model(_) => &self.description,
+        }
+    }
+}
+
 struct RowWidgets {
     line: usize,
     container: View,
     label: Text,
     detail: Text,
-    label_is_key: bool,
-    detail_is_key: bool,
+    is_setting_value: bool,
 }
 
 type Activation = Rc<dyn Fn(&App)>;
@@ -274,10 +377,31 @@ struct Browser {
     query: String,
     generation: u64,
     on_activate: Option<Activation>,
+    full_disclosure: bool,
+    browse_layout: Weak<BrowseLayout>,
+    full_fit: bool,
     slash_popup: bool,
 }
 
 impl Browser {
+    fn show_full_notice(&self, cols: u16, rows: u16) -> bool {
+        self.full_disclosure
+            && self.selected_target
+                == Some(Target::WorkspacePermission(
+                    TuiWorkspacePermission::FullAccess,
+                ))
+            && full_notice_fits(cols, rows)
+    }
+
+    fn refresh_browse_layout(&self, app: &App) {
+        if let Some(layout) = self.browse_layout.upgrade() {
+            if layout.panel.is_visible() && layout.list.is_visible() {
+                let (cols, rows) = app.size();
+                layout.refresh(self, cols, rows);
+            }
+        }
+    }
+
     // Render real category headings separately from selectable rows. Use
     // OpenTUI's retained widgets, layout, mouse dispatch and scroll clipping.
     fn filter(state: &Rc<RefCell<Self>>, app: &App, query: &str, list: &ScrollBox, content: &View) {
@@ -291,10 +415,16 @@ impl Browser {
         browser.query = needle.clone();
         browser.generation = browser.generation.wrapping_add(1);
         let generation = browser.generation;
+        browser.full_fit = full_notice_fits(app.size().0, app.size().1);
+        let full_fit = browser.full_fit;
         let mut ranked: Vec<_> = browser
             .rows
             .iter()
             .enumerate()
+            .filter(|(_, row)| {
+                full_fit
+                    || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            })
             .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
             .collect();
         if !needle.is_empty() {
@@ -337,25 +467,31 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
-            let command = matches!(&row.target, Target::Command(_));
+            let slash = browser.slash_popup;
+            let setting = row.target == Target::FollowUpSettings;
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
-                .grow(1.0)
+                .max_width(Length::percent(100.0))
+                .grow(if slash { 1.0 } else { 0.0 })
+                .shrink(if slash { 1.0 } else { 0.0 })
                 .truncate(true);
-            // Keep aliases in the row for filtering, not as visible menu shortcuts.
-            let detail_text =
-                if matches!(&row.target, Target::Command(_)) && row.description.starts_with('/') {
-                    ""
-                } else {
-                    row.description.as_str()
-                };
-            let detail = Text::new(app, detail_text.to_owned())
+            let inline_detail = if slash || setting {
+                row.description.as_str()
+            } else {
+                row.selection_explanation()
+            };
+            let detail = Text::new(app, inline_detail)
                 .fg(crate::RejenttDark::SECONDARY)
-                .max_width(Length::percent(45.0))
-                .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
+                .min_width(0)
+                .grow(if slash { 0.0 } else { 1.0 })
                 .truncate(true);
-            let label_is_key = command && row.label.starts_with('/');
-            let detail_is_key = command && row.description.starts_with('/');
+            if slash {
+                detail
+                    .max_width(Length::percent(45.0))
+                    .margin_edge(Edge::Right, 2);
+            } else if setting {
+                detail.align(Alignment::Right).margin_edge(Edge::Right, 2);
+            }
             let item = View::new(app)
                 .row()
                 .height(1)
@@ -390,8 +526,17 @@ impl Browser {
                     if browser.generation != generation {
                         return;
                     }
+                    // Clicking directly on Full first reveals the disclosure
+                    // rather than activating an option still unseen.
+                    let reveal_first = browser.selected(index)
+                        == Some(Target::WorkspacePermission(
+                            TuiWorkspacePermission::FullAccess,
+                        ))
+                        && !browser.show_full_notice(cx.app().size().0, cx.app().size().1);
                     browser.select(cx.app(), &scroll, index);
-                    browser.on_activate.clone()
+                    (!reveal_first)
+                        .then(|| browser.on_activate.clone())
+                        .flatten()
                 };
                 if let Some(activate) = activation {
                     let weak = Rc::downgrade(&state);
@@ -411,18 +556,17 @@ impl Browser {
                 container: item,
                 label,
                 detail,
-                label_is_key,
-                detail_is_key,
+                is_setting_value: setting,
             });
             line += 1;
         }
         if browser.items.is_empty() {
-            content.add(
-                &Text::new(app, "No results found")
-                    .fg(theme.muted)
-                    .height(1)
-                    .shrink(0.0),
-            );
+            let empty = if needle.is_empty() {
+                "No items available"
+            } else {
+                "No results found"
+            };
+            content.add(&Text::new(app, empty).fg(theme.muted).height(1).shrink(0.0));
         }
         list.scroll_to(0.0, 0.0);
         browser.select(app, list, selected);
@@ -430,6 +574,7 @@ impl Browser {
 
     fn select(&mut self, app: &App, list: &ScrollBox, index: usize) {
         if index >= self.items.len() {
+            self.refresh_browse_layout(app);
             return;
         }
         let theme = app.theme();
@@ -438,7 +583,7 @@ impl Browser {
         for (position, item) in self.items.iter().enumerate() {
             let active = position == index;
             let background = if active {
-                theme.highlight_bg
+                crate::RejenttDark::MENU_HIGHLIGHT
             } else {
                 theme.surface
             };
@@ -450,23 +595,19 @@ impl Browser {
             item.label.attributes(Attributes::NONE);
             item.detail.attributes(Attributes::NONE);
             item.container.bg(background);
-            item.label
-                .fg(if !active && item.label_is_key {
-                    crate::RejenttDark::SHORTCUT_KEY
-                } else {
-                    foreground
-                })
-                .bg(background);
+            item.label.fg(foreground).bg(background);
             item.detail
-                .fg(if active {
+                .visible(active || item.is_setting_value)
+                .fg(if active && !item.is_setting_value {
+                    crate::RejenttDark::MENU_ACTIVE_DESCRIPTION
+                } else if active {
                     foreground
-                } else if item.detail_is_key {
-                    crate::RejenttDark::SHORTCUT_KEY
                 } else {
                     crate::RejenttDark::SECONDARY
                 })
                 .bg(background);
         }
+        self.refresh_browse_layout(app);
         self.keep_selection_visible(list);
     }
 
@@ -487,11 +628,14 @@ impl Browser {
         }
     }
 
-    fn selected(&self, index: usize) -> Option<Target> {
+    fn selected_row(&self, index: usize) -> Option<&Row> {
         self.matches
             .get(index)
             .and_then(|&index| self.rows.get(index))
-            .map(|row| row.target.clone())
+    }
+
+    fn selected(&self, index: usize) -> Option<Target> {
+        self.selected_row(index).map(|row| row.target.clone())
     }
 }
 
@@ -528,14 +672,21 @@ fn row_score(row: &Row, needle: &str) -> Option<u32> {
     }
     let query = needle.strip_prefix('/').unwrap_or(needle);
     if let Target::Command(command) = &row.target {
+        let alias = command.slash().trim_start_matches('/');
+        // An exact command alias must beat words matched in another row's
+        // description, even when the search field omits the leading slash.
+        if query == alias {
+            return Some(10_000);
+        }
         if needle.starts_with('/') {
-            if let Some(score) = match_score(command.slash().trim_start_matches('/'), query) {
+            if let Some(score) = match_score(alias, query) {
                 return Some(2000 + score);
             }
-            return match_score(command.title(), query);
+            return match_score(command.title(), query)
+                .or_else(|| match_score(&row.description, query));
         }
     }
-    let title = match_score(&row.label, needle);
+    let title = match_score(row.label.trim_start_matches("✓ "), needle);
     let category = match_score(&row.category, needle);
     let detail = match_score(&row.description, needle);
     if title.is_none() && category.is_none() && detail.is_none() {
@@ -698,10 +849,38 @@ pub(crate) enum MenuAction {
     ApproveBuild(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
+    SetWorkspacePermission(TuiWorkspacePermission),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BrowseView {
+    Commands,
+    Providers,
+    Models,
+    Settings,
+    FollowUp,
+    Mode,
+    Reasoning,
+    Permissions,
+}
+
+impl BrowseView {
+    fn search_prompt(self) -> &'static str {
+        match self {
+            Self::Commands => "Search commands",
+            Self::Providers => "Search providers",
+            Self::Models => "Search models",
+            Self::Settings => "Search settings",
+            Self::FollowUp => "Search follow-up options",
+            Self::Mode => "Search modes",
+            Self::Reasoning => "Search reasoning options",
+            Self::Permissions => "Search permissions",
+        }
+    }
 }
 
 struct BrowseSnapshot {
-    heading: String,
+    view: BrowseView,
     query: String,
     rows: Vec<Row>,
     selected: Option<Target>,
@@ -712,16 +891,24 @@ pub(crate) struct ProviderMenu {
     shell: Shell,
     backdrop: View,
     panel: View,
+    header: View,
     heading: Text,
     escape: Text,
     input: Input,
     list: ScrollBox,
     content: View,
     details: Text,
+    full_disclosure: Text,
+    browse_layout: Rc<BrowseLayout>,
+    key_hints: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
+    browse_view: BrowseView,
+    active_model: Option<SessionModelRoute>,
     follow_up: FollowUpBehavior,
     work_mode: TuiWorkMode,
+    build_permission: TuiWorkspacePermission,
+    full_access_available: bool,
     follow_up_capabilities: FollowUpCapabilities,
     follow_up_submenu: bool,
     history: Vec<BrowseSnapshot>,
@@ -757,6 +944,11 @@ impl ProviderMenu {
             .gap(1)
             .child(&input)
             .child(&escape);
+        let header = View::new(app)
+            .column()
+            .shrink(0.0)
+            .child(&heading)
+            .child(&search);
         let content = View::new(app).column().width(Length::percent(100.0));
         let list = ScrollBox::new(app)
             .axes(false, true)
@@ -769,6 +961,18 @@ impl ProviderMenu {
             .wrap(WrapMode::Word)
             .min_height(0)
             .grow(1.0)
+            .visible(false);
+        let full_disclosure = Text::new(app, FULL_NOTICE)
+            .fg(theme.foreground)
+            .wrap(WrapMode::Word)
+            .height(FULL_NOTICE_ROWS)
+            .shrink(0.0)
+            .visible(false);
+        let key_hints = Text::new(app, "")
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .align(Alignment::Right)
             .visible(false);
         let backdrop = View::new(app)
             .absolute()
@@ -785,46 +989,51 @@ impl ProviderMenu {
             .border(BorderStyle::Rounded)
             .border_color(theme.border)
             .min_height(0)
-            .child(&heading)
-            .child(&search)
+            .child(&header)
             .child(&list)
+            .child(&full_disclosure)
+            .child(&key_hints)
             .child(&details)
             .visible(false);
         shell.root.child(&backdrop).child(&panel);
-        let browser = Rc::new(RefCell::new(Browser::default()));
+        let browse_layout = Rc::new(BrowseLayout {
+            panel: panel.clone(),
+            heading: heading.clone(),
+            list: list.clone(),
+            full_notice: full_disclosure.clone(),
+        });
+        let browser = Rc::new(RefCell::new(Browser {
+            browse_layout: Rc::downgrade(&browse_layout),
+            ..Browser::default()
+        }));
         let filter = browser.clone();
         let results = list.clone();
         let entries = content.clone();
-        let search_panel = panel.clone();
-        let search_heading = heading.clone();
         input.on_change(move |cx, value| {
             Browser::filter(&filter, cx.app(), value, &results, &entries);
-            if search_panel.is_visible() && results.is_visible() {
-                let (cols, rows) = cx.app().size();
-                layout_browse(
-                    &search_panel,
-                    &search_heading,
-                    &results,
-                    &filter.borrow(),
-                    cols,
-                    rows,
-                );
-            }
         });
         Self {
             shell: shell.clone(),
             backdrop,
             panel,
+            header,
             heading,
             escape,
             input,
             list,
             content,
             details,
+            full_disclosure,
+            browse_layout,
+            key_hints,
             browser,
             page: Page::Closed,
+            browse_view: BrowseView::Commands,
+            active_model: None,
             follow_up: FollowUpBehavior::default(),
             work_mode: TuiWorkMode::Plan,
+            build_permission: TuiWorkspacePermission::Ask,
+            full_access_available: false,
             follow_up_capabilities: FollowUpCapabilities::default(),
             follow_up_submenu: false,
             history: Vec::new(),
@@ -864,29 +1073,51 @@ impl ProviderMenu {
         !matches!(self.page, Page::Closed)
     }
 
+    pub(crate) fn resize_with_app(&self, app: &App, cols: u16, rows: u16) {
+        let refresh = {
+            let browser = self.browser.borrow();
+            browser.full_disclosure && browser.full_fit != full_notice_fits(cols, rows)
+        };
+        if matches!(self.page, Page::Browse) && refresh {
+            Browser::filter(
+                &self.browser,
+                app,
+                &self.input.value(),
+                &self.list,
+                &self.content,
+            );
+        }
+        self.resize(cols, rows);
+    }
+
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
         if !self.is_open() {
             return;
         }
         self.backdrop.width(cols).height(rows);
+        let show_keys = matches!(self.page, Page::Browse) && menu_hints_fit(cols, rows);
+        self.key_hints.visible(show_keys);
+        if show_keys {
+            let mut hints = crate::RejenttDark::shortcut("", "↑/↓", " move  ");
+            hints.extend(crate::RejenttDark::shortcut("", "Enter", " select"));
+            self.key_hints.set_text(hints);
+        }
         if matches!(self.page, Page::Browse) {
-            layout_browse(
-                &self.panel,
-                &self.heading,
-                &self.list,
-                &self.browser.borrow(),
-                cols,
-                rows,
-            );
+            self.browse_layout
+                .refresh(&self.browser.borrow(), cols, rows);
             return;
         }
+        self.full_disclosure.visible(false);
         let width = dialog_width(DIALOG_WIDTH, cols);
         let (top, height) = if matches!(self.page, Page::BuildApproval) {
             let height = rows.saturating_sub(2).clamp(1, 16);
             (rows.saturating_sub(height) / 2, height)
         } else {
-            let top = rows / 4;
-            (top, rows.saturating_sub(top).max(1))
+            let inset = DIALOG_INSET.min(width.saturating_sub(1) / 2);
+            let inner = width.saturating_sub(2 + 2 * inset).max(1);
+            let body = wrapped_info_rows(&self.details.text(), inner);
+            let height = body.saturating_add(6).clamp(1, rows.max(1));
+            ((rows / 4).min(rows.saturating_sub(height)), height)
         };
         self.panel
             .position(Edge::Left, cols.saturating_sub(width) / 2)
@@ -925,16 +1156,19 @@ impl ProviderMenu {
         self.shell.draft.focus();
     }
 
-    fn show_rows(&mut self, app: &App, title: &str, rows: Vec<Row>) {
+    fn show_rows(&mut self, app: &App, view: BrowseView, rows: Vec<Row>) {
         self.page = Page::Browse;
+        self.browse_view = view;
+        self.header.direction(FlexDirection::ColumnReverse);
         self.follow_up_submenu = false;
-        self.heading.set_text(title).visible(!title.is_empty());
-        self.input.set_value("").placeholder("Search...");
+        self.heading.set_text("").visible(false);
+        self.input.set_value("").placeholder(view.search_prompt());
         self.list.visible(true).margin_edge(Edge::Top, 1);
         self.details.visible(false);
         {
             let mut browser = self.browser.borrow_mut();
             browser.rows = rows;
+            browser.full_disclosure = false;
             browser.selected_target = None;
             browser.query.clear();
         }
@@ -944,6 +1178,7 @@ impl ProviderMenu {
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
+        self.header.column();
         self.follow_up_submenu = false;
         self.heading.set_text(title).visible(true);
         self.input.set_value("").placeholder(placeholder);
@@ -982,8 +1217,7 @@ impl ProviderMenu {
         self.follow_up_capabilities = capabilities;
         self.busy = busy;
         self.history.clear();
-        self.show_rows(app, "", command_rows(busy, false));
-        self.input.placeholder("Search commands");
+        self.show_rows(app, BrowseView::Commands, command_rows(busy, false));
     }
 
     pub(crate) fn refresh_commands(&mut self, app: &App, busy: bool) {
@@ -992,11 +1226,11 @@ impl ProviderMenu {
         }
         self.busy = busy;
         for snapshot in &mut self.history {
-            if snapshot.heading.is_empty() {
+            if snapshot.view == BrowseView::Commands {
                 snapshot.rows = command_rows(busy, false);
             }
         }
-        if matches!(self.page, Page::Browse) && self.heading.text().is_empty() {
+        if matches!(self.page, Page::Browse) && self.browse_view == BrowseView::Commands {
             self.browser.borrow_mut().rows = command_rows(busy, false);
             Browser::filter(
                 &self.browser,
@@ -1025,23 +1259,80 @@ impl ProviderMenu {
             Command::Connect => self.open_providers(app),
             Command::Models => self.open_models(app, None),
             Command::Mode => self.open_mode(app),
+            Command::Permissions => self.open_permissions(app),
             Command::Reasoning => return false,
             Command::Settings => self.open_settings(app, behavior, capabilities),
         }
         true
     }
 
+    pub(crate) fn set_active_model(&mut self, route: Option<SessionModelRoute>) {
+        self.active_model = route;
+    }
+
     pub(crate) fn set_mode(&mut self, mode: TuiWorkMode) {
         self.work_mode = mode;
+    }
+
+    pub(crate) fn set_build_permission(&mut self, permission: TuiWorkspacePermission) {
+        self.build_permission = permission;
+    }
+
+    pub(crate) fn set_full_access_available(&mut self, available: bool) {
+        self.full_access_available = available;
+    }
+
+    fn open_permissions(&mut self, app: &App) {
+        let choices = [
+            TuiWorkspacePermission::Ask,
+            TuiWorkspacePermission::Auto,
+            TuiWorkspacePermission::FullAccess,
+        ];
+        let (cols, height) = app.size();
+        let show_full = self.full_access_available;
+        let choices = &choices[..if show_full { 3 } else { 2 }];
+        let rows = choices
+            .iter()
+            .copied()
+            .map(|permission| Row {
+                label: if permission == self.build_permission {
+                    format!("✓ {}", permission.label())
+                } else {
+                    permission.label().into()
+                },
+                description: match permission {
+                    TuiWorkspacePermission::Ask => "Confirm each file edit",
+                    TuiWorkspacePermission::Auto => "Ask on risky edits",
+                    TuiWorkspacePermission::FullAccess => "Allow for this session",
+                    TuiWorkspacePermission::ReadOnly => "",
+                }
+                .into(),
+                category: "Build approval preference".into(),
+                target: Target::WorkspacePermission(permission),
+            })
+            .collect();
+        self.show_rows(app, BrowseView::Permissions, rows);
+        self.browser.borrow_mut().full_disclosure = show_full;
+        self.resize(cols, height);
+        let mut browser = self.browser.borrow_mut();
+        if let Some(chosen) = browser.matches.iter().position(|&index| {
+            browser.rows[index].target == Target::WorkspacePermission(self.build_permission)
+        }) {
+            browser.select(app, &self.list, chosen);
+        }
     }
 
     fn open_mode(&mut self, app: &App) {
         let rows = [TuiWorkMode::Build, TuiWorkMode::Plan]
             .into_iter()
             .map(|mode| Row {
-                label: mode.label().into(),
+                label: if mode == self.work_mode {
+                    format!("✓ {}", mode.label())
+                } else {
+                    mode.label().into()
+                },
                 description: match mode {
-                    TuiWorkMode::Build => "Confirm each edit",
+                    TuiWorkMode::Build => "Use Build permissions",
                     TuiWorkMode::Plan => "No file edits",
                 }
                 .into(),
@@ -1049,7 +1340,7 @@ impl ProviderMenu {
                 target: Target::WorkMode(mode),
             })
             .collect();
-        self.show_rows(app, "Mode", rows);
+        self.show_rows(app, BrowseView::Mode, rows);
         let mut browser = self.browser.borrow_mut();
         let chosen = if self.work_mode == TuiWorkMode::Plan {
             1
@@ -1060,13 +1351,20 @@ impl ProviderMenu {
     }
 
     pub(crate) fn open_reasoning_wait(&mut self, app: &App, message: &str) {
-        // An async result may replace only this form, not another menu.
-        self.history.clear();
+        // The runtime still checks that the async result belongs to this
+        // form. Keep the palette's query so Escape can return there.
+        self.remember_reasoning_parent();
         self.show_form(app, Page::ReasoningWait, "Reasoning", message, "");
     }
 
+    fn remember_reasoning_parent(&mut self) {
+        if matches!(self.page, Page::Browse) && self.browse_view == BrowseView::Commands {
+            self.remember_browse();
+        }
+    }
+
     pub(crate) fn reasoning_information(&mut self, app: &App, message: &str) {
-        self.history.clear();
+        self.remember_reasoning_parent();
         self.show_form(
             app,
             Page::Info,
@@ -1103,13 +1401,17 @@ impl ProviderMenu {
         let rows = choices
             .into_iter()
             .map(|choice| Row {
-                label: choice.label().into(),
+                label: if choice == selected {
+                    format!("✓ {}", choice.label())
+                } else {
+                    choice.label().into()
+                },
                 description: String::new(),
                 category: String::new(),
                 target: Target::Reasoning(choice),
             })
             .collect();
-        self.show_rows(app, "Reasoning", rows);
+        self.show_rows(app, BrowseView::Reasoning, rows);
         if let Some(index) = index {
             self.browser.borrow_mut().select(app, &self.list, index);
         }
@@ -1147,15 +1449,18 @@ impl ProviderMenu {
         self.follow_up_capabilities = capabilities;
         self.show_rows(
             app,
-            "Settings",
+            BrowseView::Settings,
             vec![Row {
                 label: "Follow-up behavior".into(),
-                description: String::new(),
+                description: if capabilities.supports(behavior) {
+                    format!("{} ↵", behavior.label())
+                } else {
+                    "Unavailable in this runtime ↵".into()
+                },
                 category: String::new(),
                 target: Target::FollowUpSettings,
             }],
         );
-        self.input.placeholder("Search settings");
     }
 
     fn remember_browse(&mut self) {
@@ -1163,7 +1468,7 @@ impl ProviderMenu {
         // Keep only non-secret browse state. Endpoint input and confirmation
         // are discarded on back, never replayed.
         self.history.push(BrowseSnapshot {
-            heading: self.heading.text(),
+            view: self.browse_view,
             query: self.input.value(),
             rows: browser.rows.clone(),
             selected: browser.selected_target.clone(),
@@ -1175,13 +1480,8 @@ impl ProviderMenu {
         let Some(snapshot) = self.history.pop() else {
             return false;
         };
-        self.show_rows(app, &snapshot.heading, snapshot.rows);
+        self.show_rows(app, snapshot.view, snapshot.rows);
         self.follow_up_submenu = snapshot.follow_up_submenu;
-        if snapshot.heading.is_empty() {
-            self.input.placeholder("Search commands");
-        } else if snapshot.heading == "Settings" {
-            self.input.placeholder("Search settings");
-        }
         self.input.set_value(&snapshot.query);
         Browser::filter(
             &self.browser,
@@ -1231,11 +1531,7 @@ impl ProviderMenu {
                 }
             })
             .collect();
-        self.show_rows(
-            app,
-            "Follow-up behavior · < > select · Enter · Esc back",
-            rows,
-        );
+        self.show_rows(app, BrowseView::FollowUp, rows);
         self.follow_up_submenu = true;
     }
 
@@ -1261,7 +1557,7 @@ impl ProviderMenu {
                     .cmp(&b.label.to_ascii_lowercase())
             })
         });
-        self.show_rows(app, "Connect provider · Enter to choose · Esc close", rows);
+        self.show_rows(app, BrowseView::Providers, rows);
     }
 
     pub(crate) fn open_models(&mut self, app: &App, provider: Option<&str>) {
@@ -1279,12 +1575,61 @@ impl ProviderMenu {
                 target: Target::Connect,
             },
         );
-        self.show_rows(app, "Select model · Enter to choose · Esc close", rows);
+        let current = self.active_model.clone().map(Target::Model);
+        for row in &mut rows {
+            if current.as_ref() == Some(&row.target) {
+                row.label = format!("✓ {}", row.label);
+            }
+        }
+        self.show_rows(app, BrowseView::Models, rows);
+        let mut browser = self.browser.borrow_mut();
+        if let Some(chosen) = browser
+            .matches
+            .iter()
+            .position(|&i| current.as_ref() == Some(&browser.rows[i].target))
+        {
+            browser.select(app, &self.list, chosen);
+        }
     }
 
     fn browse_has_row_space(&self, app: &App) -> bool {
         let (cols, rows) = app.size();
         cols > 0 && browse_geometry(&self.heading, &self.browser.borrow(), cols, rows).list_rows > 0
+    }
+
+    pub(crate) fn clear_filter_or_input(&self, app: &App) -> bool {
+        if !self.input.is_focused() || self.input.value().is_empty() {
+            return false;
+        }
+        self.input.set_value("");
+        if matches!(self.page, Page::Browse) {
+            Browser::filter(&self.browser, app, "", &self.list, &self.content);
+            self.resize(app.size().0, app.size().1);
+        }
+        true
+    }
+
+    pub(crate) fn navigate_list(&self, app: &App, action: &str) -> bool {
+        if !matches!(self.page, Page::Browse) {
+            return false;
+        }
+        if !self.browse_has_row_space(app) {
+            return true;
+        }
+        let mut browser = self.browser.borrow_mut();
+        let count = browser.matches.len();
+        if count == 0 {
+            return true;
+        }
+        let index = match action {
+            "pageup" => (browser.selected_index + count - 10 % count) % count,
+            "pagedown" => (browser.selected_index + 10) % count,
+            "home" => 0,
+            "end" => count - 1,
+            _ => return false,
+        };
+        browser.select(app, &self.list, index);
+        true
     }
 
     pub(crate) fn move_selection(&self, app: &App, down: bool) {
@@ -1296,7 +1641,7 @@ impl ProviderMenu {
     /// Horizontal selection is reserved for value-choice pages, not search
     /// inputs or connection forms. Enter remains the commit boundary.
     pub(crate) fn cycle_choice(&self, app: &App, forward: bool) -> bool {
-        if !self.follow_up_submenu {
+        if !self.follow_up_submenu || !self.input.value().is_empty() {
             return false;
         }
         if !self.browse_has_row_space(app) {
@@ -1367,6 +1712,18 @@ impl ProviderMenu {
                             return MenuAction::SetReasoning(choice);
                         }
                     }
+                    Some(Target::WorkspacePermission(permission)) => {
+                        if !self.busy
+                            && (permission != TuiWorkspacePermission::FullAccess
+                                || (self.full_access_available
+                                    && self.full_disclosure.is_visible()
+                                    && self.full_disclosure.rect().height
+                                        >= f32::from(FULL_NOTICE_ROWS)
+                                    && full_notice_fits(app.size().0, app.size().1)))
+                        {
+                            return MenuAction::SetWorkspacePermission(permission);
+                        }
+                    }
                     Some(Target::WorkMode(mode)) => {
                         if !self.busy {
                             return MenuAction::SetMode(mode);
@@ -1381,7 +1738,9 @@ impl ProviderMenu {
                             return MenuAction::SetFollowUp(behavior);
                         }
                         self.heading
-                            .set_text("Unavailable in this runtime · Esc back");
+                            .set_text("Unavailable in this runtime · Esc back")
+                            .visible(true);
+                        self.resize(app.size().0, app.size().1);
                     }
                     Some(Target::Provider(id)) => {
                         if !self.busy {
@@ -1615,7 +1974,16 @@ fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<R
                 }
                 Some(Row {
                     label: model.id.clone(),
-                    description: "access unverified".into(),
+                    description: {
+                        let mut parts = vec!["Access unverified".to_owned()];
+                        if let Some(context) = model.context_window.filter(|n| *n > 0) {
+                            parts.push(format!("{context} context (catalog)"));
+                        }
+                        if model.reasoning == Some(true) {
+                            parts.push("Reasoning (catalog)".into());
+                        }
+                        parts.join(" · ")
+                    },
                     category: if let Some(catalog) = &group.catalog_provider_id {
                         if catalog == &group.provider_id {
                             catalog.clone()
@@ -1729,7 +2097,7 @@ mod tests {
         let mut menu = ProviderMenu::mount(&app, &shell);
         menu.show_rows(
             &app,
-            "Connect provider",
+            BrowseView::Providers,
             vec![
                 Row {
                     label: "Azure".into(),
@@ -1782,7 +2150,7 @@ mod tests {
             let browser = menu.browser.borrow();
             assert_eq!(browser.rows.len(), 1);
             assert_eq!(browser.rows[0].label, "Follow-up behavior");
-            assert!(browser.rows[0].description.is_empty());
+            assert_eq!(browser.rows[0].description, "Queue ↵");
         }
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
         assert_eq!(menu.browser.borrow().rows.len(), 2);
@@ -1843,7 +2211,7 @@ mod tests {
             false,
         );
         assert!(menu.backdrop.is_visible());
-        assert_eq!(menu.browser.borrow().rows.len(), 5);
+        assert_eq!(menu.browser.borrow().rows.len(), 6);
         menu.move_selection(&app, true);
         menu.move_selection(&app, true);
         assert!(matches!(menu.activate(&app), MenuAction::Stay));
@@ -1853,7 +2221,7 @@ mod tests {
         assert!(menu.back(&app));
         assert_eq!(menu.browser.borrow().rows[0].label, "Follow-up behavior");
         assert!(menu.back(&app));
-        assert_eq!(menu.browser.borrow().rows.len(), 5);
+        assert_eq!(menu.browser.borrow().rows.len(), 6);
         assert_eq!(menu.browser.borrow().selected_index, 2);
         menu.close(&app);
         assert!(!menu.backdrop.is_visible());
@@ -1889,6 +2257,29 @@ mod tests {
     }
 
     #[test]
+    fn permissions_are_the_only_build_access_picker() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_build_permission(TuiWorkspacePermission::Auto);
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        let frame = app.render().text();
+        assert!(frame.contains("✓ Auto"));
+        assert!(frame.contains("Full Access"));
+        assert!(!frame.contains("Workspace"));
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::Auto)
+        ));
+        assert_eq!(Command::parse("/permissions"), Some(Command::Permissions));
+        assert_eq!(Command::parse("/sandbox"), None);
+        assert!(!command_rows(false, false)
+            .iter()
+            .any(|row| row.label == "Sandbox"));
+    }
+
+    #[test]
     fn reasoning_picker_shows_only_verified_choices_and_preserves_the_draft() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -1912,6 +2303,289 @@ mod tests {
         assert_eq!(Command::parse("/reasoning"), Some(Command::Reasoning));
         assert!(slash_query("draft /reasoning").is_none());
         assert!(!Command::Reasoning.allowed(true));
+    }
+
+    #[test]
+    fn palette_descriptions_keys_and_slash_aliases_have_distinct_roles() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        let frame = app.render().text();
+        assert!(frame.contains("Switch model"));
+        assert!(frame.contains("Choose a configured model."));
+        assert!(!frame.contains("Check provider setup options."));
+        assert!(!frame.contains("PgUp/PgDn"));
+        assert!(frame.contains("Enter select"));
+        assert!(!frame.contains("/models"));
+        {
+            let browser = menu.browser.borrow();
+            assert!(browser.items[0].detail.is_visible());
+            assert!(browser
+                .items
+                .iter()
+                .skip(1)
+                .all(|item| !item.detail.is_visible()));
+            let first = &browser.items[0];
+            let cells = app.render();
+            let description = first.detail.rect();
+            let title = first.label.rect();
+            assert_eq!(description.screen_y, title.screen_y);
+            assert_eq!(
+                cells
+                    .cell(description.screen_x as u32, description.screen_y as u32)
+                    .unwrap()
+                    .fg,
+                crate::RejenttDark::MENU_ACTIVE_DESCRIPTION
+            );
+            assert_eq!(
+                cells
+                    .cell(title.screen_x as u32, title.screen_y as u32)
+                    .unwrap()
+                    .fg,
+                app.theme().highlight_fg
+            );
+            assert_eq!(
+                cells
+                    .cell(title.screen_x as u32, title.screen_y as u32)
+                    .unwrap()
+                    .bg,
+                crate::RejenttDark::MENU_HIGHLIGHT
+            );
+        }
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(frame.contains("Check provider setup options."));
+        assert!(!frame.contains("Choose a configured model."));
+    }
+
+    #[test]
+    fn searchable_dialogs_hide_redundant_titles_but_keep_options_and_disclosures() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        app.render();
+        let search = menu.input.rect().screen_y;
+        assert!(!menu.heading.is_visible());
+        assert!(search < menu.list.rect().screen_y);
+        let frame = app.render().text();
+        assert!(!frame.contains("Permissions"));
+        assert!(frame.contains("Ask before file edits."));
+        assert!(!frame.contains("Edit here; ask on risk."));
+        assert!(!menu.full_disclosure.is_visible());
+        menu.move_selection(&app, false);
+        app.render();
+        assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
+        assert!(menu.input.is_focused());
+        menu.open_mode(&app);
+        app.render();
+        assert!(!menu.heading.is_visible());
+        assert!(menu.input.rect().screen_y < menu.list.rect().screen_y);
+        assert!(menu.open_build_approval(&app, "example pending edit"));
+        app.render();
+        assert!(menu.heading.rect().screen_y < menu.input.rect().screen_y);
+    }
+
+    #[test]
+    fn compact_permissions_put_only_one_description_on_the_highlighted_row() {
+        let app = TestApp::new(47, 16);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        let frame = app.render().text();
+        assert!(frame.contains("Ask before file edits."));
+        assert!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count()
+                <= 1
+        );
+        assert_eq!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count(),
+            1
+        );
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(!frame.contains("Ask before file edits."));
+        assert!(frame.contains("Edit here; ask on risk."));
+        assert!(!frame.contains("Full runs without a sandbox."));
+        let compact_height = menu.panel.rect().height;
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
+        assert!(menu.panel.rect().height > compact_height);
+        menu.move_selection(&app, false);
+        assert!(!app.render().text().contains("Full runs without a sandbox."));
+        assert_eq!(menu.panel.rect().height, compact_height);
+    }
+
+    #[test]
+    fn palette_command_alias_beats_fuzzy_description_without_slash() {
+        let rows = command_rows(false, false);
+        for query in ["models", "/models"] {
+            let found = rows
+                .iter()
+                .filter_map(|row| row_score(row, query).map(|score| (row, score)))
+                .max_by_key(|(_, score)| *score)
+                .unwrap();
+            assert_eq!(found.0.target, Target::Command(Command::Models));
+        }
+    }
+
+    #[test]
+    fn short_information_panel_keeps_the_full_notice_in_a_compact_frame() {
+        let app = TestApp::new(80, 28);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.info(
+            &app,
+            "Run rejentt setup to configure a provider. No connection was tested.",
+        );
+        let frame = app.render().text();
+        assert!(frame.contains("Run rejentt setup"));
+        assert!(frame.contains("tested."));
+        assert!(menu.panel.rect().height < 12.0);
+    }
+
+    #[test]
+    fn contextual_search_and_preview_track_menu_focus_without_committing() {
+        let app = TestApp::new(100, 30);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.paste("permissions");
+        app.render();
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        let frame = app.render().text();
+        assert!(frame.contains("Search permissions"));
+        assert!(frame.contains("Ask before file edits."));
+        assert!(!frame.contains("Search commands"));
+
+        menu.move_selection(&app, true);
+        let frame = app.render().text();
+        assert!(frame.contains("Edit here; ask on risk."));
+        assert!(frame.contains("✓ Ask"));
+        assert_eq!(menu.build_permission, TuiWorkspacePermission::Ask);
+
+        app.paste("zzzz");
+        let frame = app.render().text();
+        assert!(frame.contains("No results found"));
+        assert!(
+            menu.browser
+                .borrow()
+                .items
+                .iter()
+                .filter(|row| row.detail.is_visible())
+                .count()
+                <= 1
+        );
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+
+        assert!(menu.back(&app));
+        app.render();
+        assert_eq!(menu.input.value(), "permissions");
+        assert_eq!(menu.browse_view, BrowseView::Commands);
+        assert!(matches!(
+            menu.browser.borrow().selected(0),
+            Some(Target::Command(Command::Permissions))
+        ));
+    }
+
+    #[test]
+    fn async_reasoning_menu_restores_command_search_on_escape() {
+        let app = TestApp::new(100, 30);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        app.paste("reasoning");
+        app.render();
+        assert!(matches!(menu.activate(&app), MenuAction::OpenReasoning));
+        menu.open_reasoning_wait(&app, "Checking model options…");
+        menu.show_reasoning(
+            &app,
+            vec![TuiReasoning::Default, TuiReasoning::Thinking],
+            TuiReasoning::Default,
+        );
+        assert!(menu.back(&app));
+        assert_eq!(menu.browse_view, BrowseView::Commands);
+        assert_eq!(menu.input.value(), "reasoning");
+    }
+
+    #[test]
+    fn reasoning_only_shows_choices_reported_by_the_runtime() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.show_reasoning(
+            &app,
+            vec![TuiReasoning::Default, TuiReasoning::Thinking],
+            TuiReasoning::Thinking,
+        );
+        let frame = app.render().text();
+        assert!(frame.contains("Search reasoning options"));
+        assert!(frame.contains("✓ Thinking"));
+        assert!(frame.contains("Enable model reasoning."));
+        assert!(!frame.contains("Off"));
+    }
+
+    #[test]
+    fn full_access_choice_discloses_scope_and_refuses_hidden_disclosure() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_permissions(&app);
+        assert!(!app.render().text().contains("Full Access"));
+        menu.set_full_access_available(true);
+        menu.set_build_permission(TuiWorkspacePermission::FullAccess);
+        menu.open_permissions(&app);
+        let frame = app.render().text();
+        assert!(frame.contains("Full Access"));
+        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
+        app.resize(44, 15);
+        menu.resize_with_app(&app, 44, 15);
+        assert!(!app.render().text().contains("Full runs without a sandbox."));
+        assert!(menu.browser.borrow().matches.iter().all(|&index| {
+            menu.browser.borrow().rows[index].target
+                != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+        }));
+        app.resize(44, 16);
+        menu.resize_with_app(&app, 44, 16);
+        menu.navigate_list(&app, "end");
+        let frame = app.render().text();
+        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
+        assert!(matches!(
+            menu.activate(&app),
+            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::FullAccess)
+        ));
     }
 
     #[test]
@@ -1978,7 +2652,8 @@ mod tests {
         let escape = menu.borrow().escape.rect();
         app.click(escape.screen_x as u16, escape.screen_y as u16);
         app.render();
-        assert_eq!(menu.borrow().heading.text(), "Settings");
+        assert_eq!(menu.borrow().browse_view, BrowseView::Settings);
+        assert!(!menu.borrow().heading.is_visible());
         assert!(menu.borrow().is_open());
     }
 
@@ -1993,6 +2668,18 @@ mod tests {
         assert_eq!(slash.selected(), Some(Command::Connect));
         slash.move_selection(&app, true);
         assert_eq!(slash.selected(), Some(Command::Models));
+        assert_eq!(
+            slash
+                .browser
+                .borrow()
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.detail.is_visible())
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>(),
+            vec![1]
+        );
         shell.draft.set_text("/set");
         slash.refresh(&app, "/set", false);
         assert_eq!(slash.selected(), Some(Command::Settings));
@@ -2011,7 +2698,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_selection_uses_only_the_background() {
+    fn slash_selection_has_gray_background_and_blue_active_description() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut slash = SlashMenu::mount(&app, &shell);
@@ -2029,12 +2716,21 @@ mod tests {
                 assert_eq!(
                     first.bg,
                     if index == active {
-                        app.theme().highlight_bg
+                        crate::RejenttDark::MENU_HIGHLIGHT
                     } else {
                         app.theme().surface
                     }
                 );
                 assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                assert_eq!(row.detail.is_visible(), index == active);
+                if index == active {
+                    let detail = row.detail.rect();
+                    let cell = frame
+                        .cell(detail.screen_x as u32, detail.screen_y as u32)
+                        .unwrap();
+                    assert_eq!(cell.fg, crate::RejenttDark::MENU_ACTIVE_DESCRIPTION);
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
                 for widget in [&row.label, &row.detail] {
                     let rect = widget.rect();
                     let cell = frame
@@ -2053,7 +2749,7 @@ mod tests {
     }
 
     #[test]
-    fn centered_menu_uses_the_same_background_only_selection() {
+    fn centered_menu_uses_the_same_gray_background_and_active_description() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
@@ -2075,12 +2771,21 @@ mod tests {
                 assert_eq!(
                     first.bg,
                     if index == active {
-                        app.theme().highlight_bg
+                        crate::RejenttDark::MENU_HIGHLIGHT
                     } else {
                         app.theme().surface
                     }
                 );
                 assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                assert_eq!(row.detail.is_visible(), index == active);
+                if index == active {
+                    let detail = row.detail.rect();
+                    let cell = frame
+                        .cell(detail.screen_x as u32, detail.screen_y as u32)
+                        .unwrap();
+                    assert_eq!(cell.fg, crate::RejenttDark::MENU_ACTIVE_DESCRIPTION);
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
                 let rect = row.label.rect();
                 let cell = frame
                     .cell(rect.screen_x as u32, rect.screen_y as u32)

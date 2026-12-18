@@ -13,11 +13,21 @@ impl RejenttDark {
     pub(super) const WORK_MODE_LABEL: Color = Color::hex(0xff7133);
     #[cfg(feature = "runtime-host")]
     pub(super) const REASONING_LABEL: Color = Color::hex(0xffffff);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const ASK_PERMISSION_LABEL: Color = Color::hex(0x22c55e);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const AUTO_PERMISSION_LABEL: Color = Color::hex(0xffc107);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const FULL_PERMISSION_LABEL: Color = Color::hex(0xff7133);
 
     #[cfg(feature = "runtime-host")]
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
     #[cfg(feature = "runtime-host")]
     pub(super) const MENU_OVERLAY: Color = Color::rgba(0, 0, 0, 115);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const MENU_ACTIVE_DESCRIPTION: Color = Color::hex(0x7ab8ff);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const MENU_HIGHLIGHT: Color = Color::hex(0x39393d);
 
     pub(super) fn shortcut(
         prefix: impl Into<String>,
