@@ -180,7 +180,12 @@ class StatusScreen:
                 self.r = min(self.rows, self.r + 1)
             elif ch == "\b":
                 self.c = max(1, self.c - 1)
-            elif ch.isprintable() and not combining(ch) and self.c <= self.cols:
+            elif combining(ch):
+                cell = self.cells.get((self.r, self.c - 1))
+                if cell is not None:
+                    self.revision += 1
+                    self.cells[self.r, self.c - 1] = (cell[0] + ch, self.revision)
+            elif ch.isprintable() and self.c <= self.cols:
                 self.revision += 1
                 self.cells[self.r, self.c] = (ch, self.revision)
                 if east_asian_width(ch) in ("W", "F"):
@@ -189,12 +194,20 @@ class StatusScreen:
                 else:
                     self.c += 1
 
+    def text_tail(self):
+        lines = [
+            "".join(self.cells.get((r, c), (" ", 0))[0] for c in range(1, self.cols + 1)).rstrip()
+            for r in range(1, self.rows + 1)
+        ]
+        return [line for line in lines if line.strip()][-12:]
+
     def find_fresh(self, marker, after):
         for r in range(1, self.rows + 1):
             row = [self.cells.get((r, c), (" ", 0)) for c in range(1, self.cols + 1)]
             text = "".join(ch for ch, _ in row)
+            revisions = [rev for ch, rev in row for _ in ch]
             for match in re.finditer(re.escape(marker), text):
-                revision = max(rev for _, rev in row[match.start():match.end()])
+                revision = max(revisions[match.start():match.end()])
                 if revision > after:
                     return revision
         return None
@@ -203,13 +216,13 @@ class StatusScreen:
 class Output:
     """Consume each marker exactly once, even across a read boundary."""
 
-    def __init__(self, cols, rows, *, replay_status=False):
+    def __init__(self, cols, rows, *, replay_screen=False):
         self.chunks = Queue(maxsize=32)
         self.remaining = b""
-        self.screen = StatusScreen(cols, rows) if replay_status else None
-        self.status_seen = 0
+        self.screen = StatusScreen(cols, rows) if replay_screen else None
+        self.screen_seen = 0
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, status=False):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, raw=False):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -218,11 +231,16 @@ class Output:
             re.compile(rb"(?:\x1b\[\?25[hl])*".join(re.escape(bytes([byte])) for byte in marker))
             if allow_cursor_visibility else None
         )
+        def evidence():
+            if self.screen is not None and not raw:
+                return f"visible rows={self.screen.text_tail()!r}; tail={data[-320:]!r}"
+            return f"tail={data[-320:]!r}"
+
         while True:
-            if status and self.screen:
-                revision = self.screen.find_fresh(marker.decode("ascii"), self.status_seen)
+            if self.screen is not None and not raw:
+                revision = self.screen.find_fresh(marker.decode("utf-8"), self.screen_seen)
                 if revision is not None:
-                    self.status_seen = revision
+                    self.screen_seen = revision
                     self.remaining = b""
                     return
                 end = None
@@ -238,16 +256,16 @@ class Output:
             try:
                 chunk = self.chunks.get(timeout=max(0, deadline - monotonic()))
             except Empty:
-                raise AssertionError(f"ConPTY did not show {marker!r}; tail={data[-320:]!r}") from None
+                raise AssertionError(f"ConPTY did not show {marker!r}; {evidence()}") from None
             if chunk is None:
-                raise AssertionError(f"ConPTY closed before showing {marker!r}; tail={data[-320:]!r}")
+                raise AssertionError(f"ConPTY closed before showing {marker!r}; {evidence()}")
             if isinstance(chunk, OSError):
                 raise chunk
             if self.screen:
                 self.screen.feed(chunk)
             data = (data[-CHUNK:] + chunk)
             if monotonic() >= deadline:
-                raise AssertionError(f"Timed out waiting for {marker!r}; tail={data[-320:]!r}")
+                raise AssertionError(f"Timed out waiting for {marker!r}; {evidence()}")
 
     def drain(self):
         while True:
@@ -294,10 +312,10 @@ def exercise(c):
     c.write(b"\r")
     c.output.expect(b"scripted")
     c.write(b"\x03")
-    c.output.expect(b"cancelled", status=True)
+    c.output.expect(b"cancelled")
     c.resize(100, 30)
     c.write(b"another fixture\r")
-    c.output.expect(b"succeeded", status=True)
+    c.output.expect(b"succeeded")
     exit_with_escape(c)
 
 
@@ -306,8 +324,8 @@ def exercise_compact(c, *, verify_draft_cells=False):
     # These markers must come from this console, not the earlier wide session.
     c.output.expect(b"preview")
     c.write(b"compact success\r")
-    c.output.expect(b"running", status=True)
-    c.output.expect(b"succeeded", status=True)
+    c.output.expect(b"running")
+    c.output.expect(b"succeeded")
     # In the compact composer, Ctrl+O starts a second draft line without
     # submitting. Moving up must reveal the first line again before Enter.
     # Use single tokens so a rendered space need not be a literal byte.
@@ -322,14 +340,14 @@ def exercise_compact(c, *, verify_draft_cells=False):
         # OpenTUI may leave both lines visible, so Up can be cursor-only.
         # A new prefix must be inserted in line one, not line two.
         c.write(b"\x1b[Hproof")
-        c.output.expect(b"prooffirstdraft", status=True)
+        c.output.expect(b"prooffirstdraft")
     else:
         # The single-line compatibility preview scrolls back to line one.
         c.output.expect(b"first", allow_cursor_visibility=True)
     c.write(b"\r")
-    c.output.expect(b"running", status=True)
+    c.output.expect(b"running")
     c.write(b"\x03")
-    c.output.expect(b"cancelled", status=True)
+    c.output.expect(b"cancelled")
     exit_with_escape(c)
 
 
@@ -370,8 +388,8 @@ def exercise_opentui_compact_palette(c):
     c.output.expect(b"Ctrl+Home", allow_cursor_visibility=True)
     c.write(b"End\r")
     c.write(b"freshpalette\r")
-    c.output.expect(b"running", status=True)
-    c.output.expect(b"succeeded", status=True)
+    c.output.expect(b"running")
+    c.output.expect(b"succeeded")
     exit_with_escape(c)
 
 
@@ -599,7 +617,7 @@ def drain_pipe(k, handle, output, draining):
 
 def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai_control=False, opentui_preview=False):
     kernel = configure_kernel()
-    output = Output(cols, rows, replay_status=opentui_preview)
+    output = Output(cols, rows, replay_screen=opentui_preview)
     draining = Event()
     with ExitStack() as resources:
         def pipe():
@@ -629,12 +647,12 @@ def run(binary, exercise_case=exercise, *, cols=80, rows=24, no_echo=False, thai
             console = Console(kernel, input_write, hpc, process, output)
             if thai_control:
                 print(f"Windows ConPTY control: {sys.getwindowsversion()}", flush=True)
-                output.expect(THAI_OUTPUT_CONTROL.encode("utf-8"), allow_cursor_visibility=True)
+                output.expect(THAI_OUTPUT_CONTROL.encode("utf-8"), allow_cursor_visibility=True, raw=True)
                 print("Windows ConPTY control: direct Win32 Thai mark rendered", flush=True)
-                output.expect(b"input-probe-ready")
+                output.expect(b"input-probe-ready", raw=True)
                 for keys, done in (("กA", b"base-probe-done"), ("้R", b"mark-probe-done")):
                     console.write(keys.encode("utf-8"))
-                    observed = output.expect(done)
+                    observed = output.expect(done, raw=True)
                     records = re.findall(rb"(?:base|mark):[0-9a-f]{4}:[01]:[0-9a-f]{8}", observed)
                     print(f"Windows ConPTY input control VK/down/state: {done!r} {records!r}",
                           flush=True)

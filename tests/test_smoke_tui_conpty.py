@@ -40,10 +40,10 @@ class ConptySmokeHarness(TestCase):
                 call.write(b"\r"),
                 call.output.expect(b"scripted"),
                 call.write(b"\x03"),
-                call.output.expect(b"cancelled", status=True),
+                call.output.expect(b"cancelled"),
                 call.resize(100, 30),
                 call.write(b"another fixture\r"),
-                call.output.expect(b"succeeded", status=True),
+                call.output.expect(b"succeeded"),
                 call.write(b"\x1b"),
                 call.wait(5000),
             ],
@@ -96,8 +96,8 @@ class ConptySmokeHarness(TestCase):
             [
                 call.output.expect(b"preview"),
                 call.write(b"compact success\r"),
-                call.output.expect(b"running", status=True),
-                call.output.expect(b"succeeded", status=True),
+                call.output.expect(b"running"),
+                call.output.expect(b"succeeded"),
                 call.write(b"firstdraft"),
                 call.output.expect(b"firstdraft", allow_cursor_visibility=True),
                 call.write(b"\x0f"),
@@ -107,9 +107,9 @@ class ConptySmokeHarness(TestCase):
                 call.write(b"\x1b[A"),
                 call.output.expect(b"first", allow_cursor_visibility=True),
                 call.write(b"\r"),
-                call.output.expect(b"running", status=True),
+                call.output.expect(b"running"),
                 call.write(b"\x03"),
-                call.output.expect(b"cancelled", status=True),
+                call.output.expect(b"cancelled"),
                 call.write(b"\x1b"),
                 call.wait(5000),
             ],
@@ -122,7 +122,7 @@ class ConptySmokeHarness(TestCase):
         first = console.mock_calls.index(call.write(b"\x1b[A"))
         self.assertEqual(console.mock_calls[first + 1:first + 3], [
             call.write(b"\x1b[Hproof"),
-            call.output.expect(b"prooffirstdraft", status=True),
+            call.output.expect(b"prooffirstdraft"),
         ])
 
     def test_compact_revisit_matches_unique_prefix_in_observed_cell_patch(self):

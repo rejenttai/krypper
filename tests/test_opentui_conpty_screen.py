@@ -25,6 +25,25 @@ class StatusScreenTests(unittest.TestCase):
         self.assertIsNone(screen.find_fresh("cancelled", cancelled))
         self.assertIsNone(screen.find_fresh("running", running))
 
+    def test_draft_fragmented_by_style_and_frame_boundaries_matches_visible_text(self):
+        output = conpty.Output(32, 9, replay_screen=True)
+        output.chunks.put_nowait(b"\x1b[7;6Hse\x1b[?2026h")
+        output.chunks.put_nowait(b"\x1b[?2026l\x1b[m\x1b[38;5;254mconddraft")
+        output.expect(b"seconddraft")
+        with self.assertRaisesRegex(AssertionError, "did not show"):
+            output.expect(b"seconddraft", timeout=0)
+
+    def test_combining_mark_is_kept_with_its_terminal_cell(self):
+        output = conpty.Output(32, 9, replay_screen=True)
+        output.chunks.put_nowait("\x1b[8;5HQLก".encode("utf-8"))
+        output.chunks.put_nowait("\x1b[38;5;254m้R".encode("utf-8"))
+        output.expect("QLก้R".encode("utf-8"))
+
+    def test_raw_probe_keeps_diagnostic_bytes(self):
+        output = conpty.Output(32, 9, replay_screen=True)
+        output.chunks.put_nowait(b"base:0000:1:00000000\r\nbase-probe-done")
+        self.assertIn(b"base:0000:1:00000000", output.expect(b"base-probe-done", raw=True))
+
     def test_cursor_movement_does_not_join_text_from_different_cells(self):
         screen = conpty.StatusScreen(32, 9)
         screen.feed(b"\x1b[2;1Hca\x1b[3;1Hncelled")
