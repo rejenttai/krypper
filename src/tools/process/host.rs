@@ -793,14 +793,7 @@ fn terminate_process_group(
     child: &mut Child,
     leader_exited: bool,
 ) -> (Option<ExitStatus>, bool) {
-    let group = process_group as libc::pid_t;
-    // SAFETY: negative `group` targets the process group created for this child.
-    let sent = unsafe { libc::kill(-group, libc::SIGKILL) };
-    let signal_error = (sent == -1).then(io::Error::last_os_error);
-    let signal_ok = sent == 0
-        || signal_error
-            .as_ref()
-            .is_some_and(|error| error.kind() == io::ErrorKind::NotFound);
+    let signal_ok = signal_process_group(process_group, libc::SIGKILL).is_ok();
     if !signal_ok && !leader_exited {
         // Do not block forever if a host policy prevented signalling a still-running process.
         return (None, false);
@@ -811,9 +804,9 @@ fn terminate_process_group(
         if status.is_none() {
             status = child.try_wait().ok().flatten();
         }
-        // SAFETY: signal 0 only checks existence for the private process group.
-        let exists = unsafe { libc::kill(-group, 0) } == 0
-            || io::Error::last_os_error().kind() == io::ErrorKind::PermissionDenied;
+        // Codex uses the same macOS member fallback for process-group checks as for signals.
+        // Treat inspection errors as present so uncertainty keeps cleanup held.
+        let exists = signal_process_group(process_group, 0).unwrap_or(true);
         if !exists {
             let waited = status.is_some();
             return (status, signal_ok && waited);
@@ -822,6 +815,111 @@ fn terminate_process_group(
             return (status, false);
         }
         std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn signal_process_group(process_group: u32, signal: libc::c_int) -> io::Result<bool> {
+    let process_group = libc::pid_t::try_from(process_group)
+        .ok()
+        .filter(|process_group| *process_group > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group ID"))?;
+    // SAFETY: a negative PID addresses only the private process group created for this child.
+    if unsafe { libc::kill(-process_group, signal) } == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    } else {
+        Ok(true)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn signal_process_group(process_group: u32, signal: libc::c_int) -> io::Result<bool> {
+    let process_group = libc::pid_t::try_from(process_group)
+        .ok()
+        .filter(|process_group| *process_group > 0)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid process group ID"))?;
+
+    // Adapted from `codex-rs/utils/pty/src/process_group.rs` at pinned Codex commit
+    // `68d847b07bcc38a7ca8cbf623f74bb0abefcf962` (Apache-2.0). macOS may deny the
+    // group signal while allowing signals to individual members; verify each PID still
+    // belongs to this group before targeting it.
+    // SAFETY: negative `process_group` addresses the private process group created for this child.
+    if unsafe { libc::kill(-process_group, signal) } != -1 {
+        return Ok(true);
+    }
+    let group_error = io::Error::last_os_error();
+    if group_error.kind() != io::ErrorKind::PermissionDenied {
+        return if group_error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(group_error)
+        };
+    }
+
+    let mut process_ids: Vec<libc::pid_t> = vec![0; 16];
+    loop {
+        let buffer_size = libc::c_int::try_from(std::mem::size_of_val(process_ids.as_slice()))
+            .map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "process group is too large")
+            })?;
+        // SAFETY: the buffer is writable, sized in bytes, and remains alive for this call.
+        let count = unsafe {
+            libc::proc_listpgrppids(process_group, process_ids.as_mut_ptr().cast(), buffer_size)
+        };
+        if count < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let count = count as usize;
+        if count < process_ids.len() {
+            process_ids.truncate(count);
+            break;
+        }
+        let capacity = process_ids.len().checked_mul(2).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "process group is too large")
+        })?;
+        process_ids.resize(capacity, 0);
+    }
+    process_ids.sort_unstable_by_key(|process_id| *process_id == process_group);
+
+    let mut signalled = false;
+    let mut first_error = None;
+    for process_id in process_ids {
+        if process_id <= 0 {
+            continue;
+        }
+        // SAFETY: getpgid only inspects the enumerated PID; stale PIDs return ESRCH.
+        let current_group = unsafe { libc::getpgid(process_id) };
+        if current_group == -1 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+            continue;
+        }
+        if current_group != process_group {
+            continue;
+        }
+        // SAFETY: the PID was just confirmed as a member of this process group.
+        if unsafe { libc::kill(process_id, signal) } == 0 {
+            signalled = true;
+        } else {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) && first_error.is_none() {
+                first_error = Some(error);
+            }
+        }
+    }
+    if signalled {
+        Ok(true)
+    } else if let Some(error) = first_error {
+        Err(error)
+    } else {
+        Ok(false)
     }
 }
 
@@ -944,7 +1042,7 @@ mod tests {
 
         assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert_eq!(result.stdout, "rejentt-macos-host-process");
-        assert!(result.cleanup_confirmed);
+        assert!(result.cleanup_confirmed, "{result:?}");
         assert!(result.succeeded());
         assert!(result.sandbox_evidence.is_none());
     }
@@ -971,7 +1069,7 @@ mod tests {
             HOST_EXEC_OUTPUT_LIMIT,
         );
         assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut);
-        assert!(timed_out.cleanup_confirmed);
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
         assert!(!timed_out.succeeded());
 
         let cancellation = Arc::new(AtomicBool::new(false));
@@ -991,7 +1089,7 @@ mod tests {
         );
         cancel_thread.join().expect("cancellation trigger");
         assert_eq!(cancelled.outcome, ProcessOutcome::Cancelled);
-        assert!(cancelled.cleanup_confirmed);
+        assert!(cancelled.cleanup_confirmed, "{cancelled:?}");
         assert!(!cancelled.succeeded());
 
         let output_request = HostProcessRequest::new(
@@ -1011,7 +1109,7 @@ mod tests {
         );
         assert_eq!(output_limited.outcome, ProcessOutcome::OutputLimitExceeded);
         assert!(output_limited.truncated);
-        assert!(output_limited.cleanup_confirmed);
+        assert!(output_limited.cleanup_confirmed, "{output_limited:?}");
         assert!(!output_limited.succeeded());
     }
 
@@ -1050,7 +1148,7 @@ mod tests {
 
         assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert_eq!(result.stdout, "rejentt-shell:actual:shell");
-        assert!(result.cleanup_confirmed);
+        assert!(result.cleanup_confirmed, "{result:?}");
         assert!(result.succeeded());
         assert!(result.sandbox_evidence.is_none());
     }
@@ -1076,7 +1174,7 @@ mod tests {
         let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
 
         assert_eq!(result.outcome, ProcessOutcome::Exited(0));
-        assert!(result.cleanup_confirmed);
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 
     #[test]

@@ -47,9 +47,11 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
     );
     assert_eq!(
         result.stdout.trim(),
-        host_directory.path().to_string_lossy()
+        std::fs::canonicalize(host_directory.path())
+            .expect("canonical host directory")
+            .to_string_lossy()
     );
-    assert!(result.cleanup_confirmed);
+    assert!(result.cleanup_confirmed, "{result:?}");
     assert!(result.sandbox_evidence.is_none());
 }
 
