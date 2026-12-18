@@ -867,13 +867,22 @@ impl Chat {
                 .finish_parent(verified_reply && !cancelled && !delivery_incomplete);
         }
         self.refresh_follow_up(app);
-        if !launched_follow_up && rejected_before_start {
+        if rejected_before_start {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
                 if let Some(time) = running.prompt_time {
                     time.detach();
                 }
-                if self.shell.draft.text().is_empty() {
+                if launched_follow_up {
+                    // The queue owns recovery for this text; do not leave a
+                    // duplicate in history or overwrite the current draft.
+                    running.prompt.detach();
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model"
+                    } else {
+                        "Queued request not started · check model connection"
+                    };
+                } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
                     label = if connection_changed {
@@ -1099,6 +1108,31 @@ mod tests {
             Some(Err(io::Error::other("worker failed after start"))),
         );
         assert_eq!(chat.invocations, MAX_INVOCATIONS);
+    }
+
+    #[test]
+    fn rejected_queued_launch_refunds_last_slot_without_replacing_current_draft() {
+        let (app, chat) = test_chat(24);
+        {
+            let mut chat = chat.borrow_mut();
+            select_audio_only_fixture(&mut chat);
+            let route = chat.host.route.clone().unwrap();
+            chat.host.follow_ups.enqueue(&route, "queued goal").unwrap();
+            chat.host.follow_ups.finish_parent(true);
+            chat.invocations = MAX_INVOCATIONS - 1;
+        }
+        let baseline = chat.borrow().shell.transcript.children().len();
+        app.type_text("newer draft");
+        Chat::dispatch_follow_up(&chat, &app);
+        assert_eq!(chat.borrow().invocations, MAX_INVOCATIONS);
+        drain_until_idle(&app, &chat);
+
+        let chat = chat.borrow();
+        assert_eq!(chat.invocations, MAX_INVOCATIONS - 1);
+        assert_eq!(chat.shell.draft.text(), "newer draft");
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert!(chat.host.follow_ups.can_recover());
+        assert_eq!(chat.host.follow_ups.preview().unwrap().0, "queued goal");
     }
 
     #[test]
