@@ -243,6 +243,7 @@ struct Browser {
     query: String,
     generation: u64,
     on_activate: Option<Activation>,
+    detail_right_inset: u16,
 }
 
 impl Browser {
@@ -313,6 +314,7 @@ impl Browser {
             let detail = Text::new(app, row.description.clone())
                 .fg(theme.muted)
                 .max_width(Length::percent(45.0))
+                .margin_edge(Edge::Right, browser.detail_right_inset)
                 .truncate(true);
             let item = View::new(app)
                 .row()
@@ -540,7 +542,10 @@ impl SlashMenu {
             shell: shell.clone(),
             list,
             content,
-            browser: Rc::new(RefCell::new(Browser::default())),
+            browser: Rc::new(RefCell::new(Browser {
+                detail_right_inset: 2,
+                ..Browser::default()
+            })),
             open: false,
         }
     }
@@ -1501,6 +1506,30 @@ mod tests {
         assert_eq!(Command::parse("/settings "), Some(Command::Settings));
         assert!(slash_query("/tmp/path").is_none());
         assert!(slash_query("read /settings").is_none());
+    }
+
+    #[test]
+    fn slash_detail_leaves_two_cells_at_the_right_edge() {
+        for (cols, rows) in [(140, 36), (47, 16)] {
+            let app = TestApp::new(cols, rows);
+            let shell = Shell::mount(&app, Path::new("/workspace"), None);
+            app.render();
+            let mut slash = SlashMenu::mount(&app, &shell);
+            shell.draft.set_text("/");
+            slash.refresh(&app, "/", false);
+            app.render();
+            let browser = slash.browser.borrow();
+            let row = browser.items.first().unwrap();
+            let item = row.container.rect();
+            let detail = row.detail.rect();
+            assert!(detail.width > 0.0);
+            assert_eq!(
+                item.screen_x + f64::from(item.width) - detail.screen_x - f64::from(detail.width),
+                2.0
+            );
+            assert_eq!(shell.draft.text(), "/");
+            assert!(shell.draft.is_focused());
+        }
     }
 
     #[test]
