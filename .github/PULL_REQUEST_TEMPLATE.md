@@ -23,7 +23,7 @@ Commands run and results:
 
 Describe permission, credential, filesystem, provider, platform, or compatibility effects. State what the evidence does not establish.
 
-Apply the [product security policy](../SECURITY.md) to the affected boundaries.
+Apply the [product security policy](https://github.com/rejenttai/rejentt/blob/main/SECURITY.md) to the affected boundaries.
 Summarize security impact, relevant abuse/denial and regression checks, residual
 risk and evidence limits, or explain why no security-sensitive behavior changes.
 Keep exploit details, secrets and restricted evidence in authorized private
