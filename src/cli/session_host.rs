@@ -384,6 +384,53 @@ pub fn run_tui_work_mode_message_events(
     approval: Option<&mut TuiBuildApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
+    run_tui_work_mode_message_events_internal(
+        workspace,
+        route,
+        goal,
+        mode,
+        None,
+        cancellation,
+        approval,
+        deliver,
+    )
+}
+
+#[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_work_mode_message_events_with_reasoning(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    mode: TuiWorkMode,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    run_tui_work_mode_message_events_internal(
+        workspace,
+        route,
+        goal,
+        mode,
+        reasoning.value_for(route)?,
+        cancellation,
+        approval,
+        deliver,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_tui_work_mode_message_events_internal(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    mode: TuiWorkMode,
+    reasoning: Option<bool>,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     let input = [InputPart::Text(goal)];
     let approval = match (mode, approval) {
@@ -405,6 +452,7 @@ pub fn run_tui_work_mode_message_events(
         true,
         true,
         Some(mode),
+        reasoning,
         approval,
     )
 }
@@ -653,6 +701,7 @@ fn run_session_message_turn(
         allow_catalog_profile,
         None,
         None,
+        None,
     )
 }
 
@@ -666,8 +715,11 @@ fn run_session_message_turn_with_mode(
     report_usage: bool,
     allow_catalog_profile: bool,
     mode: Option<TuiWorkMode>,
+    reasoning: Option<bool>,
     approval: Option<&mut TuiBuildApproval<'_>>,
 ) -> io::Result<MessageTurn> {
+    #[cfg(not(feature = "tui"))]
+    let _ = reasoning;
     use crate::brain::ModelProvider;
 
     let goal = prepare_text_input(input)
@@ -732,6 +784,8 @@ fn run_session_message_turn_with_mode(
         super::task::PinnedFrontendOptions {
             frontend_usage: report_usage,
             profile_source,
+            #[cfg(feature = "tui")]
+            reasoning,
             workspace_build_prompt: has_approval.then_some(&mut relay),
         },
     );

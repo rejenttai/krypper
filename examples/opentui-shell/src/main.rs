@@ -50,6 +50,8 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
+    work_mode_label: Text,
+    #[cfg(feature = "runtime-host")]
     mode_room: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
     slash_slot: View,
@@ -57,7 +59,10 @@ struct Shell {
     slash_rows: Rc<Cell<u16>>,
     #[cfg(feature = "runtime-host")]
     slash_geometry: Rc<Cell<Option<SlashGeometry>>>,
+    footer_row: View,
     footer: Text,
+    model_footer: Text,
+    model_footer_room: Rc<Cell<bool>>,
 }
 
 impl Shell {
@@ -93,6 +98,17 @@ impl Shell {
             .truncate(true)
             .visible(false);
         let (composer, prompt, draft) = mount_composer(app);
+        // OpenTUI 0.9.18 gives native border titles the border style itself.
+        // Keep the border untouched; paint a styled one-row label over it.
+        #[cfg(feature = "runtime-host")]
+        let work_mode_label = Text::new(app, "")
+            .absolute()
+            .height(1)
+            .fg(RejenttDark::WORK_MODE_LABEL)
+            .bg(app.theme().background)
+            .bold()
+            .z_index(1)
+            .visible(false);
         #[cfg(feature = "runtime-host")]
         let slash_slot = View::new(app)
             .column()
@@ -109,7 +125,21 @@ impl Shell {
         .fg(app.theme().muted)
         .truncate(true)
         .height(1)
-        .shrink(0.0);
+        .min_width(0)
+        .grow(1.0);
+        let model_footer = Text::new(app, "")
+            .fg(app.theme().muted)
+            .truncate(true)
+            .height(1)
+            .shrink(0.0)
+            .visible(false);
+        let footer_row = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&footer)
+            .child(&model_footer);
 
         let root = app.root();
         root.column()
@@ -119,7 +149,9 @@ impl Shell {
             .child(&follow_up);
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
-        root.child(&composer).child(&footer);
+        root.child(&composer).child(&footer_row);
+        #[cfg(feature = "runtime-host")]
+        root.child(&work_mode_label);
 
         let shell = Self {
             root,
@@ -137,6 +169,8 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             work_mode: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
+            work_mode_label,
+            #[cfg(feature = "runtime-host")]
             mode_room: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
             slash_slot,
@@ -144,7 +178,10 @@ impl Shell {
             slash_rows: Rc::new(Cell::new(0)),
             #[cfg(feature = "runtime-host")]
             slash_geometry: Rc::new(Cell::new(None)),
+            footer_row,
             footer,
+            model_footer,
+            model_footer_room: Rc::new(Cell::new(false)),
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
@@ -210,9 +247,25 @@ impl Shell {
 
     #[cfg(feature = "runtime-host")]
     fn layout_work_mode(&self) {
-        let title = self.work_mode.get().filter(|_| self.mode_room.get());
-        self.composer
-            .bottom_title(title.map_or_else(String::new, |label| format!(" {label} ")));
+        let mode = self.work_mode.get().filter(|_| self.mode_room.get());
+        let title = mode.map_or_else(String::new, |mode| format!(" {mode} "));
+        if !title.is_empty() && self.work_mode_label.text() != title {
+            // The label vocabulary is ASCII plus the single-cell middle dot.
+            self.work_mode_label.width(title.chars().count() as u16);
+            self.work_mode_label.set_text(title);
+        }
+        self.work_mode_label.visible(mode.is_some());
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn set_footer_model(&self, model: Vec<Span<'static>>) {
+        self.model_footer.set_text(model);
+        self.layout_footer_model();
+    }
+
+    fn layout_footer_model(&self) {
+        self.model_footer
+            .visible(self.model_footer_room.get() && !self.model_footer.text().is_empty());
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -231,13 +284,17 @@ impl Shell {
         let chrome = rows >= 6;
         let gap = if chrome { vertical } else { 0 };
         self.workspace_header.margin_edge(Edge::Bottom, gap);
-        self.footer.margin_edge(Edge::Top, gap);
+        self.footer_row.margin_edge(Edge::Top, gap);
         // Keep a notice above the editor even in compact terminals. Drop
         // the editor border only if it would crowd out the notice.
         let notice_room = self.status.has_notice() && rows >= 2 && cols > 0;
         let border = cols >= 5 && rows >= 3 + u16::from(notice_room);
         self.workspace_header.visible(chrome);
+        self.footer_row.visible(chrome);
         self.footer.visible(chrome);
+        self.model_footer_room.set(chrome && cols >= 24);
+        self.model_footer.max_width(cols.saturating_sub(12));
+        self.layout_footer_model();
         // Keep the prompt outside the editable buffer. Drop the inner
         // inset first on narrow screens, then the prompt if necessary.
         let inset = u16::from(border && cols >= 9);
@@ -247,6 +304,11 @@ impl Shell {
         #[cfg(feature = "runtime-host")]
         {
             self.mode_room.set(border && cols >= 11);
+            // Horizontal padding and the corner stay outside the label. Its
+            // bottom offset tracks the fixed footer, not the draft height.
+            self.work_mode_label
+                .position(Edge::Right, horizontal + 1)
+                .position(Edge::Bottom, vertical + gap + u16::from(chrome));
             self.layout_work_mode();
         }
         // The status strip shares the composer's inner edges, not its border.
@@ -304,7 +366,6 @@ fn mount_composer(app: &App) -> (View, Text, Textarea) {
         .row()
         .bg(theme.background)
         .border(BorderStyle::Rounded)
-        .bottom_title_alignment(Alignment::Right)
         .border_color(RejenttDark::COMPOSER_BORDER)
         .focus_border_color(RejenttDark::COMPOSER_FOCUSED_BORDER)
         .shrink(0.0)
@@ -506,8 +567,16 @@ mod tests {
         let area = shell.composer.rect();
         let row = (area.screen_y + f64::from(area.height) - 1.0) as u32;
         let bottom = frame.row(row);
-        assert!(bottom.find("Build").unwrap() > 40);
+        let x = bottom.split("Build").next().unwrap().chars().count() as u32;
+        assert!(x > 40);
         assert!(bottom.contains('╯'));
+        let cell = frame.cell(x, row).unwrap();
+        assert_eq!(cell.fg, Color::hex(0xff7133));
+        assert!(cell.attributes.contains(Attributes::BOLD));
+        let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
+        assert_eq!(edge.symbol, "─");
+        assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
+        assert!(!edge.attributes.contains(Attributes::BOLD));
         shell.set_work_mode(Some("Plan"));
         assert!(app.render().row(row).contains("Plan"));
         assert_eq!(shell.draft.text(), "Keep this draft");
