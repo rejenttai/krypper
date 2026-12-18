@@ -1699,7 +1699,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "interactive-host", any(target_os = "linux", target_os = "macos")))]
+    #[cfg(all(
+        feature = "interactive-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
     fn typed_submission_rejects_non_executable_input_before_binding_or_delivery() {
         let root = crate::test_support::TempDir::with_prefix("rejentt-typed-admission-");
         let workspace = super::LocalReadWorkspace::capture(root.path()).unwrap();

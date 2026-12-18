@@ -349,7 +349,10 @@ fn new_native_catalog_profiles_get_distinct_reviewed_credential_names() {
     assert!(second.confirm().unwrap());
 }
 
-#[cfg(all(feature = "interactive-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "interactive-host",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn native_session_filters_image_models_and_runs_the_selected_text_route() {
     use crate::cli::provider_profiles::catalog_profile_label;
@@ -507,7 +510,10 @@ fn native_catalog_admission_pins_the_credential_and_vertex_wire_model() {
     );
 }
 
-#[cfg(all(feature = "interactive-host", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    feature = "interactive-host",
+    any(target_os = "linux", target_os = "macos")
+))]
 #[test]
 fn azure_deployment_confirmed_in_setup_is_pinned_and_used_on_wire() {
     use crate::agent_loop::BoundedDecisionSource;
