@@ -12,11 +12,13 @@ use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputStream};
 use rejentt_sandbox::{ProcessOutputObserver, SpawnAuthorizationGate};
 #[cfg(unix)]
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
+use std::io;
 #[cfg(unix)]
-use std::io::{self, Read};
+use std::io::Read;
 use std::path::PathBuf;
+use std::process::Command;
 #[cfg(unix)]
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
 use std::sync::atomic::AtomicU8;
