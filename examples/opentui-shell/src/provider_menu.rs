@@ -320,7 +320,7 @@ impl Browser {
             let detail = Text::new(app, detail_text.to_owned())
                 .fg(theme.muted)
                 .max_width(Length::percent(45.0))
-                .margin_edge(Edge::Right, if browser.slash_popup { 3 } else { 0 })
+                .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
                 .truncate(true);
             let item = View::new(app)
                 .row()
@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_detail_leaves_three_cells_at_the_right_edge() {
+    fn slash_detail_leaves_two_cells_at_the_right_edge() {
         for (cols, rows) in [(140, 36), (47, 16)] {
             let app = TestApp::new(cols, rows);
             let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -1641,7 +1641,7 @@ mod tests {
             assert!(detail.width > 0.0);
             assert_eq!(
                 item.screen_x + f64::from(item.width) - detail.screen_x - f64::from(detail.width),
-                3.0
+                2.0
             );
             assert_eq!(shell.draft.text(), "/");
             assert!(shell.draft.is_focused());
