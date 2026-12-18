@@ -2,7 +2,6 @@
 
 use super::EventCapture;
 use crate::streaming::TaskInvocationOutcome;
-#[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use crate::task_lifecycle::TaskState;
 
 /// Text for the same read-only state at normal and narrow terminal widths.
@@ -99,7 +98,6 @@ impl EventStatus {
 }
 
 impl EventCapture {
-    #[cfg(any(test, target_os = "linux", target_os = "macos"))]
     pub fn live_status(&self, ended: bool) -> EventStatus {
         let mut status = match self.outcome {
             Some(TaskInvocationOutcome::Paused) => EventStatus::new("Outcome: paused", "Paused"),
