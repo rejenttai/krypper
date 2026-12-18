@@ -1,13 +1,13 @@
 //! Width-aware presentation of already validated capture state.
 
 use super::EventCapture;
-use rejentt::streaming::TaskInvocationOutcome;
+use crate::streaming::TaskInvocationOutcome;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-use rejentt::task_lifecycle::TaskState;
+use crate::task_lifecycle::TaskState;
 
 /// Text for the same read-only state at normal and narrow terminal widths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EventStatus {
+pub struct EventStatus {
     full: &'static str,
     compact: &'static str,
     narrow_marker: &'static str,
@@ -23,7 +23,7 @@ pub(super) struct TokenReport {
 }
 
 impl EventStatus {
-    pub(crate) const fn new(full: &'static str, compact: &'static str) -> Self {
+    pub const fn new(full: &'static str, compact: &'static str) -> Self {
         Self {
             full,
             compact,
@@ -40,7 +40,7 @@ impl EventStatus {
         }
     }
 
-    pub(crate) fn label(self, width: u16) -> &'static str {
+    pub fn label(self, width: u16) -> &'static str {
         let width = usize::from(width);
         if self.full.len() <= width {
             self.full
@@ -53,7 +53,7 @@ impl EventStatus {
         }
     }
 
-    pub(crate) fn label_and_usage(self, width: u16) -> (&'static str, Option<String>) {
+    pub fn label_and_usage(self, width: u16) -> (&'static str, Option<String>) {
         let label = self.label(width);
         let preferred = (label == self.full || (self.compact_usage_label && label == self.compact))
             .then(|| self.usage_suffix(label, width))
@@ -100,7 +100,7 @@ impl EventStatus {
 
 impl EventCapture {
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    pub(crate) fn live_status(&self, ended: bool) -> EventStatus {
+    pub fn live_status(&self, ended: bool) -> EventStatus {
         let mut status = match self.outcome {
             Some(TaskInvocationOutcome::Paused) => EventStatus::new("Outcome: paused", "Paused"),
             Some(TaskInvocationOutcome::Succeeded) => {
@@ -131,7 +131,7 @@ impl EventCapture {
         status
     }
 
-    pub(crate) fn recorded_status(&self) -> EventStatus {
+    pub fn recorded_status(&self) -> EventStatus {
         if self.recovered_incomplete_tail {
             return EventStatus::incomplete_capture();
         }

@@ -1,10 +1,10 @@
 //! Opt-in terminal preview, local read pilot, and read-only event views.
 
 mod adapter;
-mod capture;
+use rejentt::frontend::event_viewer::capture;
 mod editor;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-mod live;
+use rejentt::frontend::event_viewer::live;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod local_read;
 mod modal;
@@ -141,12 +141,7 @@ fn run() -> io::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         (Some(option), Some(path), None, None) if option == "--inspect-checkpoint" => {
-            let saved = rejentt::cli::inspect_local_saved_task(Path::new(&path))?;
-            let mut output = io::stdout().lock();
-            writeln!(output, "Session ID: {}", saved.session_id)?;
-            writeln!(output, "Task ID: {}", saved.task_id)?;
-            writeln!(output, "Recorded state: {} (saved; not resumed)", saved.state)?;
-            output.flush()?;
+            rejentt::cli::write_saved_task_inspection(Path::new(&path), &mut io::stdout().lock())?;
             Ok(ExitCode::SUCCESS)
         }
         (Some(option), None, None, None) if option == "--take-terminal" => run_interactive(None),

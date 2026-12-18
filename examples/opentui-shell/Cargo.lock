@@ -989,6 +989,7 @@ version = "0.0.0"
 dependencies = [
  "opentui",
  "rejentt",
+ "tempfile",
  "time",
 ]
 

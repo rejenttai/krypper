@@ -5,6 +5,11 @@
 #[allow(dead_code)]
 mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
+#[cfg(all(
+    feature = "runtime-host",
+    any(target_os = "linux", target_os = "macos")
+))]
+mod event_viewer;
 #[allow(dead_code)]
 mod motion;
 #[cfg(feature = "runtime-host")]
@@ -515,6 +520,17 @@ fn short_directory(name: &str) -> &str {
 }
 
 fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(feature = "runtime-host")]
+    if let [option, path] = args.as_slice() {
+        if option == "--inspect-checkpoint" {
+            rejentt::cli::write_saved_task_inspection(
+                std::path::Path::new(path),
+                &mut io::stdout().lock(),
+            )?;
+            return Ok(());
+        }
+    }
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -522,10 +538,25 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
+    #[cfg(all(
+        feature = "runtime-host",
+        any(target_os = "linux", target_os = "macos")
+    ))]
+    if args.first().is_some_and(|arg| arg == "--take-terminal") {
+        return event_viewer::run(&args);
+    }
+    let runtime_requested = match args.as_slice() {
+        [] => false,
+        [flag] if flag == "--runtime-chat" => true,
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported OpenTUI arguments",
+            )
+            .into())
+        }
+    };
     let workspace = std::env::current_dir()?;
-    let runtime_requested = std::env::args_os()
-        .skip(1)
-        .any(|arg| arg == "--runtime-chat");
     #[cfg(not(feature = "runtime-host"))]
     if runtime_requested {
         return Err(io::Error::new(io::ErrorKind::Unsupported, "build with runtime-host").into());

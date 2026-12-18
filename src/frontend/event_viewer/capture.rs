@@ -1,10 +1,10 @@
 //! Read-only presentation of one explicitly selected, recorded event stream.
 
-use rejentt::streaming::TaskInvocationOutcome;
+use crate::streaming::TaskInvocationOutcome;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-use rejentt::streaming::{JsonlEventReader, StreamEnvelope, StreamEvent, TaskLifecycleTransition};
+use crate::streaming::{JsonlEventReader, StreamEnvelope, StreamEvent, TaskLifecycleTransition};
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-use rejentt::task_lifecycle::{TaskActivityKind, TaskState};
+use crate::task_lifecycle::{TaskActivityKind, TaskState};
 use std::io;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use std::num::NonZeroUsize;
@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 mod status;
 
-pub(super) use status::EventStatus;
+pub use status::EventStatus;
 use status::TokenReport;
 
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
@@ -26,7 +26,7 @@ const MAX_EVENTS: u64 = 1024;
 const MAX_TEXT_BYTES: usize = 4096;
 
 #[derive(Default)]
-pub(super) struct EventCapture {
+pub struct EventCapture {
     text: String,
     normalized_tab_offsets: Vec<usize>,
     outcome: Option<TaskInvocationOutcome>,
@@ -59,7 +59,7 @@ pub(super) struct EventCapture {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(super) fn unsupported_capture_view() -> io::Error {
+pub fn unsupported_capture_view() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
         "event capture view is available only on Linux and macOS",
@@ -68,14 +68,14 @@ pub(super) fn unsupported_capture_view() -> io::Error {
 
 impl EventCapture {
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    pub(super) fn live() -> Self {
+    pub fn live() -> Self {
         Self {
             is_live: true,
             ..Self::default()
         }
     }
 
-    pub(super) fn from_fd(fd: i32, recover_tail: bool) -> io::Result<Self> {
+    pub fn from_fd(fd: i32, recover_tail: bool) -> io::Result<Self> {
         #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         {
             let _ = (fd, recover_tail);
@@ -150,7 +150,7 @@ impl EventCapture {
     }
 
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    pub(super) fn apply(&mut self, envelope: StreamEnvelope) -> io::Result<()> {
+    pub fn apply(&mut self, envelope: StreamEnvelope) -> io::Result<()> {
         if envelope.sequence > MAX_EVENTS || self.outcome.is_some() {
             return Err(invalid("too many events or events after the outcome"));
         }
@@ -370,24 +370,24 @@ impl EventCapture {
     }
 
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    pub(super) fn reply_ranges(&self) -> &[Range<usize>] {
+    pub fn reply_ranges(&self) -> &[Range<usize>] {
         &self.reply_ranges
     }
 
     #[cfg(any(test, target_os = "linux", target_os = "macos"))]
-    pub(super) fn live_reply_finished(&self, stream_ended: bool) -> bool {
+    pub fn live_reply_finished(&self, stream_ended: bool) -> bool {
         stream_ended || self.outcome.is_some()
     }
 
-    pub(super) fn normalized_tab_offsets(&self) -> &[usize] {
+    pub fn normalized_tab_offsets(&self) -> &[usize] {
         &self.normalized_tab_offsets
     }
 
-    pub(super) fn text(&self) -> &str {
+    pub fn text(&self) -> &str {
         self.display_text().unwrap_or("No reply text recorded.")
     }
 
-    pub(super) fn display_text(&self) -> Option<&str> {
+    pub fn display_text(&self) -> Option<&str> {
         (!self.text.is_empty()).then_some(self.text.as_str())
     }
 }
@@ -431,7 +431,7 @@ fn invalid(message: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rejentt::streaming::{JsonlSink, StreamEmitter};
+    use crate::streaming::{JsonlSink, StreamEmitter};
 
     fn encode(events: impl IntoIterator<Item = StreamEvent>) -> Vec<u8> {
         let mut emitter = StreamEmitter::new(JsonlSink::new(Vec::new()));
@@ -1033,7 +1033,7 @@ mod tests {
                 turn_id: turn.clone(),
                 run_id: Uuid::new_v4().to_string(),
                 output_sequence: 1,
-                stream: rejentt::streaming::ProcessOutputStream::Stdout,
+                stream: crate::streaming::ProcessOutputStream::Stdout,
                 bytes: b"hidden fixture output".to_vec(),
             },
             emit_activity(2, TaskActivityKind::Continued),

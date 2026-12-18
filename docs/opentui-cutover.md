@@ -19,3 +19,18 @@ viewers/checkpoint workflows or document their compatible replacement,
 terminal restoration, actual provider and approval flows, and headless CLI
 and App Server regression checks. Do not count a build-only check or an
 isolated terminal run as complete parity.
+
+The candidate also accepts the same read-only event and checkpoint inputs:
+
+- `rejentt --inspect-checkpoint FILE` prints saved task identity and state
+  without a terminal or a resume.
+- `rejentt --take-terminal --view-events-fd FD` opens a recorded capture;
+  `--recover-incomplete-tail` is explicit.
+- `rejentt --take-terminal --follow-events-fd FD` follows a caller-owned
+  nonblocking pipe; it supports the separate `--ready-fd FD` handshake.
+  Closing the viewer does not cancel the producer.
+
+The bounded parser, descriptor checks and checkpoint access remain shared.
+The existing bundle and `rejentt-tui` still work during qualification. This
+covers read-only text, status and scrolling; parity for diff folding, all
+existing opt-in modes, and native Windows remains separate.

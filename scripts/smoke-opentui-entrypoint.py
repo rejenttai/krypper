@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Exercise bare rejentt in a disposable native Unix PTY without a provider."""
+from contextlib import contextmanager
 import errno
+import json
 import os
 from pathlib import Path
 import pty
@@ -31,6 +33,90 @@ def read_until(fd, data, marker, timeout=12):
     assert marker in data, f"missing {marker!r}: {bytes(data[-1000:])!r}"
 
 
+@contextmanager
+def native_terminal(binary, args, workspace, env, inherited=()):
+    child, fd = pty.fork()
+    if child == 0:
+        try:
+            os.chdir(workspace)
+            termios.tcsetwinsize(0, (44, 140))
+            for descriptor in inherited:
+                os.set_inheritable(descriptor, True)
+            os.execve(binary, [binary, *args], env)
+        finally:
+            os._exit(127)
+    try:
+        yield fd
+        end = time.monotonic() + 5
+        while time.monotonic() < end:
+            pid, status = os.waitpid(child, os.WNOHANG)
+            if pid:
+                child = None
+                assert os.waitstatus_to_exitcode(status) == 0
+                return
+            time.sleep(0.05)
+        raise AssertionError("OpenTUI did not exit")
+    finally:
+        if child is not None:
+            try:
+                os.kill(child, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(child, 0)
+        os.close(fd)
+
+
+def smoke_viewers(binary, workspace, env):
+    no_checkpoint = subprocess.run(
+        [binary, "--inspect-checkpoint", "missing.json"],
+        cwd=workspace, env=env, capture_output=True, timeout=10,
+    )
+    assert no_checkpoint.returncode != 0 and not no_checkpoint.stdout
+    assert b"read a bounded regular checkpoint" in no_checkpoint.stderr
+    assert b"\x1b" not in no_checkpoint.stderr
+
+    event = (json.dumps({
+        "version": 1, "sequence": 1, "type": "text_delta",
+        "item_id": "example", "text": "Recorded viewer fixture",
+    }) + "\n").encode()
+    capture = Path(workspace) / "capture.jsonl"
+    capture.write_bytes(event)
+    with capture.open("rb") as source:
+        args = ["--take-terminal", "--view-events-fd", str(source.fileno())]
+        with native_terminal(binary, args, workspace, env, (source.fileno(),)) as fd:
+            data = bytearray()
+            read_until(fd, data, b"Recorded events (read-only)")
+            read_until(fd, data, b"Recorded viewer fixture")
+            os.write(fd, b"\x1b")
+            read_until(fd, data, b"\x1b[?1049l")
+        assert source.tell() == 0
+    assert capture.read_bytes() == event
+
+    event_in, event_out = os.pipe()
+    ready_in, ready_out = os.pipe()
+    try:
+        os.set_blocking(event_in, False)
+        os.set_blocking(ready_out, False)
+        args = ["--take-terminal", "--follow-events-fd", str(event_in),
+                "--ready-fd", str(ready_out)]
+        with native_terminal(binary, args, workspace, env, (event_in, ready_out)) as fd:
+            data = bytearray()
+            read_until(fd, data, b"Live events (read-only)")
+            assert select.select([ready_in], [], [], 5)[0] and os.read(ready_in, 1) == b"R"
+            live_event = event.replace(b"Recorded viewer fixture", b"Live viewer fixture")
+            os.write(event_out, live_event)
+            os.close(event_out)
+            event_out = None
+            read_until(fd, data, b"Live viewer fixture")
+            os.write(fd, b"\x1b")
+            read_until(fd, data, b"\x1b[?1049l")
+    finally:
+        for descriptor in (event_in, event_out, ready_in, ready_out):
+            if descriptor is not None:
+                os.close(descriptor)
+    print("PASS: recorded/live OpenTUI viewers, caller readiness and restoration")
+
+
 def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="rejentt-pty-") as workspace:
@@ -46,36 +132,15 @@ def main():
             [binary, "--help"], cwd=workspace, env=env, capture_output=True, timeout=10
         )
         assert result.returncode == 0 and b"usage:" in result.stdout.lower()
-        child, fd = pty.fork()
-        if child == 0:
-            os.chdir(workspace)
-            termios.tcsetwinsize(0, (44, 140))
-            os.execve(binary, [binary], env)
-        data = bytearray()
-        try:
+        with native_terminal(binary, [], workspace, env) as fd:
+            data = bytearray()
             read_until(fd, data, b"\x1b[?1049h")
             read_until(fd, data, b"Ctrl+P")
             os.write(fd, b"OpenTUI draft")
             read_until(fd, data, b"OpenTUI draft")
             os.write(fd, b"\x03")
             read_until(fd, data, b"\x1b[?1049l")
-            end = time.monotonic() + 5
-            while time.monotonic() < end:
-                pid, status = os.waitpid(child, os.WNOHANG)
-                if pid:
-                    child = None
-                    assert os.waitstatus_to_exitcode(status) == 0
-                    break
-                time.sleep(0.05)
-            assert child is None, "OpenTUI did not exit"
-        finally:
-            if child is not None:
-                try:
-                    os.kill(child, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                os.waitpid(child, 0)
-            os.close(fd)
+        smoke_viewers(binary, workspace, env)
     print("PASS: bare rejentt opened OpenTUI, echoed a draft, and restored the terminal")
 
 

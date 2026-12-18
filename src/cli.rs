@@ -112,6 +112,23 @@ pub fn inspect_local_saved_task(
     }
 }
 
+/// Prints the renderer-independent, read-only saved-task summary.
+#[cfg(feature = "interactive-host")]
+pub fn write_saved_task_inspection(
+    path: &std::path::Path,
+    output: &mut dyn Write,
+) -> io::Result<()> {
+    let saved = inspect_local_saved_task(path)?;
+    writeln!(output, "Session ID: {}", saved.session_id)?;
+    writeln!(output, "Task ID: {}", saved.task_id)?;
+    writeln!(
+        output,
+        "Recorded state: {} (saved; not resumed)",
+        saved.state
+    )?;
+    output.flush()
+}
+
 /// Reads ordinary user connection readiness for a local model picker.
 /// Returns descriptive model candidates only; never returns credentials,
 /// recovers a credential transaction, probes a provider, or selects a route.

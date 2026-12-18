@@ -1,6 +1,29 @@
 use std::io::{self, IsTerminal};
 
 fn main() {
+    #[cfg(all(
+        feature = "opentui-launcher",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    {
+        let args: Vec<_> = std::env::args_os().skip(1).collect();
+        let viewer = args
+            .first()
+            .is_some_and(|arg| arg == "--inspect-checkpoint")
+            || (args.first().is_some_and(|arg| arg == "--take-terminal")
+                && args
+                    .get(1)
+                    .is_some_and(|arg| arg == "--view-events-fd" || arg == "--follow-events-fd"));
+        if viewer {
+            if let Err(error) = launch_chat("rejentt-opentui-shell", &args, None) {
+                eprintln!("rejentt: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     if std::env::args_os().len() == 1
         && io::stdin().is_terminal()
         && io::stdout().is_terminal()
@@ -60,7 +83,7 @@ fn open_chat() -> io::Result<()> {
 ))]
 fn launch_chat(
     binary: &str,
-    args: &[&str],
+    args: &[impl AsRef<std::ffi::OsStr>],
     workspace: Option<std::path::PathBuf>,
 ) -> io::Result<()> {
     use std::os::unix::process::CommandExt;

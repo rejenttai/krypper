@@ -20,3 +20,6 @@ time = { version = "=0.3.55", features = ["local-offset"], optional = true }
 # Reuse the existing authorized frontend host. The old renderer is not
 # launched. This remains an isolated, opt-in qualification executable.
 rejentt = { path = "../..", features = ["interactive-host"], optional = true }
+
+[dev-dependencies]
+tempfile = "3.27"

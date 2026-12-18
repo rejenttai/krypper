@@ -1,7 +1,7 @@
 //! Read-only provider-neutral projection of one caller-owned CLI event pipe.
 
-use crate::capture::{duplicate_input, EventCapture, EventStatus};
-use rejentt::streaming::JsonlEventReader;
+use super::capture::{duplicate_input, EventCapture, EventStatus};
+use crate::streaming::JsonlEventReader;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::num::NonZeroUsize;
@@ -14,7 +14,7 @@ const MAX_FRAME: NonZeroUsize = NonZeroUsize::new(16 * 1024).unwrap();
 const MAX_EVENTS_PER_DRAIN: usize = 8;
 const POLL_INTERVAL: Duration = Duration::from_millis(40);
 
-pub(super) fn readiness_pipe(fd: i32) -> io::Result<File> {
+pub fn readiness_pipe(fd: i32) -> io::Result<File> {
     let (file, flags) = duplicate_input(fd)?;
     if !file.metadata()?.file_type().is_fifo()
         || flags & libc::O_ACCMODE != libc::O_WRONLY
@@ -28,13 +28,13 @@ pub(super) fn readiness_pipe(fd: i32) -> io::Result<File> {
     Ok(file)
 }
 
-pub(super) struct LiveEvents {
+pub struct LiveEvents {
     reader: Option<JsonlEventReader<BufReader<File>>>,
     capture: EventCapture,
 }
 
 impl LiveEvents {
-    pub(super) fn from_fd(fd: i32) -> io::Result<Self> {
+    pub fn from_fd(fd: i32) -> io::Result<Self> {
         let (file, flags) = duplicate_input(fd)?;
         if !file.metadata()?.file_type().is_fifo()
             || flags & libc::O_ACCMODE != libc::O_RDONLY
@@ -51,7 +51,7 @@ impl LiveEvents {
         })
     }
 
-    pub(super) fn update(&mut self) -> io::Result<bool> {
+    pub fn update(&mut self) -> io::Result<bool> {
         let previous = self.visible_revision();
         let Some(reader) = self.reader.as_mut() else {
             return Ok(false);
@@ -84,23 +84,23 @@ impl LiveEvents {
         )
     }
 
-    pub(super) fn next_poll(&self) -> Option<Instant> {
+    pub fn next_poll(&self) -> Option<Instant> {
         self.reader.as_ref().map(|_| Instant::now() + POLL_INTERVAL)
     }
 
-    pub(super) fn reply_finished(&self) -> bool {
+    pub fn reply_finished(&self) -> bool {
         self.capture.live_reply_finished(self.reader.is_none())
     }
 
-    pub(super) fn normalized_tab_offsets(&self) -> &[usize] {
+    pub fn normalized_tab_offsets(&self) -> &[usize] {
         self.capture.normalized_tab_offsets()
     }
 
-    pub(super) fn reply_ranges(&self) -> &[Range<usize>] {
+    pub fn reply_ranges(&self) -> &[Range<usize>] {
         self.capture.reply_ranges()
     }
 
-    pub(super) fn presentation(&self) -> (&'static str, EventStatus, &str) {
+    pub fn presentation(&self) -> (&'static str, EventStatus, &str) {
         (
             "Live events (read-only)",
             self.capture.live_status(self.reader.is_none()),
@@ -114,7 +114,7 @@ impl LiveEvents {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rejentt::streaming::{JsonlSink, StreamEmitter, StreamEvent};
+    use crate::streaming::{JsonlSink, StreamEmitter, StreamEvent};
     use std::io::{Seek, SeekFrom, Write};
 
     #[test]
@@ -147,7 +147,7 @@ mod tests {
         sink.emit(StreamEvent::TaskOutcome {
             task_id: id.clone(),
             turn_id: id,
-            outcome: rejentt::streaming::TaskInvocationOutcome::Succeeded,
+            outcome: crate::streaming::TaskInvocationOutcome::Succeeded,
         })
         .unwrap();
         let burst = sink.into_inner().into_inner();
