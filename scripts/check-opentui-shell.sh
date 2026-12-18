@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Qualify the isolated native renderer on Linux x86_64 without changing the
-# main workspace, installing system packages, or invoking a provider.
+# default launcher, installing system packages, or invoking a provider.
 set -euo pipefail
 
 if [[ "$(uname -s)" != Linux || "$(uname -m)" != x86_64 ]]; then
@@ -37,7 +37,7 @@ cp -R "$root/examples/opentui-shell/." "$stage/shell/"
 manifest="$stage/shell/Cargo.toml"
 # Keep both the runtime checkout and the isolated manifest unmodified.
 ln -s "$root" "$stage/runtime"
-sed -i 's|path = "../.."|path = "../runtime"|; s|path = "../../vendor/|path = "../runtime/vendor/|' "$manifest"
+sed -i 's|path = "../.."|path = "../runtime"|' "$manifest"
 export CARGO_TARGET_DIR="$stage/target"
 rustc --version
 cargo --version
@@ -55,4 +55,9 @@ if ldd "$binary" | grep -i 'libopentui'; then
   printf '%s\n' 'Unexpected OpenTUI shared-library dependency.' >&2
   exit 1
 fi
-printf '%s\n' 'Native compile, widget tests and Linux linkage completed; real-terminal restoration and platform packaging require separate evidence.'
+# Build the same CLI, without the Ratatui feature, alongside the native shell.
+# The ordinary installed launcher remains unchanged until bundle qualification.
+cargo build --locked --manifest-path "$root/Cargo.toml" \
+  --no-default-features --features opentui-launcher --bin rejentt
+python3 "$root/scripts/smoke-opentui-entrypoint.py" "$CARGO_TARGET_DIR/debug/rejentt"
+printf '%s\n' 'Linux native build, widget tests, linkage and bare-command PTY passed; platform packaging requires separate evidence.'

@@ -18,28 +18,57 @@ fn main() {
     std::process::exit(rejentt::cli::run());
 }
 
-#[cfg(all(feature = "tui", any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(feature = "opentui-launcher", target_os = "linux", target_arch = "x86_64"))]
 fn open_chat() -> io::Result<()> {
+    launch_chat("rejentt-opentui-shell", &["--runtime-chat"], None)
+}
+
+#[cfg(all(
+    feature = "tui",
+    any(target_os = "linux", target_os = "macos"),
+    not(all(feature = "opentui-launcher", target_os = "linux", target_arch = "x86_64"))
+))]
+fn open_chat() -> io::Result<()> {
+    launch_chat(
+        "rejentt-tui",
+        &["--take-terminal", "--chat"],
+        Some(std::env::current_dir()?),
+    )
+}
+
+#[cfg(any(
+    all(feature = "tui", any(target_os = "linux", target_os = "macos")),
+    all(feature = "opentui-launcher", target_os = "linux", target_arch = "x86_64")
+))]
+fn launch_chat(
+    binary: &str,
+    args: &[&str],
+    workspace: Option<std::path::PathBuf>,
+) -> io::Result<()> {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
 
     let exe = std::env::current_exe()?;
-    let tui = exe.with_file_name("rejentt-tui");
-    let workspace = std::env::current_dir()?;
+    let tui = exe.with_file_name(binary);
     // Only the installed sibling is eligible. Never look for a program in
     // PATH or in the workspace, and retain the native process/signal lifecycle.
-    let error = Command::new(tui)
-        .arg("--take-terminal")
-        .arg("--chat")
-        .arg(workspace)
-        .exec();
+    let mut command = Command::new(tui);
+    command.args(args);
+    if let Some(workspace) = workspace {
+        command.arg(workspace);
+    }
+    let error = command.exec();
     Err(io::Error::new(
         error.kind(),
-        format!("could not open interactive chat with the installed rejentt-tui: {error}"),
+        format!("could not open interactive chat with the installed {binary}: {error}"),
     ))
 }
 
-#[cfg(all(not(feature = "tui"), any(target_os = "linux", target_os = "macos")))]
+#[cfg(all(
+    not(feature = "tui"),
+    any(target_os = "linux", target_os = "macos"),
+    not(all(feature = "opentui-launcher", target_os = "linux", target_arch = "x86_64"))
+))]
 fn open_chat() -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
