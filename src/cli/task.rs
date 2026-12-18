@@ -211,6 +211,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
     bind_cancellation: &'a BindCancellation<'a>,
     on_answer: &'a DeliverAnswer<'a>,
     frontend_usage: bool,
+    profile_source: Option<ModelDecisionSource>,
     workspace_build_prompt: Option<&'a mut crate::harness::execution::PermissionPrompt<'a>>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
@@ -224,7 +225,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             workspace_reads_only: true,
             workspace_build_prompt,
             pinned_session: Some(session),
-            pinned_setup_source: None,
+            pinned_setup_source: profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage,

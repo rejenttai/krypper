@@ -112,8 +112,13 @@ fn run_with_cache_path(
         .models
         .iter()
         .filter(|entry| {
-            provider.is_none_or(|p| crate::catalog_data::provider_matches(p, &entry.model.provider))
-                && id.is_none_or(|value| entry.model.id == value)
+            provider.is_none_or(|p| {
+                if crate::brain::provider_descriptor_by_selector(p).is_some() {
+                    crate::catalog_data::provider_matches(p, &entry.model.provider)
+                } else {
+                    p == entry.model.provider
+                }
+            }) && id.is_none_or(|value| entry.model.id == value)
         })
         .collect();
 
@@ -511,6 +516,27 @@ mod tests {
             .collect();
         assert!(providers.contains("cloudflare-ai-gateway"));
         assert!(providers.contains("cloudflare-workers-ai"));
+    }
+
+    #[test]
+    fn catalog_only_provider_can_list_its_exact_models() {
+        let mut output = Vec::new();
+        assert_eq!(
+            run_bundled(
+                &[
+                    OsString::from("--provider"),
+                    OsString::from("cerebras"),
+                    OsString::from("--json"),
+                ],
+                &mut output,
+                &mut Vec::new(),
+            )
+            .unwrap(),
+            0
+        );
+        let models: Vec<serde_json::Value> = serde_json::from_slice(&output).unwrap();
+        assert!(!models.is_empty());
+        assert!(models.iter().all(|model| model["provider"] == "cerebras"));
     }
 
     #[test]
