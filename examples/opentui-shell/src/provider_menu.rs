@@ -725,6 +725,7 @@ pub(crate) struct ProviderMenu {
     shell: Shell,
     backdrop: View,
     panel: View,
+    header: View,
     heading: Text,
     escape: Text,
     input: Input,
@@ -773,6 +774,11 @@ impl ProviderMenu {
             .gap(1)
             .child(&input)
             .child(&escape);
+        let header = View::new(app)
+            .column()
+            .shrink(0.0)
+            .child(&heading)
+            .child(&search);
         let content = View::new(app).column().width(Length::percent(100.0));
         let list = ScrollBox::new(app)
             .axes(false, true)
@@ -807,8 +813,7 @@ impl ProviderMenu {
             .border(BorderStyle::Rounded)
             .border_color(theme.border)
             .min_height(0)
-            .child(&heading)
-            .child(&search)
+            .child(&header)
             .child(&list)
             .child(&full_disclosure)
             .child(&details)
@@ -838,6 +843,7 @@ impl ProviderMenu {
             shell: shell.clone(),
             backdrop,
             panel,
+            header,
             heading,
             escape,
             input,
@@ -955,6 +961,7 @@ impl ProviderMenu {
 
     fn show_rows(&mut self, app: &App, title: &str, rows: Vec<Row>) {
         self.page = Page::Browse;
+        self.header.direction(FlexDirection::ColumnReverse);
         self.follow_up_submenu = false;
         self.heading.set_text(title).visible(!title.is_empty());
         self.input.set_value("").placeholder("Search...");
@@ -973,6 +980,7 @@ impl ProviderMenu {
 
     fn show_form(&mut self, app: &App, page: Page, title: &str, hint: &str, placeholder: &str) {
         self.page = page;
+        self.header.column();
         self.follow_up_submenu = false;
         self.heading.set_text(title).visible(true);
         self.input.set_value("").placeholder(placeholder);
@@ -1827,6 +1835,28 @@ mod tests {
         assert_eq!(Command::parse("/reasoning"), Some(Command::Reasoning));
         assert!(slash_query("draft /reasoning").is_none());
         assert!(!Command::Reasoning.allowed(true));
+    }
+
+    #[test]
+    fn searchable_dialogs_put_the_search_row_before_titles_and_options() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_full_access_available(true);
+        menu.open_permissions(&app);
+        app.render();
+        let search = menu.input.rect().screen_y;
+        assert!(search < menu.heading.rect().screen_y);
+        assert!(menu.heading.rect().screen_y < menu.list.rect().screen_y);
+        assert!(menu.list.rect().screen_y < menu.full_disclosure.rect().screen_y);
+        assert!(menu.input.is_focused());
+        menu.open_mode(&app);
+        app.render();
+        assert!(menu.input.rect().screen_y < menu.heading.rect().screen_y);
+        assert!(menu.heading.rect().screen_y < menu.list.rect().screen_y);
+        assert!(menu.open_build_approval(&app, "example pending edit"));
+        app.render();
+        assert!(menu.heading.rect().screen_y < menu.input.rect().screen_y);
     }
 
     #[test]
