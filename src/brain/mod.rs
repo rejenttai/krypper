@@ -23,6 +23,8 @@ mod providers;
 pub(crate) use providers::streaming as provider_streaming;
 mod reflection;
 mod request;
+mod thread_title;
+pub(crate) use thread_title::PreparedTitleRequest;
 mod tool_set;
 mod tools_schema;
 

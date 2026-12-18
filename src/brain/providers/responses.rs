@@ -36,6 +36,24 @@ pub struct ResponsesDecisionSource {
 }
 
 impl ResponsesDecisionSource {
+    pub(super) fn prepare_metadata_request(
+        &self,
+        prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Responses, &self.core.model, prompt, kind)?;
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let provider = self.provider.model_provider();
+        Ok(Box::new(move || {
+            let response = post_hosted(&agent, provider, &endpoint, &api_key, None, &body)?;
+            parse(Protocol::Responses, &response, kind)
+        }))
+    }
+
     pub(super) fn supports_builtin_final_usage(&self) -> bool {
         self.provider == ResponsesProvider::OpenAi
             && self.core.endpoint == ResponsesProvider::OpenAi.endpoint()

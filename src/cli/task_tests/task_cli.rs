@@ -451,6 +451,7 @@ fn pinned_frontend_model_task_keeps_goal_data_and_cancellation_scoped() {
                 reasoning: None,
                 workspace_build_prompt: None,
                 pinned_session: Some(session),
+                retained_chat: None,
                 bind_cancellation: Some(&bind),
                 on_answer: Some(&deliver),
                 frontend_usage: false,

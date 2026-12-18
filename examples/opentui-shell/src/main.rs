@@ -43,6 +43,7 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
+    follow_up: Text,
     prompt: Text,
     draft: Textarea,
     composer: View,
@@ -90,6 +91,12 @@ impl Shell {
             .min_height(0)
             .grow(1.0);
         let status = working_status::WorkingStatus::new(app);
+        let follow_up = Text::new(app, "")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .visible(false);
         let (composer, prompt, draft) = mount_composer(app);
         // OpenTUI 0.9.18 gives native border titles the border style itself.
         // Keep the border untouched; paint a styled one-row label over it.
@@ -138,7 +145,8 @@ impl Shell {
         root.column()
             .child(&workspace_header)
             .child(&transcript)
-            .child(status.widget());
+            .child(status.widget())
+            .child(&follow_up);
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
         root.child(&composer).child(&footer_row);
@@ -154,6 +162,7 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             message_clock: message_clock::MessageClock::default(),
             status,
+            follow_up,
             prompt,
             draft,
             composer,
@@ -311,10 +320,13 @@ impl Shell {
         self.layout_tokens();
         self.status
             .set_room(notice_room || (rows >= 8 && cols >= 12));
+        self.follow_up
+            .visible(rows >= 10 && cols >= 12 && !self.follow_up.text().is_empty());
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2
             + gap * 2
-            + u16::from(self.status.widget().is_visible());
+            + u16::from(self.status.widget().is_visible())
+            + u16::from(self.follow_up.is_visible());
         let available = rows.saturating_sub(reserved);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
