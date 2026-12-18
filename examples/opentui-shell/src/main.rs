@@ -100,7 +100,6 @@ impl Shell {
             .height(1)
             .fg(RejenttDark::WORK_MODE_LABEL)
             .bg(app.theme().background)
-            .bold()
             .z_index(1)
             .visible(false);
         #[cfg(feature = "runtime-host")]
@@ -232,15 +231,21 @@ impl Shell {
             .mode_permission
             .get()
             .filter(|_| self.permission_room.get());
-        let title = match (mode, permission) {
-            (Some(mode), Some(permission)) => format!(" {mode} · {permission} "),
-            (Some(mode), None) => format!(" {mode} "),
-            _ => String::new(),
-        };
-        if !title.is_empty() && self.work_mode_label.text() != title {
-            // The label vocabulary is ASCII plus the single-cell middle dot.
-            self.work_mode_label.width(title.chars().count() as u16);
-            self.work_mode_label.set_text(title);
+        if let Some(mode) = mode {
+            let mode_text = format!(" {mode}");
+            let suffix = permission.map_or_else(|| " ".to_owned(), |label| format!(" · {label} "));
+            let title = format!("{mode_text}{suffix}");
+            if self.work_mode_label.text() != title {
+                // The label vocabulary is ASCII plus the single-cell middle dot.
+                self.work_mode_label.width(title.chars().count() as u16);
+                self.work_mode_label.set_text(vec![
+                    Span::styled(
+                        mode_text,
+                        Style::new().fg(RejenttDark::WORK_MODE_LABEL).bold(),
+                    ),
+                    Span::styled(suffix, Style::new().fg(RejenttDark::WORK_MODE_LABEL)),
+                ]);
+            }
         }
         self.work_mode_label.visible(mode.is_some());
     }
@@ -551,6 +556,26 @@ mod tests {
         assert_eq!(edge.symbol, "─");
         assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
         assert!(!edge.attributes.contains(Attributes::BOLD));
+        for permission in ["Ask", "Auto", "Full Access"] {
+            shell.set_work_mode(Some("Build"), Some(permission));
+            let frame = app.render();
+            let bottom = frame.row(row);
+            let start = bottom.find(permission).unwrap();
+            let start = bottom[..start].chars().count() as u32;
+            for column in start..start + permission.chars().count() as u32 {
+                let cell = frame.cell(column, row).unwrap();
+                assert_eq!(cell.fg, RejenttDark::WORK_MODE_LABEL);
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+                assert!(!cell.attributes.contains(Attributes::DIM));
+            }
+            let mode = bottom.find("Build").unwrap();
+            let mode = bottom[..mode].chars().count() as u32;
+            assert!(frame
+                .cell(mode, row)
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD));
+        }
         shell.set_work_mode(Some("Plan"), None);
         assert!(app.render().row(row).contains("Plan"));
         assert_eq!(shell.draft.text(), "Keep this draft");
