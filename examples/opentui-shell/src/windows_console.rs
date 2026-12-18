@@ -2,6 +2,7 @@
 //!
 //! The same vendored input decoder as the old TUI handles AltGr and committed
 //! UTF-16 input. OpenTUI's remote host never reads the local console itself.
+use crate::windows_terminal_queries::RenderOnlyOutput;
 use crossterm::event::{
     self, Event as ConsoleEvent, KeyCode as ConsoleKeyCode, KeyEvent as ConsoleKey,
     KeyEventKind as ConsoleKeyKind, KeyModifiers,
@@ -224,6 +225,8 @@ fn write_chunk(tail: &mut Vec<u8>, chunk: &[u8]) -> io::Result<()> {
 fn pump(link: &RemoteLink, proxy: &AppProxy, stop: &AtomicBool) -> io::Result<()> {
     let mut pending: Option<Event> = None;
     let mut tail = Vec::new();
+    let mut wire = RenderOnlyOutput::default();
+    let mut paint = Vec::with_capacity(4096);
     let mut input_closed = false;
     loop {
         let closing = link.is_finished() || stop.load(Ordering::Acquire);
@@ -232,15 +235,19 @@ fn pump(link: &RemoteLink, proxy: &AppProxy, stop: &AtomicBool) -> io::Result<()
             if output.is_empty() {
                 break;
             }
-            write_chunk(&mut tail, &output)?;
+            paint.clear();
+            wire.push(&output, &mut paint);
+            if !paint.is_empty() {
+                write_chunk(&mut tail, &paint)?;
+            }
         }
         if closing {
-            return if tail.is_empty() {
+            return if tail.is_empty() && !wire.pending() {
                 Ok(())
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "incomplete UTF-8 console output",
+                    "incomplete console output",
                 ))
             };
         }

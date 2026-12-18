@@ -222,7 +222,8 @@ class Output:
         self.screen = StatusScreen(cols, rows) if replay_screen else None
         self.screen_seen = 0
 
-    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, raw=False):
+    def expect(self, marker, timeout=TIMEOUT, *, allow_cursor_visibility=False, raw=False,
+               also_visible=None):
         deadline = monotonic() + timeout
         data = self.remaining
         # Native ConPTY can toggle cursor visibility between adjacent text bytes.
@@ -239,7 +240,10 @@ class Output:
         while True:
             if self.screen is not None and not raw:
                 revision = self.screen.find_fresh(marker.decode("utf-8"), self.screen_seen)
-                if revision is not None:
+                companion = also_visible is None or self.screen.find_fresh(
+                    also_visible.decode("utf-8"), 0
+                ) is not None
+                if revision is not None and companion:
                     self.screen_seen = revision
                     self.remaining = b""
                     return
@@ -305,8 +309,12 @@ class Console:
         return n.value
 
 
-def exercise(c):
-    c.output.expect(b"preview")
+def exercise(c, *, verify_empty_draft=False):
+    if verify_empty_draft:
+        # Capability replies must never become text in the input editor.
+        c.output.expect(b"preview", also_visible=b"Write a draft...")
+    else:
+        c.output.expect(b"preview")
     c.write(b"check windows\x0fsecondline")
     c.output.expect(b"lines)")
     c.write(b"\r")
@@ -699,7 +707,7 @@ def main():
         run(args.keyboard_probe.resolve(strict=True), check_keyboard_probe, no_echo=True)
         print("Windows Win32: Unicode, AltGr, shortcuts, and no duplicate key-up text verified")
     native = {"opentui_preview": args.opentui_preview}
-    run(binary, **native)
+    run(binary, lambda c: exercise(c, verify_empty_draft=args.opentui_preview), **native)
     print("Windows ConPTY: streaming, Ctrl+C cancellation, resize, and Escape exit verified")
     run(binary, lambda c: exercise_compact(c, verify_draft_cells=args.opentui_preview),
         cols=32, rows=9, no_echo=True, **native)

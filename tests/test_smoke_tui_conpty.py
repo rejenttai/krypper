@@ -63,6 +63,15 @@ class ConptySmokeHarness(TestCase):
         with self.assertRaisesRegex(AssertionError, "closed before"):
             output.expect(b"firstdraft", allow_cursor_visibility=True)
 
+    def test_opentui_startup_requires_empty_editor_before_input(self):
+        console = Mock()
+        console.wait.return_value = 0
+        SMOKE.exercise(console, verify_empty_draft=True)
+        self.assertEqual(console.mock_calls[:2], [
+            call.output.expect(b"preview", also_visible=b"Write a draft..."),
+            call.write(b"check windows\x0fsecondline"),
+        ])
+
     def test_command_palette_uses_modifier_and_literal_entry_in_the_same_session(self):
         console = Mock()
         console.wait.return_value = 0

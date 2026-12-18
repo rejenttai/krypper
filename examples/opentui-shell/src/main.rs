@@ -30,6 +30,8 @@ mod runtime_chat;
 mod windows_console;
 #[cfg(all(feature = "runtime-host", windows))]
 mod windows_preview;
+#[cfg(all(feature = "runtime-host", any(windows, test)))]
+mod windows_terminal_queries;
 #[allow(dead_code)]
 mod working_status;
 
