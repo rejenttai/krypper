@@ -38,7 +38,7 @@ impl RejenttDark {
             focus: Color::hex(0x8cccca),
             selection_bg: Color::hex(0x35625d),
             selection_fg: Color::hex(0xf5f5f5),
-            highlight_bg: Color::hex(0x354645),
+            highlight_bg: Color::hex(0x39393d),
             highlight_fg: Color::hex(0xf3f3f3),
             input_bg: Color::hex(0x232323),
             input_focused_bg: Color::hex(0x232323),
