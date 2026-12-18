@@ -1,6 +1,6 @@
 # Native sandbox backend migration
 
-Status: proposed; not an implementation or platform-support claim.
+Status: partial source review recorded; implementation and platform support are not complete.
 
 ## Objective
 
@@ -54,5 +54,54 @@ accepting migration. Document actual commands, environments, outcomes and
 limitations. Use manual full-platform qualification where required by existing
 policy. No release, version bump or host-privilege changes are implied.
 
-This document records acceptance criteria for the draft only; implementation,
-source attribution inventory and verification are not yet complete.
+The acceptance criteria remain normative. The source review below is partial;
+implementation, dependency closure, source attribution and runtime verification
+are not complete.
+
+## Pinned source review
+
+The reference required by Engineering Issue #181 is OpenAI Codex commit
+[`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
+The review was limited to source and dependency inspection; no Codex runtime or
+CLI is needed by Rejentt, and no Codex source has been copied into this change.
+At this PR base, the existing single dispatcher selects the Linux backend and
+returns the typed unavailable outcome on other operating systems; no native
+macOS or Windows backend is present.
+
+| Platform | Codex source inspected | Integration finding |
+| --- | --- | --- |
+| Linux | `codex-rs/sandboxing`, `codex-rs/linux-sandbox` | The manager transforms Codex permission and network types and launches a separate helper. The helper includes its own mounts, namespace setup, syscall policy, proxy stack and bundled Bubblewrap sealing. It is not a standalone library. Rejentt already has one Bubblewrap dispatcher with directory-handle mounts, fixed execution contracts, seccomp/Landlock, cgroup supervision and recovery; replacing it without matched runtime evidence would discard existing controls. |
+| macOS | `codex-rs/sandboxing/src/seatbelt.rs` and the adjacent SBPL policies | Seatbelt policy generation consumes Codex filesystem/network policy types and managed-proxy state. Rejentt's current profiles and captured directory descriptors are a different authority contract. Copying only the `sandbox-exec` command adapter would not preserve path identity, network policy or Rejentt resource and lifecycle controls. |
+| Windows | `codex-rs/mxc-sandbox`, `codex-rs/windows-sandbox-rs` | The source includes a large Windows helper library, setup/provisioning code, account and ACL management, service/elevated execution paths, process and network controls, and an MXC SDK dependency. It is not a self-contained restricted-token adapter. Its setup and host-side effects need a separate authority and lifecycle design before Product integration. |
+
+The Codex repository is Apache-2.0. The pinned Windows dependency is
+`mxc-sdk` from Microsoft MXC commit
+[`d666552e8d88074f337ac522973341221f5f15cb`](https://github.com/microsoft/mxc/tree/d666552e8d88074f337ac522973341221f5f15cb),
+whose `LICENSE.md` at that commit is MIT. Any future source adoption still
+needs a complete transitive license and notice inventory, retained copyright
+and modification notices, and any required corresponding-source packaging.
+The inspected `codex-sandboxing` and `codex-linux-sandbox` manifests also depend
+on multiple Codex-internal crates; the Windows source imports Codex process,
+PTY, path and telemetry crates. Dependency closure and standalone packaging
+have therefore not been established.
+
+## Verification recorded
+
+- REA statically inspected the host Bubblewrap executable and its ELF hardening
+  and dependency metadata. REA reported that function-level inspection providers
+  were unavailable, so this does not establish Bubblewrap runtime behavior or
+  Rejentt sandbox confinement.
+- A trusted Bubblewrap namespace preflight inside a transient, bounded systemd
+  service failed while configuring isolated loopback with
+  `RTM_NEWADDR: Operation not permitted`. No persistent Host security setting
+  was changed. The transient services were collected and no service remained.
+- No Rejentt implementation, test, build, or native cross-platform comparison
+  was run for this source-review change. Existing CI success at the previous
+  PR head is not evidence for a new implementation or for macOS qualification.
+
+The migration remains incomplete. The next implementation must adapt actual
+source into the existing dispatcher, preserve Rejentt's authority and execution
+contracts, close dependency and licensing obligations, and provide passing
+native security-boundary and lifecycle evidence on Linux, macOS and Windows.
+No unsupported-platform result, setup failure, skipped fixture, static source
+inspection or compile-only result may satisfy those runtime acceptance gates.
