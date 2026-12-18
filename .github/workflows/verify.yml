@@ -122,7 +122,11 @@ jobs:
       - name: Test the opt-in offline TUI adapter and renderer
         env:
           REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
-        run: cargo test --features tui --bin rejentt-tui --test tui_checkpoint --locked -- --show-output
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --features tui --lib frontend::scripted_preview::tests
+          cargo test --locked --features tui --bin rejentt-tui --test tui_checkpoint -- --show-output
       - name: Exercise the isolated model composer in a native Linux PTY
         if: runner.os == 'Linux'
         timeout-minutes: 2

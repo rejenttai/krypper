@@ -297,10 +297,10 @@ pub(super) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapter::Run;
     use ratatui::backend::TestBackend;
     use ratatui::style::Modifier;
     use ratatui::Terminal;
+    use rejentt::frontend::scripted_preview::Run;
 
     fn render(
         frame: &mut Frame<'_>,
