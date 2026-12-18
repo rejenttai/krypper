@@ -89,6 +89,14 @@ impl<'a> ActionPermissionGate<'a> {
         self
     }
 
+    pub(super) fn uses_workspace_build_approval(&self, action: &WorkspaceAction) -> bool {
+        self.workspace_build_prompt.is_some()
+            && matches!(
+                crate::tools::registry::effect_class_for(workspace_action_name(action)),
+                Some(crate::tools::registry::EffectClass::WorkspaceMutation)
+            )
+    }
+
     /// Implicit file reads are outside the read-only host's registered action policy.
     pub(super) fn allows_automatic_project_guidance(&self) -> bool {
         !self.workspace_reads_only
