@@ -21,6 +21,8 @@ mod transcript_layout;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
+#[cfg(feature = "runtime-host")]
+use rejentt::cli::TuiWorkspacePermission;
 use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
@@ -45,16 +47,32 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     message_clock: message_clock::MessageClock,
     status: working_status::WorkingStatus,
+    follow_up: Text,
     prompt: Text,
     draft: Textarea,
     composer: View,
+    #[cfg(feature = "runtime-host")]
+    work_mode: Rc<Cell<Option<&'static str>>>,
+    #[cfg(feature = "runtime-host")]
+    mode_permission: Rc<Cell<Option<TuiWorkspacePermission>>>,
+    #[cfg(feature = "runtime-host")]
+    mode_border_focused: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
+    permission_room: Rc<Cell<bool>>,
+    #[cfg(feature = "runtime-host")]
+    work_mode_label: Text,
+    #[cfg(feature = "runtime-host")]
+    mode_room: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
     slash_slot: View,
     #[cfg(feature = "runtime-host")]
     slash_rows: Rc<Cell<u16>>,
     #[cfg(feature = "runtime-host")]
     slash_geometry: Rc<Cell<Option<SlashGeometry>>>,
+    footer_row: View,
     footer: Text,
+    model_footer: Text,
+    model_footer_room: Rc<Cell<bool>>,
 }
 
 impl Shell {
@@ -83,7 +101,23 @@ impl Shell {
             .min_height(0)
             .grow(1.0);
         let status = working_status::WorkingStatus::new(app);
+        let follow_up = Text::new(app, "")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .visible(false);
         let (composer, prompt, draft) = mount_composer(app);
+        // OpenTUI 0.9.18 gives native border titles the border style itself.
+        // Keep the border untouched; paint a styled one-row label over it.
+        #[cfg(feature = "runtime-host")]
+        let work_mode_label = Text::new(app, "")
+            .absolute()
+            .height(1)
+            .fg(RejenttDark::WORK_MODE_LABEL)
+            .bg(app.theme().background)
+            .z_index(1)
+            .visible(false);
         #[cfg(feature = "runtime-host")]
         let slash_slot = View::new(app)
             .column()
@@ -100,16 +134,33 @@ impl Shell {
         .fg(app.theme().muted)
         .truncate(true)
         .height(1)
-        .shrink(0.0);
+        .min_width(0)
+        .grow(1.0);
+        let model_footer = Text::new(app, "")
+            .fg(app.theme().muted)
+            .truncate(true)
+            .height(1)
+            .shrink(0.0)
+            .visible(false);
+        let footer_row = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&footer)
+            .child(&model_footer);
 
         let root = app.root();
         root.column()
             .child(&workspace_header)
             .child(&transcript)
-            .child(status.widget());
+            .child(status.widget())
+            .child(&follow_up);
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
-        root.child(&composer).child(&footer);
+        root.child(&composer).child(&footer_row);
+        #[cfg(feature = "runtime-host")]
+        root.child(&work_mode_label);
 
         let shell = Self {
             root,
@@ -120,19 +171,42 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             message_clock: message_clock::MessageClock::default(),
             status,
+            follow_up,
             prompt,
             draft,
             composer,
+            #[cfg(feature = "runtime-host")]
+            work_mode: Rc::new(Cell::new(None)),
+            #[cfg(feature = "runtime-host")]
+            mode_permission: Rc::new(Cell::new(None)),
+            #[cfg(feature = "runtime-host")]
+            mode_border_focused: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
+            permission_room: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
+            work_mode_label,
+            #[cfg(feature = "runtime-host")]
+            mode_room: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
             slash_slot,
             #[cfg(feature = "runtime-host")]
             slash_rows: Rc::new(Cell::new(0)),
             #[cfg(feature = "runtime-host")]
             slash_geometry: Rc::new(Cell::new(None)),
+            footer_row,
             footer,
+            model_footer,
+            model_footer_room: Rc::new(Cell::new(false)),
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
+        #[cfg(feature = "runtime-host")]
+        {
+            let focus_shell = shell.clone();
+            shell
+                .draft
+                .on_focus(move |_, _| focus_shell.layout_work_mode());
+        }
         shell.draft.focus();
         shell
     }
@@ -187,6 +261,74 @@ impl Shell {
             .visible(self.token_room.get() && !self.tokens.text().is_empty());
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn set_work_mode(
+        &self,
+        label: Option<&'static str>,
+        permission: Option<TuiWorkspacePermission>,
+    ) {
+        self.work_mode.set(label);
+        self.mode_permission.set(permission);
+        self.layout_work_mode();
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn layout_work_mode(&self) {
+        let mode = self.work_mode.get().filter(|_| self.mode_room.get());
+        let permission = self
+            .mode_permission
+            .get()
+            .filter(|_| self.permission_room.get());
+        if let Some(mode) = mode {
+            let focused = self.draft.is_focused();
+            let focus_changed = self.mode_border_focused.replace(focused) != focused;
+            let border_color = if focused {
+                RejenttDark::COMPOSER_FOCUSED_BORDER
+            } else {
+                RejenttDark::COMPOSER_BORDER
+            };
+            let mode_style = Style::new().fg(RejenttDark::WORK_MODE_LABEL).bold();
+            let (title, spans) = if let Some(permission) = permission {
+                let (label, label_color) = match permission {
+                    TuiWorkspacePermission::ReadOnly => ("Read", border_color),
+                    TuiWorkspacePermission::Ask => ("Ask", RejenttDark::ASK_PERMISSION_LABEL),
+                    TuiWorkspacePermission::Auto => ("Auto", RejenttDark::AUTO_PERMISSION_LABEL),
+                    TuiWorkspacePermission::FullAccess => {
+                        ("Full", RejenttDark::FULL_PERMISSION_LABEL)
+                    }
+                };
+                (
+                    format!(" {label} • {mode} "),
+                    vec![
+                        Span::styled(format!(" {label}"), Style::new().fg(label_color)),
+                        Span::styled(" • ", Style::new().fg(border_color)),
+                        Span::styled(format!("{mode} "), mode_style),
+                    ],
+                )
+            } else {
+                let text = format!(" {mode} ");
+                (text.clone(), vec![Span::styled(text, mode_style)])
+            };
+            if focus_changed || self.work_mode_label.text() != title {
+                // Every glyph in this label, including the bullet, occupies one cell.
+                self.work_mode_label.width(title.chars().count() as u16);
+                self.work_mode_label.set_text(spans);
+            }
+        }
+        self.work_mode_label.visible(mode.is_some());
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn set_footer_model(&self, model: Vec<Span<'static>>) {
+        self.model_footer.set_text(model);
+        self.layout_footer_model();
+    }
+
+    fn layout_footer_model(&self) {
+        self.model_footer
+            .visible(self.model_footer_room.get() && !self.model_footer.text().is_empty());
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
@@ -203,19 +345,34 @@ impl Shell {
         let chrome = rows >= 6;
         let gap = if chrome { vertical } else { 0 };
         self.workspace_header.margin_edge(Edge::Bottom, gap);
-        self.footer.margin_edge(Edge::Top, gap);
+        self.footer_row.margin_edge(Edge::Top, gap);
         // Keep a notice above the editor even in compact terminals. Drop
         // the editor border only if it would crowd out the notice.
         let notice_room = self.status.has_notice() && rows >= 2 && cols > 0;
         let border = cols >= 5 && rows >= 3 + u16::from(notice_room);
         self.workspace_header.visible(chrome);
+        self.footer_row.visible(chrome);
         self.footer.visible(chrome);
+        self.model_footer_room.set(chrome && cols >= 24);
+        self.model_footer.max_width(cols.saturating_sub(12));
+        self.layout_footer_model();
         // Keep the prompt outside the editable buffer. Drop the inner
         // inset first on narrow screens, then the prompt if necessary.
         let inset = u16::from(border && cols >= 9);
         self.composer
             .border_sides(if border { Sides::ALL } else { Sides::NONE })
             .padding_x(inset);
+        #[cfg(feature = "runtime-host")]
+        {
+            self.mode_room.set(border && cols >= 11);
+            self.permission_room.set(border && cols >= 25);
+            // Horizontal padding and the corner stay outside the label. Its
+            // bottom offset tracks the fixed footer, not the draft height.
+            self.work_mode_label
+                .position(Edge::Right, horizontal + 1)
+                .position(Edge::Bottom, vertical + gap + u16::from(chrome));
+            self.layout_work_mode();
+        }
         // The status strip shares the composer's inner edges, not its border.
         self.status.widget().padding_x(u16::from(border) + inset);
         let content_cols = cols.saturating_sub(u16::from(border) * 2 + inset * 2);
@@ -223,11 +380,15 @@ impl Shell {
 
         self.token_room.set(chrome && cols >= 60);
         self.layout_tokens();
-        self.status.set_room(notice_room || (rows >= 8 && cols >= 12));
+        self.status
+            .set_room(notice_room || (rows >= 8 && cols >= 12));
+        self.follow_up
+            .visible(rows >= 10 && cols >= 12 && !self.follow_up.text().is_empty());
         let reserved = u16::from(chrome) * 2
             + u16::from(border) * 2
             + gap * 2
-            + u16::from(self.status.widget().is_visible());
+            + u16::from(self.status.widget().is_visible())
+            + u16::from(self.follow_up.is_visible());
         let available = rows.saturating_sub(reserved);
         // A long draft must not consume the last visible conversation row.
         let history_rows = u16::from(available >= 2);
@@ -386,7 +547,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         shell.resize(cols, rows);
         #[cfg(feature = "runtime-host")]
         if let Some(chat) = resize_chat.as_ref() {
-            chat.borrow().resize_menu(cols, rows);
+            chat.borrow().resize_menu(_cx.app(), cols, rows);
         }
     });
     let result = app.run();
@@ -455,6 +616,83 @@ mod tests {
         assert!(bottom.contains('╰') && bottom.contains('╯'));
         assert!(area.screen_y + f64::from(area.height) <= 21.0);
         assert!(shell.draft.text().is_empty());
+    }
+
+    #[cfg(feature = "runtime-host")]
+    #[test]
+    fn runtime_mode_uses_right_side_of_bottom_border_without_moving_the_editor() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        shell.draft.set_text("Keep this draft");
+        shell.set_work_mode(Some("Build"), None);
+        let frame = app.render();
+        let area = shell.composer.rect();
+        let row = (area.screen_y + f64::from(area.height) - 1.0) as u32;
+        let bottom = frame.row(row);
+        let x = bottom.split("Build").next().unwrap().chars().count() as u32;
+        assert!(x > 40);
+        assert!(bottom.contains('╯'));
+        let cell = frame.cell(x, row).unwrap();
+        assert_eq!(cell.fg, Color::hex(0xff7133));
+        assert!(cell.attributes.contains(Attributes::BOLD));
+        let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
+        assert_eq!(edge.symbol, "─");
+        assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
+        assert!(!edge.attributes.contains(Attributes::BOLD));
+        for (permission, label) in [
+            (TuiWorkspacePermission::Ask, "Ask"),
+            (TuiWorkspacePermission::Auto, "Auto"),
+            (TuiWorkspacePermission::FullAccess, "Full"),
+        ] {
+            shell.set_work_mode(Some("Build"), Some(permission));
+            let frame = app.render();
+            let bottom = frame.row(row);
+            assert!(bottom.contains(&format!("{label} • Build")));
+            let start = bottom.find(label).unwrap();
+            let start = bottom[..start].chars().count() as u32;
+            for column in start..start + label.chars().count() as u32 {
+                let cell = frame.cell(column, row).unwrap();
+                let color = match permission {
+                    TuiWorkspacePermission::Ask => Color::hex(0x22c55e),
+                    TuiWorkspacePermission::Auto => Color::hex(0xffc107),
+                    TuiWorkspacePermission::FullAccess => Color::hex(0xff7133),
+                    _ => RejenttDark::WORK_MODE_LABEL,
+                };
+                assert_eq!(cell.fg, color);
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+                assert!(!cell.attributes.contains(Attributes::DIM));
+            }
+            let mode = bottom.find("Build").unwrap();
+            let mode = bottom[..mode].chars().count() as u32;
+            assert!(frame
+                .cell(mode, row)
+                .unwrap()
+                .attributes
+                .contains(Attributes::BOLD));
+        }
+        shell.set_work_mode(Some("Plan"), Some(TuiWorkspacePermission::ReadOnly));
+        for focused in [true, false, true] {
+            if focused {
+                shell.draft.focus();
+            } else {
+                app.blur();
+            }
+            let frame = app.render();
+            let bottom = frame.row(row);
+            assert!(bottom.contains("Read • Plan"));
+            let read = bottom.find("Read").unwrap();
+            let read = bottom[..read].chars().count() as u32;
+            let bullet = read + 5;
+            let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
+            for column in [read, bullet] {
+                let cell = frame.cell(column, row).unwrap();
+                assert_eq!(cell.fg, edge.fg);
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+            }
+        }
+        assert_eq!(shell.draft.text(), "Keep this draft");
+        shell.set_work_mode(None, None);
+        assert!(!app.render().row(row).contains("Plan"));
     }
 
     #[test]

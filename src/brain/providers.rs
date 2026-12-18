@@ -196,6 +196,29 @@ impl ProviderProfileSource {
 
 /// Narrow capability hooks the CLI needs beyond the shared bounded decision contract.
 pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
+    fn chat_connection(&self, _thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        None
+    }
+
+    fn prepare_metadata(
+        &self,
+        _prompt: &str,
+        _kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        Err(ModelError::InvalidToolCall(
+            "metadata generation unavailable",
+        ))
+    }
+
+    fn summarize_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+        _cancellation: Option<&AtomicBool>,
+    ) -> Result<String, ModelError> {
+        self.prepare_metadata(prompt, kind)?()
+    }
+
     // Independent of raw CLI preview support. Other adapters stay final-only.
     fn choose_frontend_action(
         &mut self,
@@ -253,6 +276,27 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
 }
 
 impl ProviderDecisionSource for OllamaDecisionSource {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.chat_connection_tag(thread))
+    }
+
+    fn prepare_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_metadata_request(prompt, kind)
+    }
+
+    fn summarize_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<String, ModelError> {
+        self.summarize_chat_cancellable(prompt, kind, cancellation)
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.has_builtin_endpoint()
     }
@@ -266,8 +310,32 @@ impl ProviderDecisionSource for OllamaDecisionSource {
     }
 }
 
-impl ProviderDecisionSource for GeminiDecisionSource {}
+impl ProviderDecisionSource for GeminiDecisionSource {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.core.chat_connection_tag(thread, &[]))
+    }
+
+    fn prepare_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_metadata_request(prompt, kind)
+    }
+}
 impl ProviderDecisionSource for ResponsesDecisionSource {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.core.chat_connection_tag(thread, &[]))
+    }
+
+    fn prepare_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_metadata_request(prompt, kind)
+    }
+
     fn choose_frontend_action(
         &mut self,
         goal: &str,
@@ -322,6 +390,21 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
 }
 
 impl ProviderDecisionSource for AnthropicDecisionSource {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(
+            self.core
+                .chat_connection_tag(thread, &[self.chat_workspace_selector()]),
+        )
+    }
+
+    fn prepare_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_metadata_request(prompt, kind)
+    }
+
     fn choose_frontend_action(
         &mut self,
         goal: &str,
@@ -368,6 +451,18 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
 }
 
 impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
+    fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        Some(self.chat_connection_tag(thread))
+    }
+
+    fn prepare_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.prepare_metadata_request(prompt, kind)
+    }
+
     fn choose_frontend_action(
         &mut self,
         goal: &str,
@@ -566,6 +661,31 @@ pub(crate) struct ModelDecisionSource {
 }
 
 impl ModelDecisionSource {
+    pub(crate) fn chat_connection(&self, thread: uuid::Uuid) -> Option<ring::hmac::Tag> {
+        self.source.chat_connection(thread)
+    }
+
+    pub(crate) fn prepare_thread_title(
+        &self,
+        prompt: &str,
+    ) -> Result<super::PreparedTitleRequest, ModelError> {
+        self.source
+            .prepare_metadata(prompt, super::thread_title::MetadataKind::Title)
+    }
+
+    pub(crate) fn summarize_chat(
+        &self,
+        prompt: &str,
+        max_bytes: usize,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<String, ModelError> {
+        self.source.summarize_metadata(
+            prompt,
+            super::thread_title::MetadataKind::Compaction { max_bytes },
+            cancellation,
+        )
+    }
+
     pub(crate) fn nvidia_setup_probe(
         model: &str,
         api_key: &str,
@@ -612,10 +732,12 @@ impl ModelDecisionSource {
 
     fn choose_with_context(
         &mut self,
+        goal: &str,
         observations: &[WorkspaceObservation],
         cancellation: Option<&AtomicBool>,
         decide: impl FnOnce(
             &mut dyn ProviderDecisionSource,
+            &str,
             &[WorkspaceObservation],
         ) -> Result<DecisionSelection, ModelError>,
     ) -> DecisionSelection {
@@ -627,8 +749,8 @@ impl ModelDecisionSource {
             };
         }
         let selection = match self.model_observations(observations) {
-            Ok(Some(compacted)) => decide(self.source.as_mut(), &compacted),
-            Ok(None) => decide(self.source.as_mut(), observations),
+            Ok(Some(compacted)) => decide(self.source.as_mut(), goal, &compacted),
+            Ok(None) => decide(self.source.as_mut(), goal, observations),
             Err(error) => Err(error),
         };
         let selection = selection.unwrap_or_else(|error| DecisionSelection {
@@ -653,9 +775,14 @@ impl ModelDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_result: &mut dyn FnMut(String),
     ) -> DecisionSelection {
-        self.choose_with_context(observations, cancellation, |source, observations| {
-            source.choose_frontend_action(goal, observations, guidance, cancellation, on_result)
-        })
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                source.choose_frontend_action(goal, observations, guidance, cancellation, on_result)
+            },
+        )
     }
 
     pub(crate) fn choose_action_with_text_deltas(
@@ -666,15 +793,20 @@ impl ModelDecisionSource {
         cancellation: Option<&AtomicBool>,
         on_text: &mut dyn FnMut(String),
     ) -> DecisionSelection {
-        self.choose_with_context(observations, cancellation, |source, observations| {
-            source.choose_action_with_text_deltas(
-                goal,
-                observations,
-                guidance,
-                cancellation,
-                on_text,
-            )
-        })
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                source.choose_action_with_text_deltas(
+                    goal,
+                    observations,
+                    guidance,
+                    cancellation,
+                    on_text,
+                )
+            },
+        )
     }
 
     pub(crate) fn set_observation_context_budget(
@@ -816,9 +948,14 @@ impl BoundedDecisionSource for ModelDecisionSource {
         guidance: Option<&str>,
         cancellation: Option<&AtomicBool>,
     ) -> DecisionSelection {
-        self.choose_with_context(observations, cancellation, |source, observations| {
-            Ok(source.choose_action_with_metadata(goal, observations, guidance, cancellation))
-        })
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                Ok(source.choose_action_with_metadata(goal, observations, guidance, cancellation))
+            },
+        )
     }
 }
 
@@ -832,7 +969,28 @@ struct HostedSourceCore {
     extension_declarations: Vec<Value>,
 }
 
+pub(super) fn chat_connection_tag(
+    key: &[u8],
+    thread: uuid::Uuid,
+    endpoint: &str,
+    route: &[&str],
+) -> ring::hmac::Tag {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    let mut tag = ring::hmac::Context::with_key(&key);
+    tag.update(b"rejentt-chat-connection-v1");
+    tag.update(thread.as_bytes());
+    for field in std::iter::once(endpoint).chain(route.iter().copied()) {
+        tag.update(&(field.len() as u64).to_be_bytes());
+        tag.update(field.as_bytes());
+    }
+    tag.sign()
+}
+
 impl HostedSourceCore {
+    fn chat_connection_tag(&self, thread: uuid::Uuid, route: &[&str]) -> ring::hmac::Tag {
+        chat_connection_tag(self.api_key.as_bytes(), thread, &self.endpoint, route)
+    }
+
     fn new(
         model: impl Into<String>,
         api_key: impl Into<String>,

@@ -51,7 +51,10 @@ where
 {
     // Pinned host wrappers supply their own known arguments and literal goals.
     // In particular, a goal of "--help" is model data there.
-    if host.pinned_session.is_none() && contains_help_before_terminator(arguments) {
+    if host.pinned_session.is_none()
+        && host.retained_chat.is_none()
+        && contains_help_before_terminator(arguments)
+    {
         write_task_help(output)?;
         return Ok(0);
     }
@@ -97,23 +100,41 @@ where
                 "Full Access host execution is currently available only on Linux; no task was started",
             );
         }
-        match confirm_full_access_for_task() {
-            Ok(true) => true,
-            Ok(false) => {
-                return usage_error(
-                    error,
-                    Some("task"),
-                    "Full Access was not confirmed; no task was started",
-                );
+        if host.pinned_session.is_some() {
+            if !host.frontend_full_access_confirmed
+                || host.workspace_reads_only
+                || host.auto_workspace_build
+                || host.workspace_build_prompt.is_some()
+                || !matches!(
+                    resolved.arguments.provider,
+                    Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
+                )
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Full Access requires a trusted confirmation for the pinned local turn",
+                ));
             }
-            Err(cause) => {
-                return usage_error(
+            true
+        } else {
+            match confirm_full_access_for_task() {
+                Ok(true) => true,
+                Ok(false) => {
+                    return usage_error(
+                        error,
+                        Some("task"),
+                        "Full Access was not confirmed; no task was started",
+                    );
+                }
+                Err(cause) => {
+                    return usage_error(
                     error,
                     Some("task"),
                     &format!(
                         "Full Access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
                     ),
                 );
+                }
             }
         }
     } else {
@@ -129,6 +150,19 @@ where
             Err(cause) => return report_task_option_error(cause, error),
         },
     };
+    #[cfg(feature = "tui")]
+    if let Some(think) = host.reasoning {
+        let source = model_source
+            .as_mut()
+            .and_then(ModelDecisionSource::ollama_source_mut);
+        let source = source.ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "reasoning requires the built-in local Ollama route",
+            )
+        })?;
+        source.select_thinking(think)?;
+    }
     let bounded_fallback_enabled = !verified
         && model_source.is_some()
         && resolved.automatic_resolution.is_some()
@@ -141,6 +175,7 @@ where
     // cancellable decision wait. Pinned hosts own their cancellation bindings.
     let local_interrupt_enabled = host.use_config
         && host.pinned_session.is_none()
+        && host.retained_chat.is_none()
         && !host.workspace_reads_only
         && resolved.arguments.no_config
         // Redirected streams can block on script-controlled pipes.
@@ -257,31 +292,71 @@ where
         }
     }
 
-    let prepared_task_session = match (early_task_session, host.pinned_session) {
-        (Some(prepared), None) => Ok(prepared),
-        (None, Some(session)) if workspace.is_none() && resume.is_none() => match goal {
-            Some(goal) => prepare_new_task_session(session, goal),
-            None => return usage_error(error, Some("task"), "local read needs a goal"),
-        },
-        (None, None) => prepare_task_session(
+    let mut owned_session;
+    let mut pending_chat_context = None;
+    let retained = host.retained_chat;
+    let (session, task_id, turn_id, goal, history_start) = if let Some(retained) = retained {
+        let super::RetainedChat {
+            chat,
+            route,
+            cancelled,
+            report,
+            on_admission,
+        } = retained;
+        if early_task_session.is_some()
+            || host.pinned_session.is_some()
+            || workspace.is_some()
+            || resume.is_some()
+        {
+            return usage_error(error, Some("task"), "conflicting chat workspace");
+        }
+        let Some(goal) = goal else {
+            return usage_error(error, Some("task"), "chat needs a goal");
+        };
+        let source = model_source
+            .as_mut()
+            .ok_or_else(|| io::Error::other("retained chat requires a model connection"))?;
+        chat.verify_connection(source)?;
+        let context = super::super::chat_context::prepare(chat.session(), route, &goal)?;
+        pending_chat_context = Some(super::PendingChatContext {
+            context,
+            path: chat.compaction_path(),
+            cancelled,
+            report,
+        });
+        let (task_id, turn_id) = chat.begin_submission(&goal)?;
+        if let Some(source) = model_source.as_ref() {
+            on_admission(chat, source);
+        }
+        (chat.session_mut(), task_id, turn_id, goal, None)
+    } else {
+        let prepared = match (early_task_session, host.pinned_session) {
+            (Some(prepared), None) => Ok(prepared),
+            (None, Some(session)) if workspace.is_none() && resume.is_none() => match goal {
+                Some(goal) => prepare_new_task_session(session, goal),
+                None => return usage_error(error, Some("task"), "local read needs a goal"),
+            },
+            (None, None) => prepare_task_session(
+                goal,
+                workspace.as_deref(),
+                resume.as_deref(),
+                task_history_after.as_deref(),
+            ),
+            _ => return usage_error(error, Some("task"), "conflicting task workspace"),
+        };
+        let PreparedTaskSession {
+            session,
+            task_id,
+            turn_id,
             goal,
-            workspace.as_deref(),
-            resume.as_deref(),
-            task_history_after.as_deref(),
-        ),
-        _ => return usage_error(error, Some("task"), "conflicting task workspace"),
+            history_start,
+        } = match prepared {
+            Ok(prepared) => prepared,
+            Err(cause) => return report_task_session_setup_error(cause, cursor_errors_json, error),
+        };
+        owned_session = session;
+        (&mut owned_session, task_id, turn_id, goal, history_start)
     };
-    let prepared_task_session = match prepared_task_session {
-        Ok(prepared) => prepared,
-        Err(cause) => return report_task_session_setup_error(cause, cursor_errors_json, error),
-    };
-    let PreparedTaskSession {
-        mut session,
-        task_id,
-        turn_id,
-        goal,
-        history_start,
-    } = prepared_task_session;
     #[cfg(target_os = "linux")]
     if let (Some(configuration), Some(settings_path)) = (
         offline_process_configuration.as_ref(),
@@ -304,7 +379,7 @@ where
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
         bind(Arc::clone(flag))?;
     }
-    let _task_cancellation_signal = if full_access_confirmed
+    let _task_cancellation_signal = if (full_access_confirmed && host.bind_cancellation.is_none())
         || offline_process_configuration.is_some()
         || bounded_fallback_enabled
         || local_interrupt_enabled
@@ -434,6 +509,11 @@ where
         TaskCancellationSignal::register(cancellation)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
+    let mut workspace_build_prompt = host.workspace_build_prompt;
+    let has_workspace_build_prompt = workspace_build_prompt.is_some();
+    let mut workspace_build_approval = |task_id, turn_id, action: &WorkspaceAction| {
+        workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
+    };
     let mut permission_gate = match offline_process_configuration.as_ref() {
         Some(configuration) => ActionPermissionGate::with_offline_policy(
             permission_mode,
@@ -444,7 +524,15 @@ where
         None => ActionPermissionGate::new(permission_mode, false, None),
     };
     if host.workspace_reads_only {
-        permission_gate = permission_gate.with_workspace_reads_only();
+        permission_gate = if host.auto_workspace_build {
+            permission_gate.with_auto_workspace_build(
+                has_workspace_build_prompt.then_some(&mut workspace_build_approval),
+            )
+        } else if has_workspace_build_prompt {
+            permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
+        } else {
+            permission_gate.with_workspace_reads_only()
+        };
     }
     let mut writers = TaskOutput::new(output, error, json);
     writeln!(
@@ -466,13 +554,14 @@ where
         actions_taken,
         usage_delivery_error,
     } = run_task_turns(
-        &mut session,
+        session,
         reader,
         &mut writers,
         &mut permission_gate,
         TaskTurnOptions {
             task_id,
             goal: &goal,
+            pending_chat_context,
             max_actions,
             verified,
             verify_files: &verify_files,
@@ -504,7 +593,7 @@ where
 
     let task_state = write_task_report(
         writers.human(),
-        &session,
+        session,
         task_id,
         turn_id,
         TaskReport {

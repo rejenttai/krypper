@@ -50,6 +50,46 @@ fn map_anthropic_assembly_error(error: super::streaming::AnthropicAssemblyError)
 }
 
 impl AnthropicDecisionSource {
+    pub(super) fn chat_workspace_selector(&self) -> &str {
+        self.workspace_id
+            .as_ref()
+            .map_or("", |workspace| workspace.0.as_str())
+    }
+
+    pub(super) fn prepare_metadata_request(
+        &self,
+        prompt: &str,
+        kind: crate::brain::thread_title::MetadataKind,
+    ) -> Result<crate::brain::PreparedTitleRequest, ModelError> {
+        use crate::brain::thread_title::{parse, request, Protocol};
+
+        let body = request(Protocol::Anthropic, &self.core.model, prompt, kind)?;
+        let agent = self.core.agent.clone();
+        let endpoint = self.core.endpoint.clone();
+        let api_key = self.core.api_key.clone();
+        let headers = self
+            .workspace_headers()
+            .into_iter()
+            .map(|(name, value)| (name, value.to_owned()))
+            .collect::<Vec<_>>();
+        Ok(Box::new(move || {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (*name, value.as_str()))
+                .collect::<Vec<_>>();
+            let response = post_hosted_with_headers(
+                &agent,
+                ModelProvider::Anthropic,
+                &endpoint,
+                &api_key,
+                Some(ANTHROPIC_API_VERSION),
+                &headers,
+                &body,
+            )?;
+            parse(Protocol::Anthropic, &response, kind)
+        }))
+    }
+
     pub(crate) fn new(model: impl Into<String>, api_key: String, action_budget: usize) -> Self {
         let endpoint = match provider_descriptor(ModelProvider::Anthropic).endpoint {
             ProviderEndpoint::Fixed(url) => url,

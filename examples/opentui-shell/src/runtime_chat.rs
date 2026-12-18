@@ -12,16 +12,18 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_session_streaming_message_events, session_model_default, LocalReadCancellation,
-    LocalReadWorkspace, TuiMessageTurn,
+    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
+    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
+use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
-use std::rc::Rc;
-use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -35,6 +37,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
 pub(crate) struct Host {
     workspace: LocalReadWorkspace,
     route: Option<SessionModelRoute>,
+    follow_ups: SessionFollowUpQueue,
 }
 
 impl Host {
@@ -46,6 +49,7 @@ impl Host {
         Ok(Self {
             workspace: LocalReadWorkspace::capture(workspace)?,
             route,
+            follow_ups: SessionFollowUpQueue::default(),
         })
     }
 }
@@ -53,9 +57,17 @@ impl Host {
 enum Update {
     Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
+    Approval {
+        task_id: String,
+        turn_id: String,
+        preview: String,
+        expires_at: Instant,
+        response: SyncSender<bool>,
+    },
 }
 
 struct Running {
+    route: SessionModelRoute,
     rx: Receiver<Update>,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
@@ -233,12 +245,68 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
     }
 }
 
+// Decline if the entire effect cannot be presented. Do not truncate the
+// path or content and ask the user to approve an unseen change.
+fn workspace_approval_preview(action: &rejentt::agent_loop::WorkspaceAction) -> Option<String> {
+    use rejentt::agent_loop::WorkspaceAction;
+    let preview = match action {
+        WorkspaceAction::CreateDirectory { path } => format!("Make directory {:?}", path),
+        WorkspaceAction::CreateFile { path, contents } => {
+            format!("Create {:?} = {:?}", path, contents)
+        }
+        WorkspaceAction::ReplaceText {
+            path,
+            match_text,
+            replacement_text,
+        } => {
+            format!(
+                "Edit {:?}: {:?} -> {:?}",
+                path, match_text, replacement_text
+            )
+        }
+        WorkspaceAction::ApplyPatch { path, patch } => format!("Patch {:?}: {:?}", path, patch),
+        _ => return None,
+    };
+    // Escape Unicode and control characters so terminal width and the
+    // material contents of an approval never depend on terminal rendering.
+    let mut visible = String::new();
+    for c in preview.chars() {
+        if c.is_ascii() && !c.is_control() {
+            visible.push(c);
+        } else {
+            visible.extend(c.escape_unicode());
+        }
+        if visible.len() > 100 {
+            return None;
+        }
+    }
+    Some(visible)
+}
+
+enum ReasoningReply {
+    Options(io::Result<Vec<TuiReasoning>>),
+    Selected(io::Result<(TuiReasoningState, TuiReasoning)>),
+}
+
+struct ReasoningPending {
+    route: SessionModelRoute,
+    rx: Receiver<ReasoningReply>,
+    timer: TimerId,
+}
+
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
     menu: ProviderMenu,
     slash: SlashMenu,
     follow_up: FollowUpBehavior,
+    mode: TuiWorkModeState,
+    reasoning: TuiReasoningState,
+    shown_reasoning: Option<TuiReasoning>,
+    reasoning_pending: Option<ReasoningPending>,
+    weak_self: Weak<RefCell<Self>>,
+    approval: Option<(Instant, SyncSender<bool>)>,
+    full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
     title: TitleStatus,
@@ -248,7 +316,8 @@ pub(crate) struct Chat {
 
 impl Chat {
     pub(crate) fn install(app: &App, shell: Shell, host: Host) -> Rc<RefCell<Self>> {
-        let menu = ProviderMenu::mount(app, &shell);
+        let mut menu = ProviderMenu::mount(app, &shell);
+        menu.set_active_model(host.route.clone());
         let slash = SlashMenu::mount(app, &shell);
         let draft = shell.draft.clone();
         let state = Rc::new(RefCell::new(Self {
@@ -257,13 +326,29 @@ impl Chat {
             menu,
             slash,
             follow_up: FollowUpBehavior::default(),
+            mode: TuiWorkModeState::new(),
+            reasoning: TuiReasoningState::default(),
+            shown_reasoning: None,
+            reasoning_pending: None,
+            weak_self: Weak::new(),
+            approval: None,
+            full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
             title: TitleStatus::new(app),
             invocations: 0,
             last_unstarted_prompt: None,
         }));
-        state.borrow().idle_footer();
+        {
+            let mut chat = state.borrow_mut();
+            chat.weak_self = Rc::downgrade(&state);
+            let mode = chat.mode.selected();
+            chat.menu.set_mode(mode);
+            let permission = chat.mode.build_approval();
+            chat.menu.set_build_permission(permission);
+            chat.refresh_full_access_availability();
+            chat.refresh_access_display();
+        }
         let weak = Rc::downgrade(&state);
         state.borrow().menu.on_activate(move |app| {
             if let Some(state) = weak.upgrade() {
@@ -327,8 +412,9 @@ impl Chat {
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.cancel(cx.app());
-                    cx.app().quit();
+                    if !chat.menu.clear_filter_or_input(cx.app()) {
+                        chat.back_or_close_menu(cx.app());
+                    }
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -340,6 +426,14 @@ impl Chat {
                     cx.prevent_default();
                     cx.stop_propagation();
                     chat.menu.move_selection(cx.app(), key.matches("down"));
+                } else if let Some(action) = ["pageup", "pagedown", "home", "end"]
+                    .into_iter()
+                    .find(|action| key.matches(*action))
+                {
+                    if chat.menu.navigate_list(cx.app(), action) {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                    }
                 } else if (key.matches("left") || key.matches("right"))
                     && chat.menu.cycle_choice(cx.app(), key.matches("right"))
                 {
@@ -375,9 +469,7 @@ impl Chat {
                 if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    let mut chat = keys.borrow_mut();
-                    chat.slash.close(cx.app());
-                    chat.cancel(cx.app());
+                    keys.borrow_mut().slash.close(cx.app());
                     return;
                 }
                 if key.matches("tab") {
@@ -408,6 +500,17 @@ impl Chat {
                 cx.prevent_default();
                 cx.stop_propagation();
                 Self::submit(&keys, cx.app());
+            } else if key.matches("tab")
+                && keys.borrow().running.is_some()
+                && keys.borrow().shell.draft.is_focused()
+            {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().queue_draft(cx.app());
+            } else if key.matches("alt+up") && keys.borrow().host.follow_ups.can_recover() {
+                cx.prevent_default();
+                cx.stop_propagation();
+                keys.borrow_mut().recover_follow_up(cx.app());
             } else if key.matches("ctrl+c") {
                 cx.prevent_default();
                 cx.stop_propagation();
@@ -415,7 +518,9 @@ impl Chat {
                 chat.cancel(cx.app());
                 chat.title.set(cx.app(), TitleMode::Idle);
                 cx.app().quit();
-            } else if key.matches("esc") && keys.borrow().running.is_some() {
+            } else if key.matches("esc")
+                && (keys.borrow().running.is_some() || keys.borrow().host.follow_ups.can_recover())
+            {
                 cx.prevent_default();
                 cx.stop_propagation();
                 keys.borrow_mut().cancel(cx.app());
@@ -424,8 +529,8 @@ impl Chat {
         state
     }
 
-    pub(crate) fn resize_menu(&self, cols: u16, rows: u16) {
-        self.menu.resize(cols, rows);
+    pub(crate) fn resize_menu(&self, app: &App, cols: u16, rows: u16) {
+        self.menu.resize_with_app(app, cols, rows);
     }
 
     fn activate_menu(&mut self, app: &App) {
@@ -434,12 +539,79 @@ impl Chat {
             MenuAction::Close => self.close_menu(app),
             MenuAction::Select(route) => {
                 if self.running.is_none() {
+                    if self.host.route.as_ref() != Some(&route) {
+                        self.full_access_session.revoke();
+                        if self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+                            let _ = self
+                                .mode
+                                .select_build_approval(TuiWorkspacePermission::Ask, true);
+                            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+                        }
+                        self.reasoning.clear();
+                        self.shown_reasoning = None;
+                    }
+                    self.menu.set_active_model(Some(route.clone()));
                     self.host.route = Some(route);
+                    self.refresh_full_access_availability();
                     self.shell.set_tokens(None);
                     self.notice(app, "");
                     self.close_menu(app);
-                    self.idle_footer();
+                    self.refresh_access_display();
                 }
+            }
+            MenuAction::SetMode(mode) => {
+                if self.running.is_none() {
+                    if let Ok(selected) = self.mode.select(mode, true) {
+                        self.menu.set_mode(selected);
+                        self.close_menu(app);
+                        self.refresh_access_display();
+                    }
+                }
+            }
+            MenuAction::SetWorkspacePermission(permission) => {
+                if self.running.is_some()
+                    || (permission == TuiWorkspacePermission::FullAccess
+                        && !self.full_access_available())
+                {
+                    return;
+                }
+                let previous = self.mode.build_approval();
+                if self.mode.select_build_approval(permission, true).is_err() {
+                    return;
+                }
+                if permission == TuiWorkspacePermission::FullAccess {
+                    let granted = self.host.route.as_ref().is_some_and(|route| {
+                        self.full_access_session
+                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .is_ok()
+                    });
+                    if !granted {
+                        let _ = self.mode.select_build_approval(previous, true);
+                        self.notice(app, "Full Access could not be granted for this session");
+                        return;
+                    }
+                } else {
+                    self.full_access_session.revoke();
+                }
+                self.menu.set_build_permission(permission);
+                self.close_menu(app);
+                self.refresh_access_display();
+            }
+            MenuAction::OpenReasoning => {
+                self.request_reasoning(app, None);
+            }
+            MenuAction::SetReasoning(choice) => {
+                self.request_reasoning(app, Some(choice));
+            }
+            MenuAction::ApproveBuild(allowed) => {
+                if let Some((deadline, response)) = self.approval.take() {
+                    let active = self
+                        .running
+                        .as_ref()
+                        .is_some_and(|run| !run.cancellation.requested());
+                    let _ = response.try_send(allowed && active && Instant::now() < deadline);
+                }
+                self.close_menu(app);
             }
             MenuAction::SetFollowUp(behavior) => {
                 self.follow_up = behavior;
@@ -457,22 +629,56 @@ impl Chat {
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
+        if let Some((_, response)) = self.approval.take() {
+            let _ = response.try_send(false);
+        }
+    }
+
+    fn full_access_available(&self) -> bool {
+        self.host
+            .route
+            .as_ref()
+            .is_some_and(tui_full_access_supported)
+    }
+
+    fn refresh_full_access_availability(&mut self) {
+        let available = self.full_access_available();
+        self.menu.set_full_access_available(available);
+        if !available && self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+            let _ = self
+                .mode
+                .select_build_approval(TuiWorkspacePermission::Ask, true);
+            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+        }
+    }
+
+    fn refresh_access_display(&self) {
+        let mode = self.mode.selected();
+        let permission = self.mode.snapshot().effective_permission();
+        self.shell
+            .set_work_mode(Some(mode.label()), Some(permission));
+        self.idle_footer();
     }
 
     fn idle_footer(&self) {
-        let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · ".to_owned(),
-            |route| {
-                format!(
-                    "{} · {} · Ask / read-only · ",
-                    safe_text(&route.provider),
-                    safe_text(&route.model),
-                )
-            },
-        );
+        let mut model = Vec::new();
+        let hint = if let Some(route) = &self.host.route {
+            model.push(Span::raw(safe_text(&route.model)));
+            if let Some(reasoning) = self.shown_reasoning {
+                model.push(Span::raw(" · "));
+                model.push(Span::styled(
+                    reasoning.label(),
+                    Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
+                ));
+            }
+            ""
+        } else {
+            "Manual model required · "
+        };
+        self.shell.set_footer_model(model);
         self.shell
             .footer
-            .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
+            .set_text(crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands"));
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -486,7 +692,187 @@ impl Chat {
         self.shell.resize(app.size().0, app.size().1);
     }
 
+    fn request_reasoning(&mut self, app: &App, choice: Option<TuiReasoning>) -> bool {
+        if self.running.is_some() || self.reasoning_pending.is_some() {
+            self.notice(app, "Reasoning is busy");
+            return false;
+        }
+        let Some(route) = self.host.route.clone() else {
+            self.menu
+                .reasoning_information(app, "Select a model first.");
+            return true;
+        };
+
+        let (tx, rx) = mpsc::sync_channel(1);
+        let worker_route = route.clone();
+        let mut reasoning = self.reasoning.clone();
+        if thread::Builder::new()
+            .name("opentui-reasoning".into())
+            .spawn(move || {
+                let reply = match choice {
+                    None => ReasoningReply::Options(tui_reasoning_options(&worker_route)),
+                    Some(choice) => {
+                        let selected = reasoning
+                            .select(&worker_route, choice)
+                            .map(|confirmed| (reasoning, confirmed));
+                        ReasoningReply::Selected(selected)
+                    }
+                };
+                let _ = tx.try_send(reply);
+            })
+            .is_err()
+        {
+            self.menu
+                .reasoning_information(app, "Could not check reasoning options.");
+            return true;
+        }
+
+        self.menu
+            .open_reasoning_wait(app, "Checking model options…");
+        let weak = self.weak_self.clone();
+        let timer = app.set_interval(TICK, move |cx| {
+            if let Some(chat) = weak.upgrade() {
+                chat.borrow_mut().drain_reasoning(cx.app());
+            }
+        });
+        self.reasoning_pending = Some(ReasoningPending { route, rx, timer });
+        true
+    }
+
+    fn drain_reasoning(&mut self, app: &App) {
+        let Some(pending) = &self.reasoning_pending else {
+            return;
+        };
+        let reply = match pending.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        let Some(pending) = self.reasoning_pending.take() else {
+            return;
+        };
+        app.cancel_timer(pending.timer);
+        if !self.menu.waiting_for_reasoning()
+            || self.running.is_some()
+            || self.host.route.as_ref() != Some(&pending.route)
+        {
+            return;
+        }
+        match reply {
+            Some(ReasoningReply::Options(Ok(options))) => {
+                let selected = self.reasoning.selected(&pending.route);
+                if !options.contains(&selected)
+                    || !options
+                        .iter()
+                        .any(|choice| *choice != TuiReasoning::Default)
+                {
+                    self.reasoning.clear();
+                    self.shown_reasoning = None;
+                    self.idle_footer();
+                }
+                self.menu
+                    .show_reasoning(app, options, self.reasoning.selected(&pending.route));
+            }
+            Some(ReasoningReply::Selected(Ok((reasoning, confirmed)))) => {
+                self.reasoning = reasoning;
+                self.shown_reasoning = Some(confirmed);
+                self.idle_footer();
+                self.close_menu(app);
+            }
+            _ => self
+                .menu
+                .reasoning_information(app, "Could not verify reasoning for this model."),
+        }
+    }
+
+    fn refresh_follow_up(&self, app: &App) {
+        let recoverable = self.host.follow_ups.can_recover();
+        let label = self
+            .host
+            .follow_ups
+            .preview()
+            .map_or_else(String::new, |(text, status)| {
+                let preview: String = text.chars().take(80).collect();
+                let preview = preview.replace(['\n', '\t'], " ");
+                let hint = if recoverable {
+                    " · Alt+Up to edit"
+                } else {
+                    ""
+                };
+                format!("↳ {status}: {preview}{hint}")
+            });
+        self.shell.follow_up.set_text(label);
+        self.shell.resize(app.size().0, app.size().1);
+    }
+
+    fn queue_draft(&mut self, app: &App) {
+        let Some(owner) = self.running.as_ref() else {
+            return;
+        };
+        if owner.cancellation.requested() || self.invocations >= MAX_INVOCATIONS {
+            self.notice(app, "Follow-up unavailable · draft retained");
+            return;
+        }
+        let text = self.shell.draft.text();
+        if self.host.follow_ups.enqueue(&owner.route, &text).is_err() {
+            self.notice(app, "Could not queue request · draft retained");
+            return;
+        }
+        self.shell.draft.set_text("");
+        self.refresh_follow_up(app);
+    }
+
+    fn recover_follow_up(&mut self, app: &App) {
+        if !self.shell.draft.text().is_empty() {
+            self.notice(app, "Clear or submit current draft before editing queue");
+            return;
+        }
+        if let Some((text, uncertain)) = self.host.follow_ups.recover_for_edit() {
+            self.shell.draft.set_text(&text);
+            self.shell.draft.focus();
+            self.refresh_follow_up(app);
+            self.notice(
+                app,
+                if uncertain {
+                    "Draft restored · check prior task before resending"
+                } else {
+                    "Queued request restored to draft"
+                },
+            );
+        }
+    }
+
+    fn dispatch_follow_up(state: &Rc<RefCell<Self>>, app: &App) {
+        let text = {
+            let mut chat = state.borrow_mut();
+            if chat.running.is_some() || !chat.host.follow_ups.is_ready() {
+                return;
+            }
+            let route = chat.host.route.clone();
+            let text = chat.host.follow_ups.begin_dispatch(route.as_ref());
+            chat.refresh_follow_up(app);
+            text
+        };
+        let Some(text) = text else {
+            return;
+        };
+        if !Self::start(state, app, text, false) {
+            let mut chat = state.borrow_mut();
+            chat.host
+                .follow_ups
+                .end_unacknowledged(LaunchOutcome::RejectedBeforeAdmission);
+            chat.refresh_follow_up(app);
+        }
+    }
+
     fn open_command(&mut self, app: &App, command: Command) {
+        if command == Command::Reasoning {
+            if self.request_reasoning(app, None) {
+                self.slash.close(app);
+                self.shell.draft.set_text("");
+            }
+            return;
+        }
         if self.menu.open_command(
             app,
             command,
@@ -511,40 +897,100 @@ impl Chat {
             chat.open_command(app, command);
             return;
         }
-        // A literal or unmatched slash token is ordinary input. Do not leave
-        // the completion overlay visible after committing the draft.
         chat.slash.close(app);
         if chat.running.is_some() {
-            // Do not silently submit a second independent invocation or
-            // represent it as steering. Keep the user's pending draft intact.
-            chat.notice(app, "Task active · draft retained · Esc to interrupt");
+            chat.queue_draft(app);
             return;
+        }
+        drop(chat);
+        Self::start(state, app, goal, true);
+    }
+
+    fn start(state: &Rc<RefCell<Self>>, app: &App, goal: String, clear_draft: bool) -> bool {
+        let mut chat = state.borrow_mut();
+        if chat.running.is_some() {
+            return false;
         }
         if chat.invocations >= MAX_INVOCATIONS {
             chat.notice(app, "Pilot history limit · restart to continue");
-            return;
+            return false;
         }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();
-            return;
+            return false;
         };
-        if goal.len() > 4096 || safe_text(&goal) != goal {
+        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
             chat.notice(app, "Enter a nonempty, bounded message");
-            return;
+            return false;
         }
         let workspace = chat.host.workspace.clone();
+        let access = chat.mode.snapshot();
+        let confirmation = if access.effective_permission() == TuiWorkspacePermission::FullAccess {
+            let Ok(proof) = chat
+                .full_access_session
+                .prepare_turn(&workspace, &route, &goal, access)
+            else {
+                chat.notice(
+                    app,
+                    "Select Full in Permissions for this session · draft retained",
+                );
+                return false;
+            };
+            Some(proof)
+        } else {
+            None
+        };
+        let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
         let worker_control = cancellation.clone();
         let worker_goal = goal.clone();
+        let worker_route = route.clone();
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let result = run_tui_session_streaming_message_events(
+                let approve: &mut rejentt::cli::TuiBuildApproval<'_> =
+                    &mut |task_id, turn_id, action| {
+                        let Some(preview) = workspace_approval_preview(action) else {
+                            return Ok(false);
+                        };
+                        if worker_control.requested() {
+                            return Ok(false);
+                        }
+                        let (response, reply) = mpsc::sync_channel(1);
+                        let expires_at = Instant::now() + Duration::from_secs(60);
+                        tx.send(Update::Approval {
+                            task_id: task_id.to_string(),
+                            turn_id: turn_id.to_string(),
+                            preview,
+                            expires_at,
+                            response,
+                        })
+                        .map_err(|_| ())?;
+                        loop {
+                            if worker_control.requested() || Instant::now() >= expires_at {
+                                return Ok(false);
+                            }
+                            match reply.recv_timeout(TICK) {
+                                Ok(approved) => {
+                                    return Ok(approved
+                                        && !worker_control.requested()
+                                        && Instant::now() < expires_at)
+                                }
+                                Err(RecvTimeoutError::Timeout) => {}
+                                Err(RecvTimeoutError::Disconnected) => return Err(()),
+                            }
+                        }
+                    };
+                let result = run_tui_access_streaming_message_events(
                     &workspace,
-                    &route,
+                    &worker_route,
                     &worker_goal,
+                    access,
+                    reasoning,
                     &worker_control,
+                    Some(approve),
+                    confirmation,
                     &mut |event| {
                         tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
@@ -554,19 +1000,22 @@ impl Chat {
             });
         let Ok(worker) = worker else {
             chat.notice(app, "Could not start task worker");
-            return;
+            return false;
         };
         chat.invocations += 1;
         let time = chat.shell.message_clock.capture(app);
         let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
-        chat.shell.draft.set_text("");
+        if clear_draft {
+            chat.shell.draft.set_text("");
+        }
         chat.title.set(app, TitleMode::Working);
         chat.shell.set_tokens(None);
         chat.shell.status.start_loading(app);
         chat.shell.resize(app.size().0, app.size().1);
         chat.running = Some(Running {
+            route,
             rx,
             cancellation,
             worker,
@@ -585,10 +1034,14 @@ impl Chat {
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
             tick.borrow_mut().drain(cx.app());
+            Self::dispatch_follow_up(&tick, cx.app());
         }));
+        true
     }
 
     fn cancel(&mut self, app: &App) {
+        self.host.follow_ups.hold();
+        self.refresh_follow_up(app);
         if let Some(running) = &self.running {
             if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
@@ -610,6 +1063,13 @@ impl Chat {
     }
 
     fn drain(&mut self, app: &App) {
+        if self
+            .approval
+            .as_ref()
+            .is_some_and(|(deadline, _)| Instant::now() >= *deadline)
+        {
+            self.close_menu(app);
+        }
         for _ in 0..EVENTS_PER_TICK {
             let Some(running) = &mut self.running else {
                 return;
@@ -631,6 +1091,11 @@ impl Chat {
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
                             running.submitted.take();
+                            self.host.follow_ups.acknowledge_start();
+                            let follow_up = self.host.follow_ups.preview();
+                            if follow_up.is_none() {
+                                self.shell.follow_up.set_text("");
+                            }
                             self.shell.set_tokens(None);
                             running.started.get_or_insert(received_at);
                             running.elapsed_success = None;
@@ -732,6 +1197,26 @@ impl Chat {
                         }
                     }
                 }
+                Ok(Update::Approval {
+                    task_id,
+                    turn_id,
+                    preview,
+                    expires_at,
+                    response,
+                }) => {
+                    let valid = running.projection.task.as_ref() == Some(&task_id)
+                        && running.projection.turn.as_ref() == Some(&turn_id)
+                        && !running.cancellation.requested()
+                        && Instant::now() < expires_at
+                        && self.approval.is_none()
+                        && !self.menu.is_open();
+                    if valid && self.menu.open_build_approval(app, &preview) {
+                        self.slash.close(app);
+                        self.approval = Some((expires_at, response));
+                    } else {
+                        let _ = response.try_send(false);
+                    }
+                }
                 Ok(Update::Finished(result)) => {
                     // Keep an already accepted burst on the same native
                     // pacing path instead of jumping immediately to the final
@@ -779,6 +1264,9 @@ impl Chat {
     }
 
     fn finish(&mut self, app: &App, result: Option<io::Result<TuiMessageTurn>>) {
+        if self.approval.is_some() {
+            self.close_menu(app);
+        }
         let Some(running) = self.running.take() else {
             return;
         };
@@ -787,6 +1275,9 @@ impl Chat {
         }
         self.shell.status.stop(app);
         self.shell.resize(app.size().0, app.size().1);
+        let cancelled = running.cancellation.requested();
+        let was_bound = running.cancellation.task_was_bound();
+        let launched_follow_up = self.host.follow_ups.is_launching();
         self.menu.refresh_commands(app, false);
         if self.slash.is_open() {
             self.slash.refresh(app, &self.shell.draft.text(), false);
@@ -806,9 +1297,10 @@ impl Chat {
             && !delivery_incomplete
             && !reported_turn.is_some_and(|turn| turn.final_message.is_some())
             && projection.task.is_none()
-            && !running.cancellation.task_was_bound();
+            && !was_bound;
         let mut label = "Task result unavailable";
         let mut paused = false;
+        let mut verified_reply = false;
         let connection_changed = joined
             && result.as_ref().is_some_and(|result| {
                 result
@@ -843,6 +1335,8 @@ impl Chat {
                         });
                         label = if message.complete(&reply.text).is_ok() {
                             assistant.take();
+                            verified_reply = projection.turn.as_deref()
+                                == Some(reply.turn_id.to_string().as_str());
                             if !delivery_incomplete {
                                 if let Some(elapsed) = running.elapsed_success {
                                     add_worked_line(app, &self.shell.transcript, elapsed);
@@ -872,13 +1366,36 @@ impl Chat {
         if let Some(mut partial) = assistant {
             let _ = partial.interrupt();
         }
+        if launched_follow_up {
+            self.host
+                .follow_ups
+                .end_unacknowledged(if rejected_before_start {
+                    LaunchOutcome::RejectedBeforeAdmission
+                } else {
+                    LaunchOutcome::AdmissionUnknown
+                });
+        } else {
+            self.host
+                .follow_ups
+                .finish_parent(verified_reply && !cancelled && !delivery_incomplete);
+        }
+        self.refresh_follow_up(app);
         if rejected_before_start {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
                 if let Some(time) = running.prompt_time {
                     time.detach();
                 }
-                if self.shell.draft.text().is_empty() {
+                if launched_follow_up {
+                    // The queue owns recovery for this text; do not leave a
+                    // duplicate in history or overwrite the current draft.
+                    running.prompt.detach();
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model"
+                    } else {
+                        "Queued request not started · check model connection"
+                    };
+                } else if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
                     label = if connection_changed {
@@ -923,6 +1440,7 @@ impl Chat {
     // never access the closed native scene after terminal restoration.
     pub(crate) fn shutdown(&mut self) {
         self.timer.take();
+        self.reasoning_pending.take();
         if let Some(running) = self.running.take() {
             running.cancellation.request();
             // This executable owns a read-only host worker, not an external
@@ -1027,12 +1545,13 @@ mod tests {
             Host {
                 workspace: LocalReadWorkspace::capture(&workspace).unwrap(),
                 route: None,
+                follow_ups: SessionFollowUpQueue::default(),
             },
         );
         let resize_chat = chat.clone();
-        app.on_resize(move |_, cols, rows| {
+        app.on_resize(move |cx, cols, rows| {
             shell.resize(cols, rows);
-            resize_chat.borrow().resize_menu(cols, rows);
+            resize_chat.borrow().resize_menu(cx.app(), cols, rows);
         });
         app.render();
         (app, chat)
@@ -1042,6 +1561,11 @@ mod tests {
         let (_, rx) = mpsc::sync_channel(1);
         let cancellation = LocalReadCancellation::default();
         chat.running = Some(Running {
+            route: SessionModelRoute {
+                provider: "ollama".into(),
+                model: "fixture".into(),
+                connection_binding: None,
+            },
             rx,
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
@@ -1114,6 +1638,31 @@ mod tests {
     }
 
     #[test]
+    fn rejected_queued_launch_refunds_last_slot_without_replacing_current_draft() {
+        let (app, chat) = test_chat(24);
+        {
+            let mut chat = chat.borrow_mut();
+            select_audio_only_fixture(&mut chat);
+            let route = chat.host.route.clone().unwrap();
+            chat.host.follow_ups.enqueue(&route, "queued goal").unwrap();
+            chat.host.follow_ups.finish_parent(true);
+            chat.invocations = MAX_INVOCATIONS - 1;
+        }
+        let baseline = chat.borrow().shell.transcript.children().len();
+        app.type_text("newer draft");
+        Chat::dispatch_follow_up(&chat, &app);
+        assert_eq!(chat.borrow().invocations, MAX_INVOCATIONS);
+        drain_until_idle(&app, &chat);
+
+        let chat = chat.borrow();
+        assert_eq!(chat.invocations, MAX_INVOCATIONS - 1);
+        assert_eq!(chat.shell.draft.text(), "newer draft");
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        assert!(chat.host.follow_ups.can_recover());
+        assert_eq!(chat.host.follow_ups.preview().unwrap().0, "queued goal");
+    }
+
+    #[test]
     fn failed_event_delivery_or_missing_worker_result_keeps_the_slot_charged() {
         let (app, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
@@ -1177,20 +1726,41 @@ mod tests {
     }
 
     #[test]
-    fn modal_ctrl_c_and_first_busy_slash_escape_signal_cancellation() {
+    fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
         app.type_text("/");
         app.render();
         assert!(chat.borrow().slash.is_visible(&app));
         app.press("esc");
-        assert!(cancellation.requested());
+        assert!(!cancellation.requested());
         assert!(!chat.borrow().slash.is_open());
-        chat.borrow_mut().finish(&app, None);
-        let cancel_on_quit = idle_worker(&app, &mut chat.borrow_mut());
+        assert_eq!(chat.borrow().shell.draft.text(), "/");
+        app.press("esc");
+        assert!(cancellation.requested());
+    }
+
+    #[test]
+    fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
+        let (app, chat) = test_chat(24);
+        let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("retained draft");
         app.press("ctrl+p");
+        app.type_text("xxxx");
+        app.render();
+        assert!(app.text().contains("xxxx"));
         app.press("ctrl+c");
-        assert!(cancel_on_quit.requested());
+        app.render();
+        assert!(chat.borrow().menu.is_open());
+        assert!(!app.text().contains("xxxx"));
+        assert!(!cancellation.requested());
+        app.press("ctrl+c");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+        assert_eq!(chat.borrow().shell.draft.text(), "retained draft");
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(cancellation.requested());
     }
 
     #[test]
@@ -1596,6 +2166,54 @@ mod tests {
     }
 
     #[test]
+    fn route_footer_reflects_permission_changes_without_replacing_reasoning() {
+        use rejentt::cli::{TuiWorkMode, TuiWorkspacePermission};
+        let (app, chat) = test_chat(24);
+        let mut chat = chat.borrow_mut();
+        chat.host.route = Some(SessionModelRoute {
+            provider: "ollama".into(),
+            model: "qwen3:0.6b".into(),
+            connection_binding: None,
+        });
+        chat.shell
+            .set_work_mode(Some("Build"), Some(TuiWorkspacePermission::Ask));
+        chat.shown_reasoning = Some(TuiReasoning::Thinking);
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
+            chat.mode.select_build_approval(choice, true).unwrap();
+            chat.refresh_access_display();
+            assert_eq!(chat.shell.footer.text(), "Ctrl+P commands");
+            assert!(app
+                .render()
+                .text()
+                .contains(&format!("{} • Build", choice.label())));
+            let frame = app.render();
+            assert!(!frame.text().contains("Build · Thinking"));
+            assert!(frame.text().contains("qwen3:0.6b · Thinking"));
+            assert!(!frame.text().contains("ollama · qwen3:0.6b"));
+            let model = chat.shell.model_footer.rect();
+            let row = frame.row(model.screen_y as u32);
+            let thinking = row.find("Thinking").unwrap();
+            let thinking = row[..thinking].chars().count() as u32;
+            let cell = frame.cell(thinking, model.screen_y as u32).unwrap();
+            assert_eq!(cell.fg, Color::hex(0xffffff));
+            assert!(cell.attributes.contains(Attributes::BOLD));
+            let shell = chat.shell.composer.rect();
+            assert_eq!(
+                model.screen_x + f64::from(model.width),
+                shell.screen_x + f64::from(shell.width)
+            );
+        }
+        chat.mode.select(TuiWorkMode::Plan, true).unwrap();
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Read • Plan"));
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Auto • Build"));
+        assert!(!chat.shell.footer.text().contains("Read-only"));
+    }
+
+    #[test]
     fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
         let (app, chat) = test_chat(24);
         let chat = chat.borrow();
@@ -1812,39 +2430,57 @@ mod tests {
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn submitting_while_streaming_keeps_the_draft_without_starting_a_follow_up() {
+    fn queued_draft_is_visible_and_recovery_preserves_newer_draft() {
         let app = opentui::testing::TestApp::new(80, 24);
         let path = std::env::current_dir().unwrap();
         let shell = Shell::mount(&app, &path, None);
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+            connection_binding: None,
+        };
         let host = Host {
             workspace: LocalReadWorkspace::capture(&path).unwrap(),
-            route: None,
+            route: Some(route.clone()),
+            follow_ups: SessionFollowUpQueue::default(),
         };
         let chat = Chat::install(&app, shell, host);
         let (_send, rx) = mpsc::channel();
-        chat.borrow_mut().running = Some(Running {
+        let mut state = chat.borrow_mut();
+        state.running = Some(Running {
+            route,
             rx,
             cancellation: LocalReadCancellation::default(),
             worker: thread::spawn(|| {}),
-            prompt: crate::RejenttDark::submitted_prompt(&app, "", None),
+            prompt: View::new(&app),
             prompt_time: None,
             started: None,
             elapsed_success: None,
-            pending_finish: None,
             submitted: None,
             projection: Projection::default(),
+            pending_finish: None,
             assistant: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
         });
-        chat.borrow().shell.draft.set_text("งานถัดไป");
-        Chat::submit(&chat, &app);
-        let state = chat.borrow();
-        assert_eq!(state.shell.draft.text(), "งานถัดไป");
-        assert!(app.render().text().contains("draft retained"));
-        assert!(state.running.is_some());
-        assert_eq!(state.invocations, 0);
+        state.shell.draft.set_text("queued draft");
+        state.queue_draft(&app);
+        assert_eq!(state.shell.draft.text(), "");
+        assert!(state
+            .shell
+            .follow_up
+            .text()
+            .contains("Queued next request: queued draft"));
+        state.shell.draft.set_text("newer draft");
+        state.cancel(&app);
+        state.recover_follow_up(&app);
+        assert_eq!(state.shell.draft.text(), "newer draft");
+        assert!(state.shell.follow_up.text().contains("Held request"));
+        state.shell.draft.set_text("");
+        state.recover_follow_up(&app);
+        assert_eq!(state.shell.draft.text(), "queued draft");
+        assert_eq!(state.shell.follow_up.text(), "");
     }
 
     #[test]
