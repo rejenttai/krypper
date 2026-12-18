@@ -97,6 +97,16 @@ def check_members(listing):
             raise ValueError(f"unexpected FFmpeg member: {name}")
 
 
+def prepare_shell(host):
+    if host != "Windows":
+        return "bash"
+    # On hosted Windows, PATH can resolve bash.exe to the WSL launcher.
+    git_bash = Path(os.environ["ProgramFiles"], "Git", "bin", "bash.exe")
+    if not git_bash.is_file():
+        raise FileNotFoundError("Git for Windows Bash is required to prepare Zig dependencies")
+    return git_bash
+
+
 def main():
     host = platform.system()
     arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
@@ -122,7 +132,7 @@ def main():
         # allow more bounded resume attempts on slow Windows-hosted runners.
         download(
             f"https://ziglang.org/download/{ZIG_VERSION}/{zig_file}",
-            zig_tar, zig_sha, attempts=6 if host == "Windows" else 3,
+            zig_tar, zig_sha, attempts={"Windows": 6, "Linux": 5}.get(host, 3),
         )
         if host == "Windows":
             with zipfile.ZipFile(zig_tar) as package:
@@ -133,7 +143,7 @@ def main():
         zig = work / f"zig-{zig_host}-{ZIG_VERSION}" / ("zig.exe" if host == "Windows" else "zig")
         if run([zig, "version"], capture=True).strip() != ZIG_VERSION:
             raise ValueError("wrong Zig executable version")
-        run(["bash", "scripts/prepare-zig-deps.sh"], cwd=native)
+        run([prepare_shell(host), "scripts/prepare-zig-deps.sh"], cwd=native)
         # Separate fresh caches, target and output for each runner.
         os.environ["ZIG_GLOBAL_CACHE_DIR"] = str(work / "zig-cache")
         sdk = []

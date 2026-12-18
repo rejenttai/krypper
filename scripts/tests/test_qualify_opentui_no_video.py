@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -29,6 +30,18 @@ class NativeQualificationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 Q.verify(archive, digest)
 
+
+    def test_windows_uses_git_bash_not_path(self):
+        with tempfile.TemporaryDirectory() as directory, patch.dict(
+            os.environ, {"ProgramFiles": directory}
+        ):
+            with self.assertRaises(FileNotFoundError):
+                Q.prepare_shell("Windows")
+            binary = Path(directory, "Git", "bin", "bash.exe")
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            self.assertEqual(Q.prepare_shell("Windows"), binary)
+        self.assertEqual(Q.prepare_shell("Linux"), "bash")
 
     def test_download_resume_keeps_digest_and_retry_limit(self):
         with tempfile.TemporaryDirectory() as path:
