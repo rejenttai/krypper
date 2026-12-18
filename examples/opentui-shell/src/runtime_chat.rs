@@ -630,7 +630,7 @@ impl Chat {
                 model.push(Span::raw(" · "));
                 model.push(Span::styled(
                     reasoning.label(),
-                    Style::new().fg(crate::RejenttDark::WORK_MODE_LABEL).bold(),
+                    Style::new().fg(crate::RejenttDark::REASONING_LABEL).bold(),
                 ));
             }
             ""
@@ -1692,6 +1692,12 @@ mod tests {
             assert!(frame.text().contains("qwen3:0.6b · Thinking"));
             assert!(!frame.text().contains("ollama · qwen3:0.6b"));
             let model = chat.shell.model_footer.rect();
+            let row = frame.row(model.screen_y as u32);
+            let thinking = row.find("Thinking").unwrap();
+            let thinking = row[..thinking].chars().count() as u32;
+            let cell = frame.cell(thinking, model.screen_y as u32).unwrap();
+            assert_eq!(cell.fg, Color::hex(0xffffff));
+            assert!(cell.attributes.contains(Attributes::BOLD));
             let shell = chat.shell.composer.rect();
             assert_eq!(
                 model.screen_x + f64::from(model.width),

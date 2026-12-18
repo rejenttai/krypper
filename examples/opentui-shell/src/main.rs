@@ -618,7 +618,7 @@ mod tests {
         assert!(x > 40);
         assert!(bottom.contains('╯'));
         let cell = frame.cell(x, row).unwrap();
-        assert_eq!(cell.fg, RejenttDark::WORK_MODE_LABEL);
+        assert_eq!(cell.fg, Color::hex(0xff7133));
         assert!(cell.attributes.contains(Attributes::BOLD));
         let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
         assert_eq!(edge.symbol, "─");
