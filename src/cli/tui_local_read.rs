@@ -6,7 +6,7 @@ use crate::{prepare_text_input, InputError, InputPart};
 use std::io::{self, Write};
 use std::path::{Component, Path};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 /// A workspace captured before terminal takeover. Reads cannot silently bind
 /// to a replacement directory or to a changed symlink target.
@@ -561,6 +561,74 @@ pub struct TuiFullAccessConfirmation {
     goal: String,
     access: TuiTurnAccess,
     expires_at: std::time::Instant,
+    session: Option<Weak<FullAccessSessionScope>>,
+}
+
+struct FullAccessSessionScope {
+    workspace: Arc<WorkspaceRoot>,
+    route: crate::frontend::session_model::SessionModelRoute,
+}
+
+/// An in-memory grant owned by one trusted native chat frontend. It is not
+/// cloneable or persisted; dropping or revoking it invalidates unused proofs.
+#[derive(Default)]
+pub struct TuiFullAccessSession {
+    scope: Option<Arc<FullAccessSessionScope>>,
+}
+
+impl TuiFullAccessSession {
+    pub fn confirm(
+        &mut self,
+        workspace: &LocalReadWorkspace,
+        route: &crate::frontend::session_model::SessionModelRoute,
+        access: TuiTurnAccess,
+    ) -> io::Result<()> {
+        // This is the explicit, disclosed Full Access menu choice, not
+        // merely restoring a saved approval preference. Plan stays read-only.
+        if !tui_full_access_supported(route)
+            || access.build_scope != TuiSandboxScope::Workspace
+            || access.build_approval != TuiWorkspacePermission::FullAccess
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Full Access cannot be granted on this route or scope",
+            ));
+        }
+        self.scope = Some(Arc::new(FullAccessSessionScope {
+            workspace: Arc::clone(&workspace.0),
+            route: route.clone(),
+        }));
+        Ok(())
+    }
+
+    pub fn revoke(&mut self) {
+        self.scope = None;
+    }
+
+    /// Issue a fresh one-use proof, still pinned to the exact turn and
+    /// validated by the runtime before work starts.
+    pub fn prepare_turn(
+        &self,
+        workspace: &LocalReadWorkspace,
+        route: &crate::frontend::session_model::SessionModelRoute,
+        goal: &str,
+        access: TuiTurnAccess,
+    ) -> io::Result<TuiFullAccessConfirmation> {
+        let scope = self
+            .scope
+            .as_ref()
+            .filter(|scope| Arc::ptr_eq(&scope.workspace, &workspace.0) && &scope.route == route)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Full Access is not confirmed for this session and route",
+                )
+            })?;
+        let mut proof =
+            prepare_tui_full_access_confirmation(workspace, route, goal, access, "yes")?;
+        proof.session = Some(Arc::downgrade(scope));
+        Ok(proof)
+    }
 }
 
 pub fn tui_full_access_supported(
@@ -580,6 +648,24 @@ pub fn prepare_tui_full_access_confirmation(
     access: TuiTurnAccess,
     confirmation: &str,
 ) -> io::Result<TuiFullAccessConfirmation> {
+    validate_full_access_consent(route, access, confirmation)?;
+    prepare_text_input(&[InputPart::Text(goal)])
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    Ok(TuiFullAccessConfirmation {
+        workspace: Arc::clone(&workspace.0),
+        route: route.clone(),
+        goal: goal.to_owned(),
+        access,
+        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
+        session: None,
+    })
+}
+
+fn validate_full_access_consent(
+    route: &crate::frontend::session_model::SessionModelRoute,
+    access: TuiTurnAccess,
+    confirmation: &str,
+) -> io::Result<()> {
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
@@ -593,15 +679,7 @@ pub fn prepare_tui_full_access_confirmation(
             "Full Access was not confirmed for this turn",
         ));
     }
-    prepare_text_input(&[InputPart::Text(goal)])
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    Ok(TuiFullAccessConfirmation {
-        workspace: Arc::clone(&workspace.0),
-        route: route.clone(),
-        goal: goal.to_owned(),
-        access,
-        expires_at: std::time::Instant::now() + std::time::Duration::from_secs(30),
-    })
+    Ok(())
 }
 
 fn check_full_access_confirmation(
@@ -639,6 +717,10 @@ fn check_full_access_confirmation(
             && &proof.route == route
             && proof.goal == goal
             && proof.access == access
+            && proof
+                .session
+                .as_ref()
+                .is_none_or(|scope| scope.upgrade().is_some())
             && std::time::Instant::now() < proof.expires_at
     }) {
         return Err(io::Error::new(
@@ -990,6 +1072,79 @@ pub(super) fn validate_tui_local_model_name(model: &str) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn full_access_session_requires_consent_and_cannot_leak_or_survive_revocation() {
+        use crate::frontend::session_model::SessionModelRoute;
+        let dir = crate::test_support::TempDir::with_prefix("rejentt-full-session-");
+        let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let new_capture = LocalReadWorkspace::capture(dir.path()).unwrap();
+        let route = SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture".into(),
+        };
+        let other_route = SessionModelRoute {
+            model: "other".into(),
+            ..route.clone()
+        };
+        let mut mode = TuiWorkModeState::default();
+        let plan = mode.snapshot();
+        mode.select(TuiWorkMode::Build, true).unwrap();
+        mode.select_build_approval(TuiWorkspacePermission::FullAccess, true)
+            .unwrap();
+        let access = mode.snapshot();
+        let mut grant = TuiFullAccessSession::default();
+        assert!(grant.confirm(&workspace, &route, plan).is_err());
+        assert!(grant.confirm(&workspace, &other_route, plan).is_err());
+        assert!(grant
+            .prepare_turn(&workspace, &route, "first", access)
+            .is_err());
+        grant.confirm(&workspace, &route, access).unwrap();
+
+        for goal in ["first", "follow-up"] {
+            let proof = grant
+                .prepare_turn(&workspace, &route, goal, access)
+                .unwrap();
+            check_full_access_confirmation(
+                &workspace,
+                &route,
+                goal,
+                access,
+                &LocalReadCancellation::default(),
+                Some(proof),
+            )
+            .unwrap();
+        }
+        assert!(grant
+            .prepare_turn(&workspace, &other_route, "first", access)
+            .is_err());
+        assert!(grant
+            .prepare_turn(&new_capture, &route, "first", access)
+            .is_err());
+        assert!(grant
+            .prepare_turn(&workspace, &route, "first", plan)
+            .is_err());
+        assert!(TuiFullAccessSession::default()
+            .prepare_turn(&workspace, &route, "first", access)
+            .is_err());
+        let proof = grant
+            .prepare_turn(&workspace, &route, "queued", access)
+            .unwrap();
+        grant.revoke();
+        assert!(grant
+            .prepare_turn(&workspace, &route, "queued", access)
+            .is_err());
+        assert!(check_full_access_confirmation(
+            &workspace,
+            &route,
+            "queued",
+            access,
+            &LocalReadCancellation::default(),
+            Some(proof),
+        )
+        .is_err());
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

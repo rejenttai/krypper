@@ -11,10 +11,10 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    prepare_tui_full_access_confirmation, run_tui_access_message_events_with_full_access,
-    session_model_default, tui_full_access_supported, tui_reasoning_options, LocalReadCancellation,
-    LocalReadWorkspace, TuiFullAccessConfirmation, TuiMessageTurn, TuiReasoning, TuiReasoningState,
-    TuiWorkModeState, TuiWorkspacePermission,
+    run_tui_access_message_events_with_full_access, session_model_default,
+    tui_full_access_supported, tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace,
+    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState,
+    TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
@@ -284,7 +284,7 @@ pub(crate) struct Chat {
     reasoning_pending: Option<ReasoningPending>,
     weak_self: Weak<RefCell<Self>>,
     approval: Option<(Instant, SyncSender<bool>)>,
-    full_access_pending_goal: Option<String>,
+    full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
     invocations: usize,
@@ -308,7 +308,7 @@ impl Chat {
             reasoning_pending: None,
             weak_self: Weak::new(),
             approval: None,
-            full_access_pending_goal: None,
+            full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
             invocations: 0,
@@ -497,6 +497,13 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     if self.host.route.as_ref() != Some(&route) {
+                        self.full_access_session.revoke();
+                        if self.mode.build_approval() == TuiWorkspacePermission::FullAccess {
+                            let _ = self
+                                .mode
+                                .select_build_approval(TuiWorkspacePermission::Ask, true);
+                            self.menu.set_build_permission(TuiWorkspacePermission::Ask);
+                        }
                         self.reasoning.clear();
                         self.shown_reasoning = None;
                     }
@@ -518,51 +525,39 @@ impl Chat {
                 }
             }
             MenuAction::SetWorkspacePermission(permission) => {
-                if self.running.is_none()
-                    && (permission != TuiWorkspacePermission::FullAccess
-                        || self.full_access_available())
-                    && self.mode.select_build_approval(permission, true).is_ok()
+                if self.running.is_some()
+                    || (permission == TuiWorkspacePermission::FullAccess
+                        && !self.full_access_available())
                 {
-                    self.menu.set_build_permission(permission);
-                    self.close_menu(app);
-                    self.refresh_access_display();
+                    return;
                 }
+                let previous = self.mode.build_approval();
+                if self.mode.select_build_approval(permission, true).is_err() {
+                    return;
+                }
+                if permission == TuiWorkspacePermission::FullAccess {
+                    let granted = self.host.route.as_ref().is_some_and(|route| {
+                        self.full_access_session
+                            .confirm(&self.host.workspace, route, self.mode.snapshot())
+                            .is_ok()
+                    });
+                    if !granted {
+                        let _ = self.mode.select_build_approval(previous, true);
+                        self.notice(app, "Full Access could not be granted for this session");
+                        return;
+                    }
+                } else {
+                    self.full_access_session.revoke();
+                }
+                self.menu.set_build_permission(permission);
+                self.close_menu(app);
+                self.refresh_access_display();
             }
             MenuAction::OpenReasoning => {
                 self.request_reasoning(app, None);
             }
             MenuAction::SetReasoning(choice) => {
                 self.request_reasoning(app, Some(choice));
-            }
-            MenuAction::ConfirmFullAccess(confirmed) => {
-                let goal = self.full_access_pending_goal.take();
-                let admitted = goal
-                    .as_deref()
-                    .filter(|goal| {
-                        confirmed && self.running.is_none() && self.shell.draft.text() == *goal
-                    })
-                    .and_then(|goal| {
-                        let route = self.host.route.as_ref()?;
-                        prepare_tui_full_access_confirmation(
-                            &self.host.workspace,
-                            route,
-                            goal,
-                            self.mode.snapshot(),
-                            "yes",
-                        )
-                        .ok()
-                    });
-                self.close_menu(app);
-                if let Some(confirmation) = admitted {
-                    let weak = self.weak_self.clone();
-                    app.defer(move |cx| {
-                        if let Some(chat) = weak.upgrade() {
-                            Self::submit_confirmed(&chat, cx.app(), Some(confirmation));
-                        }
-                    });
-                } else if confirmed {
-                    self.notice(app, "Full Access not confirmed · draft retained");
-                }
             }
             MenuAction::ApproveBuild(allowed) => {
                 if let Some((deadline, response)) = self.approval.take() {
@@ -590,7 +585,6 @@ impl Chat {
     fn close_menu(&mut self, app: &App) {
         // Dismissal alone must not erase a completed or failed task status.
         self.menu.close(app);
-        self.full_access_pending_goal.take();
         if let Some((_, response)) = self.approval.take() {
             let _ = response.try_send(false);
         }
@@ -770,14 +764,6 @@ impl Chat {
     }
 
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
-        Self::submit_confirmed(state, app, None);
-    }
-
-    fn submit_confirmed(
-        state: &Rc<RefCell<Self>>,
-        app: &App,
-        confirmation: Option<TuiFullAccessConfirmation>,
-    ) {
         let mut chat = state.borrow_mut();
         let goal = chat.shell.draft.text();
         if let Some(command) = Command::parse(&goal) {
@@ -807,19 +793,21 @@ impl Chat {
         }
         let workspace = chat.host.workspace.clone();
         let access = chat.mode.snapshot();
-        if access.effective_permission() == TuiWorkspacePermission::FullAccess
-            && confirmation.is_none()
-        {
-            if chat.full_access_available() && chat.menu.open_full_access_confirmation(app) {
-                chat.full_access_pending_goal = Some(goal);
-            } else {
+        let confirmation = if access.effective_permission() == TuiWorkspacePermission::FullAccess {
+            let Ok(proof) = chat
+                .full_access_session
+                .prepare_turn(&workspace, &route, &goal, access)
+            else {
                 chat.notice(
                     app,
-                    "Full Access unavailable in this route or terminal size · draft retained",
+                    "Select Full in Permissions for this session · draft retained",
                 );
-            }
-            return;
-        }
+                return;
+            };
+            Some(proof)
+        } else {
+            None
+        };
         let reasoning = chat.reasoning.snapshot(&route);
         let (tx, rx) = mpsc::sync_channel(CHANNEL_CAPACITY);
         let cancellation = LocalReadCancellation::default();
@@ -1679,10 +1667,7 @@ mod tests {
         for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
             chat.mode.select_build_approval(choice, true).unwrap();
             chat.refresh_access_display();
-            assert_eq!(
-                chat.shell.footer.text(),
-                "Ctrl+P commands"
-            );
+            assert_eq!(chat.shell.footer.text(), "Ctrl+P commands");
             assert!(app
                 .render()
                 .text()

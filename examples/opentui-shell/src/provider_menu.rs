@@ -19,6 +19,12 @@ use std::rc::Rc;
 const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
+const FULL_NOTICE_ROWS: u16 = 5;
+const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
+
+fn full_notice_fits(cols: u16, rows: u16) -> bool {
+    cols >= 44 && rows >= 16
+}
 
 #[derive(Debug, PartialEq, Eq)]
 struct DialogGeometry {
@@ -73,7 +79,15 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
     let content_rows = browser.items.last().map_or(1, |item| {
         u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
     });
-    list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible())
+    let reserve = if browser.full_disclosure && full_notice_fits(cols, rows) {
+        FULL_NOTICE_ROWS
+    } else {
+        0
+    };
+    let mut geometry = list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible());
+    geometry.height = geometry.height.saturating_add(reserve).min(rows);
+    geometry.top = geometry.top.min(rows.saturating_sub(geometry.height));
+    geometry
 }
 
 fn layout_browse(
@@ -276,6 +290,7 @@ struct Browser {
     query: String,
     generation: u64,
     on_activate: Option<Activation>,
+    full_disclosure: bool,
 }
 
 impl Browser {
@@ -683,7 +698,6 @@ enum Page {
     Browse,
     Info,
     BuildApproval,
-    FullAccessConfirmation,
     ReasoningWait,
 }
 
@@ -694,7 +708,6 @@ pub(crate) enum MenuAction {
     SetFollowUp(FollowUpBehavior),
     SetMode(TuiWorkMode),
     ApproveBuild(bool),
-    ConfirmFullAccess(bool),
     OpenReasoning,
     SetReasoning(TuiReasoning),
     SetWorkspacePermission(TuiWorkspacePermission),
@@ -718,6 +731,7 @@ pub(crate) struct ProviderMenu {
     list: ScrollBox,
     content: View,
     details: Text,
+    full_disclosure: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
     follow_up: FollowUpBehavior,
@@ -772,6 +786,12 @@ impl ProviderMenu {
             .min_height(0)
             .grow(1.0)
             .visible(false);
+        let full_disclosure = Text::new(app, FULL_NOTICE)
+            .fg(theme.foreground)
+            .wrap(WrapMode::Word)
+            .height(FULL_NOTICE_ROWS)
+            .shrink(0.0)
+            .visible(false);
         let backdrop = View::new(app)
             .absolute()
             .position(Edge::Top, 0)
@@ -790,6 +810,7 @@ impl ProviderMenu {
             .child(&heading)
             .child(&search)
             .child(&list)
+            .child(&full_disclosure)
             .child(&details)
             .visible(false);
         shell.root.child(&backdrop).child(&panel);
@@ -823,6 +844,7 @@ impl ProviderMenu {
             list,
             content,
             details,
+            full_disclosure,
             browser,
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
@@ -873,6 +895,11 @@ impl ProviderMenu {
             return;
         }
         self.backdrop.width(cols).height(rows);
+        self.full_disclosure.visible(
+            matches!(self.page, Page::Browse)
+                && self.browser.borrow().full_disclosure
+                && full_notice_fits(cols, rows),
+        );
         if matches!(self.page, Page::Browse) {
             layout_browse(
                 &self.panel,
@@ -885,10 +912,7 @@ impl ProviderMenu {
             return;
         }
         let width = dialog_width(DIALOG_WIDTH, cols);
-        let (top, height) = if matches!(
-            self.page,
-            Page::BuildApproval | Page::FullAccessConfirmation
-        ) {
+        let (top, height) = if matches!(self.page, Page::BuildApproval) {
             let height = rows.saturating_sub(2).clamp(1, 16);
             (rows.saturating_sub(height) / 2, height)
         } else {
@@ -939,6 +963,7 @@ impl ProviderMenu {
         {
             let mut browser = self.browser.borrow_mut();
             browser.rows = rows;
+            browser.full_disclosure = false;
             browser.selected_target = None;
             browser.query.clear();
         }
@@ -1054,7 +1079,9 @@ impl ProviderMenu {
             TuiWorkspacePermission::Auto,
             TuiWorkspacePermission::FullAccess,
         ];
-        let choices = &choices[..if self.full_access_available { 3 } else { 2 }];
+        let (cols, height) = app.size();
+        let show_full = self.full_access_available && full_notice_fits(cols, height);
+        let choices = &choices[..if show_full { 3 } else { 2 }];
         let rows = choices
             .iter()
             .copied()
@@ -1067,7 +1094,7 @@ impl ProviderMenu {
                 description: match permission {
                     TuiWorkspacePermission::Ask => "Confirm each file edit",
                     TuiWorkspacePermission::Auto => "Ask on risky edits",
-                    TuiWorkspacePermission::FullAccess => "Confirm each turn",
+                    TuiWorkspacePermission::FullAccess => "Allow for this session",
                     TuiWorkspacePermission::ReadOnly => "",
                 }
                 .into(),
@@ -1076,6 +1103,8 @@ impl ProviderMenu {
             })
             .collect();
         self.show_rows(app, "Permissions", rows);
+        self.browser.borrow_mut().full_disclosure = show_full;
+        self.resize(cols, height);
         if let Some(chosen) = choices.iter().position(|p| *p == self.build_permission) {
             self.browser.borrow_mut().select(app, &self.list, chosen);
         }
@@ -1159,22 +1188,6 @@ impl ProviderMenu {
         if let Some(index) = index {
             self.browser.borrow_mut().select(app, &self.list, index);
         }
-    }
-
-    pub(crate) fn open_full_access_confirmation(&mut self, app: &App) -> bool {
-        let (cols, rows) = app.size();
-        if cols < 44 || rows < 14 {
-            return false;
-        }
-        self.history.clear();
-        self.show_form(
-            app,
-            Page::FullAccessConfirmation,
-            "Confirm Full Access for this turn",
-            "Commands run without the workspace sandbox and can access host files, environment and network. Output may reach the model. Valid for this turn only.",
-            "Type yes · Esc cancels",
-        );
-        true
     }
 
     pub(crate) fn open_build_approval(&mut self, app: &App, preview: &str) -> bool {
@@ -1391,12 +1404,6 @@ impl ProviderMenu {
             Page::Closed => MenuAction::Close,
             Page::Info => MenuAction::Close,
             Page::ReasoningWait => MenuAction::Stay,
-            Page::FullAccessConfirmation => {
-                let (cols, rows) = app.size();
-                MenuAction::ConfirmFullAccess(
-                    cols >= 44 && rows >= 14 && self.input.value() == "yes",
-                )
-            }
             Page::BuildApproval => {
                 let (cols, rows) = app.size();
                 MenuAction::ApproveBuild(
@@ -1439,7 +1446,12 @@ impl ProviderMenu {
                         }
                     }
                     Some(Target::WorkspacePermission(permission)) => {
-                        if !self.busy {
+                        if !self.busy
+                            && (permission != TuiWorkspacePermission::FullAccess
+                                || (self.full_access_available
+                                    && self.full_disclosure.is_visible()
+                                    && full_notice_fits(app.size().0, app.size().1)))
+                        {
                             return MenuAction::SetWorkspacePermission(permission);
                         }
                     }
@@ -1818,30 +1830,30 @@ mod tests {
     }
 
     #[test]
-    fn full_access_has_separate_explicit_one_turn_confirmation() {
+    fn full_access_choice_discloses_scope_and_refuses_hidden_disclosure() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
         let mut menu = ProviderMenu::mount(&app, &shell);
         menu.open_permissions(&app);
         assert!(!app.render().text().contains("Full Access"));
         menu.set_full_access_available(true);
+        menu.set_build_permission(TuiWorkspacePermission::FullAccess);
         menu.open_permissions(&app);
-        assert!(app.render().text().contains("Full Access"));
-        assert!(menu.open_full_access_confirmation(&app));
-        assert!(app.render().text().contains("this turn only"));
+        let frame = app.render().text();
+        assert!(frame.contains("Full Access"));
+        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
+        app.resize(44, 15);
+        menu.resize(44, 15);
+        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        app.resize(44, 16);
+        menu.resize(44, 16);
+        let frame = app.render().text();
+        assert!(frame.contains("Full runs without a sandbox."));
+        assert!(frame.contains("changes, or this session closes."));
         assert!(matches!(
             menu.activate(&app),
-            MenuAction::ConfirmFullAccess(false)
-        ));
-        menu.input.set_value("approve");
-        assert!(matches!(
-            menu.activate(&app),
-            MenuAction::ConfirmFullAccess(false)
-        ));
-        menu.input.set_value("yes");
-        assert!(matches!(
-            menu.activate(&app),
-            MenuAction::ConfirmFullAccess(true)
+            MenuAction::SetWorkspacePermission(TuiWorkspacePermission::FullAccess)
         ));
     }
 

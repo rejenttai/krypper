@@ -39,8 +39,8 @@ pub use self::tui_local_read::{
     run_tui_session_message_turn, run_tui_session_turn, run_tui_work_mode_message_events,
     run_tui_work_mode_message_events_with_reasoning, tui_full_access_supported,
     LocalReadCancellation, LocalReadWorkspace, TuiBuildApproval, TuiFinalMessage,
-    TuiFullAccessConfirmation, TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess,
-    TuiWorkMode, TuiWorkModeState, TuiWorkspacePermission,
+    TuiFullAccessConfirmation, TuiFullAccessSession, TuiMessageTurn, TuiSandboxScope,
+    TuiSessionTurn, TuiTurnAccess, TuiWorkMode, TuiWorkModeState, TuiWorkspacePermission,
 };
 #[cfg(feature = "tui")]
 pub use self::tui_reasoning::{
