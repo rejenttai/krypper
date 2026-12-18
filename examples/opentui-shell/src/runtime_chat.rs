@@ -550,37 +550,27 @@ impl Chat {
     }
 
     fn idle_footer(&self) {
-        let mut footer = Vec::new();
-        if let Some(route) = &self.host.route {
-            footer.push(Span::raw(format!(
-                "{} · {} · ",
-                safe_text(&route.provider),
-                safe_text(&route.model),
-            )));
+        let mut model = Vec::new();
+        let hint = if let Some(route) = &self.host.route {
+            model.push(Span::raw(safe_text(&route.model)));
             if let Some(reasoning) = self.shown_reasoning {
-                footer.push(Span::styled(
+                model.push(Span::raw(" · "));
+                model.push(Span::styled(
                     reasoning.label(),
                     Style::new().fg(crate::RejenttDark::WORK_MODE_LABEL).bold(),
                 ));
-                footer.push(Span::raw(" · "));
             }
-            let work_access = match self.mode.selected() {
+            match self.mode.selected() {
                 rejentt::cli::TuiWorkMode::Plan => "Ask / read-only · ",
                 rejentt::cli::TuiWorkMode::Build => "Ask / confirm changes · ",
-            };
-            footer.extend(crate::RejenttDark::shortcut(
-                work_access,
-                "Ctrl+P",
-                " commands",
-            ));
+            }
         } else {
-            footer.extend(crate::RejenttDark::shortcut(
-                "Manual model required · ",
-                "Ctrl+P",
-                " commands",
-            ));
-        }
-        self.shell.footer.set_text(footer);
+            "Manual model required · "
+        };
+        self.shell.set_footer_model(model);
+        self.shell
+            .footer
+            .set_text(crate::RejenttDark::shortcut(hint, "Ctrl+P", " commands"));
     }
 
     fn notice(&self, app: &App, text: impl Into<String>) {
@@ -1204,7 +1194,7 @@ mod tests {
 
     #[test]
     fn confirmed_reasoning_appears_beside_the_model_without_changing_work_access() {
-        let (_app, chat) = test_chat(24);
+        let (app, chat) = test_chat(24);
         let mut chat = chat.borrow_mut();
         chat.host.route = Some(SessionModelRoute {
             provider: "ollama".into(),
@@ -1213,11 +1203,20 @@ mod tests {
         chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.idle_footer();
         let footer = chat.shell.footer.text();
-        assert!(footer.starts_with("ollama · qwen3:0.6b · Thinking · "));
+        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b · Thinking");
+        assert!(!footer.contains("ollama"));
+        let frame = app.render();
+        let model = chat.shell.model_footer.rect();
+        let shell = chat.shell.composer.rect();
+        assert_eq!(
+            model.screen_x + f64::from(model.width),
+            shell.screen_x + f64::from(shell.width)
+        );
+        assert!(!frame.text().contains("ollama · qwen3:0.6b"));
         assert!(footer.contains("Ask / read-only"));
         chat.shown_reasoning = None;
         chat.idle_footer();
-        assert!(!chat.shell.footer.text().contains("Thinking"));
+        assert_eq!(chat.shell.model_footer.text(), "qwen3:0.6b");
         assert!(chat.shell.footer.text().contains("Ask / read-only"));
     }
 

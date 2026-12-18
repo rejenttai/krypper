@@ -58,7 +58,10 @@ struct Shell {
     slash_rows: Rc<Cell<u16>>,
     #[cfg(feature = "runtime-host")]
     slash_geometry: Rc<Cell<Option<SlashGeometry>>>,
+    footer_row: View,
     footer: Text,
+    model_footer: Text,
+    model_footer_room: Rc<Cell<bool>>,
 }
 
 impl Shell {
@@ -115,7 +118,21 @@ impl Shell {
         .fg(app.theme().muted)
         .truncate(true)
         .height(1)
-        .shrink(0.0);
+        .min_width(0)
+        .grow(1.0);
+        let model_footer = Text::new(app, "")
+            .fg(app.theme().muted)
+            .truncate(true)
+            .height(1)
+            .shrink(0.0)
+            .visible(false);
+        let footer_row = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .gap(1)
+            .child(&footer)
+            .child(&model_footer);
 
         let root = app.root();
         root.column()
@@ -124,7 +141,7 @@ impl Shell {
             .child(status.widget());
         #[cfg(feature = "runtime-host")]
         root.child(&slash_slot);
-        root.child(&composer).child(&footer);
+        root.child(&composer).child(&footer_row);
         #[cfg(feature = "runtime-host")]
         root.child(&work_mode_label);
 
@@ -152,7 +169,10 @@ impl Shell {
             slash_rows: Rc::new(Cell::new(0)),
             #[cfg(feature = "runtime-host")]
             slash_geometry: Rc::new(Cell::new(None)),
+            footer_row,
             footer,
+            model_footer,
+            model_footer_room: Rc::new(Cell::new(false)),
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
@@ -228,6 +248,17 @@ impl Shell {
         self.work_mode_label.visible(mode.is_some());
     }
 
+    #[cfg(feature = "runtime-host")]
+    fn set_footer_model(&self, model: Vec<Span<'static>>) {
+        self.model_footer.set_text(model);
+        self.layout_footer_model();
+    }
+
+    fn layout_footer_model(&self) {
+        self.model_footer
+            .visible(self.model_footer_room.get() && !self.model_footer.text().is_empty());
+    }
+
     fn resize(&self, cols: u16, rows: u16) {
         let compact = rows <= COMPACT_MAX_ROWS;
         // Preserve room for the bordered editor on exceptionally narrow
@@ -244,10 +275,14 @@ impl Shell {
         let chrome = rows >= 6;
         let gap = if chrome { vertical } else { 0 };
         self.workspace_header.margin_edge(Edge::Bottom, gap);
-        self.footer.margin_edge(Edge::Top, gap);
+        self.footer_row.margin_edge(Edge::Top, gap);
         let border = cols >= 5 && rows >= 3;
         self.workspace_header.visible(chrome);
+        self.footer_row.visible(chrome);
         self.footer.visible(chrome);
+        self.model_footer_room.set(chrome && cols >= 24);
+        self.model_footer.max_width(cols.saturating_sub(12));
+        self.layout_footer_model();
         // Keep the prompt outside the editable buffer. Drop the inner
         // inset first on narrow screens, then the prompt if necessary.
         let inset = u16::from(border && cols >= 9);
