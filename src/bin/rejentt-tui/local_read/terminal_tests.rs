@@ -43,6 +43,7 @@ fn known_incompatible_saved_model_is_rejected_before_dispatch() {
         SessionModelSelection::new(SessionModelDefault::Manual(SessionModelRoute {
             provider: "gemini".into(),
             model: "gemini-3.1-flash-tts-preview".into(),
+            connection_binding: None,
         })),
     );
     let error = task

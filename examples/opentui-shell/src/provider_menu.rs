@@ -4,11 +4,16 @@
 use crate::Shell;
 use opentui::prelude::*;
 use rejentt::cli::{
-    configured_model_groups_for_current_user, TuiReasoning, TuiWorkMode, TuiWorkspacePermission,
+    configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiReasoning,
+    TuiWorkMode, TuiWorkspacePermission,
 };
 use rejentt::frontend::{
-    configured_models::ConfiguredModelGroup,
-    provider_directory::{browse, ProviderDirectoryEntry},
+    configured_models::SessionModelGroup,
+    provider_directory::{
+        browse,
+        connection_presets::{catalog_endpoint, cloud_endpoint_hint, unavailable_reason},
+        ProviderDirectoryEntry,
+    },
     session_model::SessionModelRoute,
 };
 use std::cell::RefCell;
@@ -587,6 +592,8 @@ impl Browser {
             } else {
                 theme.foreground
             };
+            item.label.attributes(Attributes::NONE);
+            item.detail.attributes(Attributes::NONE);
             item.container.bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
@@ -825,6 +832,9 @@ fn move_browser_selection(browser: &Rc<RefCell<Browser>>, app: &App, list: &Scro
 enum Page {
     Closed,
     Browse,
+    Endpoint(String),
+    AzureMapping(String),
+    Review(PendingCatalogProfile),
     Info,
     BuildApproval,
     ReasoningWait,
@@ -1119,6 +1129,9 @@ impl ProviderMenu {
             DIALOG_INSET.min(width.saturating_sub(1) / 2),
             u16::from(height >= 3),
         );
+        if let Page::Review(pending) = &self.page {
+            self.details.set_text(review_text(pending, cols, rows));
+        }
     }
 
     fn show(&mut self, app: &App) {
@@ -1527,14 +1540,11 @@ impl ProviderMenu {
             self.info(app, "Provider catalog unavailable.");
             return;
         };
-        let Ok(configured) = configured_model_groups_for_current_user() else {
-            self.credential_settings_error(app);
-            return;
-        };
+        let configured = configured_session_model_groups_for_current_user().ok();
         let mut rows: Vec<_> = directory
             .iter()
             .filter(|entry| !excluded_provider(&entry.id))
-            .map(|entry| provider_row(entry, Some(&configured)))
+            .map(|entry| provider_row(entry, configured.as_deref()))
             .collect();
         rows.sort_by(|a, b| {
             let priority = |row: &Row| match &row.target {
@@ -1551,7 +1561,7 @@ impl ProviderMenu {
     }
 
     pub(crate) fn open_models(&mut self, app: &App, provider: Option<&str>) {
-        let Ok(groups) = configured_model_groups_for_current_user() else {
+        let Ok(groups) = configured_session_model_groups_for_current_user() else {
             self.credential_settings_error(app);
             return;
         };
@@ -1743,12 +1753,13 @@ impl ProviderMenu {
                             return MenuAction::Stay;
                         }
                         // Recheck the exact configured route, not just its label.
-                        let Ok(groups) = configured_model_groups_for_current_user() else {
+                        let Ok(groups) = configured_session_model_groups_for_current_user() else {
                             self.credential_settings_error(app);
                             return MenuAction::Stay;
                         };
                         if groups.iter().any(|group| {
                             group.provider_id == route.provider
+                                && group.connection_binding == route.connection_binding
                                 && group.models.iter().any(|model| model.id == route.model)
                         }) {
                             return MenuAction::Select(route);
@@ -1756,6 +1767,85 @@ impl ProviderMenu {
                         self.info(app, "Model configuration changed. Reopen the model menu.");
                     }
                     None => {}
+                }
+                MenuAction::Stay
+            }
+            Page::Endpoint(catalog) => {
+                let catalog = catalog.clone();
+                let endpoint = self.input.value();
+                if catalog == "azure" {
+                    self.show_form(
+                        app,
+                        Page::AzureMapping(endpoint),
+                        "Azure deployment mapping",
+                        "Enter catalog-model deployment-name, or leave blank for catalog names.",
+                        "e.g. gpt-5-mini production-gpt",
+                    );
+                } else {
+                    self.prepare_profile(app, &catalog, Some(&endpoint));
+                }
+                MenuAction::Stay
+            }
+            Page::AzureMapping(endpoint) => {
+                let endpoint = endpoint.clone();
+                let value = self.input.value();
+                let mut fields = value.split_whitespace();
+                let pending = PendingCatalogProfile::prepare_fresh("azure", Some(&endpoint))
+                    .and_then(
+                        |pending| match (fields.next(), fields.next(), fields.next()) {
+                            (None, None, None) => Ok(pending),
+                            (Some(model), Some(deployment), None) => {
+                                pending.with_azure_deployment(model, deployment)
+                            }
+                            _ => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "expected model and deployment",
+                            )),
+                        },
+                    );
+                match pending {
+                    Ok(pending) => self.show_form(
+                        app,
+                        Page::Review(pending),
+                        "Trust this destination?",
+                        "",
+                        "Type YES and Enter to save",
+                    ),
+                    Err(_) => {
+                        self.heading.set_text(
+                            "Invalid Azure endpoint, catalog model or deployment · Esc back",
+                        );
+                    }
+                }
+                MenuAction::Stay
+            }
+            Page::Review(pending) => {
+                let (cols, rows) = app.size();
+                if self.input.value() != "YES" || !review_fits(pending, cols, rows) {
+                    return MenuAction::Stay;
+                }
+                let area = self.details.rect();
+                let expected = review_text(pending, cols, rows);
+                if expected.lines().count() as f32 > area.height
+                    || expected.lines().any(|line| line.len() as f32 > area.width)
+                {
+                    return MenuAction::Stay;
+                }
+                match pending.confirm() {
+                    Ok(true) => {
+                        let info = format!(
+                            "Connection saved. Access not verified. Set {} in your shell, restart Rejentt and choose a model with /models.",
+                            pending.credential_name(),
+                        );
+                        self.info(app, &info);
+                    }
+                    Ok(false) => {
+                        self.heading
+                            .set_text("Settings busy · Enter to retry · Esc cancel");
+                    }
+                    Err(_) => {
+                        self.info(app, "Could not save profile. Check rejentt setup --status.")
+                    }
                 }
                 MenuAction::Stay
             }
@@ -1770,7 +1860,7 @@ impl ProviderMenu {
     }
 
     fn select_provider(&mut self, app: &App, id: &str) {
-        let Ok(configured) = configured_model_groups_for_current_user() else {
+        let Ok(configured) = configured_session_model_groups_for_current_user() else {
             self.credential_settings_error(app);
             return;
         };
@@ -1779,20 +1869,46 @@ impl ProviderMenu {
             .any(|group| group_matches_provider(group, id))
         {
             self.open_models(app, Some(id));
-        } else if browse().ok().is_some_and(|entries| {
-            entries
-                .iter()
-                .any(|entry| entry.id == id && entry.protocol.is_some())
+        } else if let Some(reason) = unavailable_reason(id) {
+            self.info(app, reason);
+        } else if let Some(hint) = cloud_endpoint_hint(id) {
+            self.show_form(
+                app,
+                Page::Endpoint(id.to_owned()),
+                "Connection endpoint",
+                hint,
+                "Trusted HTTPS URL (no secrets)",
+            );
+        } else if catalog_endpoint(id).is_some() {
+            self.prepare_profile(app, id, None);
+        } else if let Some(entry) = browse().ok().into_iter().flatten().find(|entry| {
+            entry.protocol.is_some() && (entry.id == id || entry.aliases.contains(&id))
         }) {
             self.info(
                 app,
-                &format!("Configure {id} with rejentt setup, then reopen the model menu. No connection tested."),
+                &format!(
+                    "Configure {} with rejentt setup, then reopen the model menu. No connection tested.",
+                    entry.id
+                ),
             );
         } else {
             self.info(
                 app,
-                "Catalog entry only. This menu cannot create an authorized connection yet.",
+                &format!("Catalog entry only. Use rejentt setup --add-profile {id} for manual endpoint configuration."),
             );
+        }
+    }
+
+    fn prepare_profile(&mut self, app: &App, catalog: &str, endpoint: Option<&str>) {
+        match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
+            Ok(pending) => self.show_form(
+                app,
+                Page::Review(pending),
+                "Trust this destination?",
+                "",
+                "Type YES and Enter to save",
+            ),
+            Err(_) => self.info(app, "Invalid profile or endpoint. No profile was saved."),
         }
     }
 }
@@ -1803,10 +1919,7 @@ fn excluded_provider(id: &str) -> bool {
     matches!(id, "opencode" | "opencode-zen" | "opencode-go")
 }
 
-fn provider_row(
-    entry: &ProviderDirectoryEntry,
-    groups: Option<&[ConfiguredModelGroup<'_>]>,
-) -> Row {
+fn provider_row(entry: &ProviderDirectoryEntry, groups: Option<&[SessionModelGroup<'_>]>) -> Row {
     let configured = groups.is_some_and(|groups| {
         groups
             .iter()
@@ -1814,10 +1927,16 @@ fn provider_row(
     });
     let method = if configured {
         "Configured · access unverified".to_owned()
+    } else if let Some(reason) = unavailable_reason(&entry.id) {
+        format!("Unavailable · {reason}")
+    } else if catalog_endpoint(&entry.id).is_some() {
+        "Set up · API key profile".into()
+    } else if cloud_endpoint_hint(&entry.id).is_some() {
+        "Set up · cloud endpoint and credential".into()
     } else if entry.protocol.is_some() {
         "Set up · CLI credential setup".into()
     } else {
-        "Listed only · connection unavailable".into()
+        "Listed only · manual profile".into()
     };
     Row {
         label: if entry.label == entry.id {
@@ -1831,11 +1950,15 @@ fn provider_row(
     }
 }
 
-fn group_matches_provider(group: &ConfiguredModelGroup<'_>, provider: &str) -> bool {
-    group.provider_id == provider
+fn group_matches_provider(group: &SessionModelGroup<'_>, provider: &str) -> bool {
+    group
+        .catalog_provider_id
+        .as_deref()
+        .unwrap_or(&group.provider_id)
+        == provider
 }
 
-fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
+fn model_rows(groups: &[SessionModelGroup<'_>], provider: Option<&str>) -> Vec<Row> {
     groups
         .iter()
         .filter(|group| provider.is_none_or(|provider| group_matches_provider(group, provider)))
@@ -1861,10 +1984,19 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
                         }
                         parts.join(" · ")
                     },
-                    category: group.label.to_owned(),
+                    category: if let Some(catalog) = &group.catalog_provider_id {
+                        if catalog == &group.provider_id {
+                            catalog.clone()
+                        } else {
+                            format!("{catalog} ({})", group.provider_id)
+                        }
+                    } else {
+                        group.label.clone()
+                    },
                     target: Target::Model(SessionModelRoute {
-                        provider: group.provider_id.to_owned(),
+                        provider: group.provider_id.clone(),
                         model: model.id.clone(),
+                        connection_binding: group.connection_binding,
                     }),
                 })
             })
@@ -1872,11 +2004,56 @@ fn model_rows(groups: &[ConfiguredModelGroup<'_>], provider: Option<&str>) -> Ve
         .collect()
 }
 
+fn review_lines(pending: &PendingCatalogProfile, cols: u16) -> String {
+    let width = usize::from(DIALOG_WIDTH.min(cols.saturating_sub(2)).saturating_sub(8)).max(1);
+    let mapping = pending
+        .azure_deployment()
+        .map_or_else(String::new, |(catalog, name)| {
+            format!("\nAzure catalog model: {catalog}\nAzure deployment: {name}")
+        });
+    let text = format!(
+        "Profile: {}\nHTTPS destination:\n{}\nCredential environment variable:\n{}{mapping}\nNo test or credential write.",
+        pending.profile_id(),
+        pending.endpoint(),
+        pending.credential_name()
+    );
+    text.lines()
+        .flat_map(|line| line.as_bytes().chunks(width))
+        .map(|chunk| String::from_utf8_lossy(chunk).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn review_fits(pending: &PendingCatalogProfile, cols: u16, rows: u16) -> bool {
+    cols >= 24 && review_lines(pending, cols).lines().count() <= usize::from(rows.saturating_sub(8))
+}
+
+fn review_text(pending: &PendingCatalogProfile, cols: u16, rows: u16) -> String {
+    if review_fits(pending, cols, rows) {
+        review_lines(pending, cols)
+    } else {
+        "Enlarge terminal to review the full destination. Esc cancels.".into()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use opentui::testing::TestApp;
     use std::path::Path;
+
+    #[test]
+    fn catalog_group_matches_link_not_its_custom_profile_alias() {
+        let group = SessionModelGroup {
+            provider_id: "cerebras".into(),
+            label: "different connection".into(),
+            catalog_provider_id: Some("digitalocean".into()),
+            connection_binding: None,
+            models: vec![],
+        };
+        assert!(group_matches_provider(&group, "digitalocean"));
+        assert!(!group_matches_provider(&group, "cerebras"));
+    }
 
     #[test]
     fn dialog_width_classes_depend_only_on_terminal_columns() {
@@ -1990,6 +2167,35 @@ mod tests {
         menu.close(&app);
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn centered_palette_searches_slash_aliases_without_showing_them() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        let frame = app.render();
+        assert!(frame.text().contains("Connect provider"));
+        assert!(!frame.text().contains("/connect"));
+        Browser::filter(&menu.browser, &app, "/models", &menu.list, &menu.content);
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::Command(Command::Models))
+        );
+        assert!(!app.render().text().contains("/models"));
+        menu.close(&app);
+
+        let mut slash = SlashMenu::mount(&app, &shell);
+        shell.draft.set_text("/");
+        app.render();
+        slash.refresh(&app, "/", false);
+        assert!(app.render().text().contains("/connect"));
     }
 
     #[test]
@@ -2492,6 +2698,132 @@ mod tests {
     }
 
     #[test]
+    fn slash_selection_has_gray_background_and_blue_active_description() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        app.render();
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = slash.browser.borrow();
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        crate::RejenttDark::MENU_HIGHLIGHT
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                assert_eq!(row.detail.is_visible(), index == active);
+                if index == active {
+                    let detail = row.detail.rect();
+                    let cell = frame
+                        .cell(detail.screen_x as u32, detail.screen_y as u32)
+                        .unwrap();
+                    assert_eq!(cell.fg, crate::RejenttDark::MENU_ACTIVE_DESCRIPTION);
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
+                for widget in [&row.label, &row.detail] {
+                    let rect = widget.rect();
+                    let cell = frame
+                        .cell(rect.screen_x as u32, rect.screen_y as u32)
+                        .unwrap();
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
+            }
+            drop(browser);
+            if active == 0 {
+                slash.move_selection(&app, true);
+            }
+        }
+        assert_eq!(shell.draft.text(), "/");
+        assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn centered_menu_uses_the_same_gray_background_and_active_description() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = menu.browser.borrow();
+            assert!(browser.items.len() >= 2);
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        crate::RejenttDark::MENU_HIGHLIGHT
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                assert_eq!(row.detail.is_visible(), index == active);
+                if index == active {
+                    let detail = row.detail.rect();
+                    let cell = frame
+                        .cell(detail.screen_x as u32, detail.screen_y as u32)
+                        .unwrap();
+                    assert_eq!(cell.fg, crate::RejenttDark::MENU_ACTIVE_DESCRIPTION);
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
+                let rect = row.label.rect();
+                let cell = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+            }
+            drop(browser);
+            if active == 0 {
+                menu.move_selection(&app, true);
+            }
+        }
+    }
+
+    #[test]
+    fn slash_detail_leaves_two_cells_at_the_right_edge() {
+        for (cols, rows) in [(140, 36), (47, 16)] {
+            let app = TestApp::new(cols, rows);
+            let shell = Shell::mount(&app, Path::new("/workspace"), None);
+            app.render();
+            let mut slash = SlashMenu::mount(&app, &shell);
+            shell.draft.set_text("/");
+            slash.refresh(&app, "/", false);
+            app.render();
+            let browser = slash.browser.borrow();
+            let row = browser.items.first().unwrap();
+            let item = row.container.rect();
+            let detail = row.detail.rect();
+            assert!(detail.width > 0.0);
+            assert_eq!(
+                item.screen_x + f64::from(item.width) - detail.screen_x - f64::from(detail.width),
+                2.0
+            );
+            assert_eq!(shell.draft.text(), "/");
+            assert!(shell.draft.is_focused());
+        }
+    }
+
+    #[test]
     fn slash_overlay_does_not_reflow_the_composer_or_transcript() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2531,24 +2863,23 @@ mod tests {
     }
 
     #[test]
-    fn model_picker_preserves_builtin_connection_identity() {
+    fn model_picker_preserves_profile_route_instead_of_catalog_id() {
         let index = rejentt::catalog_data::embedded_model_index().unwrap();
-        let models = index
-            .for_catalog_provider("cloudflare-workers-ai")
-            .iter()
-            .collect();
-        let groups = [ConfiguredModelGroup {
-            provider_id: "cloudflare-ai-gateway",
-            label: "Cloudflare AI Gateway",
+        let models = index.for_catalog_provider("cerebras").iter().collect();
+        let groups = [SessionModelGroup {
+            provider_id: "my-cerebras".into(),
+            label: "Cerebras".into(),
+            catalog_provider_id: Some("cerebras".into()),
+            connection_binding: None,
             models,
         }];
-        let rows = model_rows(&groups, Some("cloudflare-ai-gateway"));
+        let rows = model_rows(&groups, Some("cerebras"));
         assert!(!rows.is_empty());
         assert!(rows.iter().all(|row| matches!(&row.target,
-            Target::Model(route) if route.provider == "cloudflare-ai-gateway"
-                && index.get("cloudflare-workers-ai", &route.model).is_some()
+            Target::Model(route) if route.provider == "my-cerebras"
+                && index.get("cerebras", &route.model).is_some()
         )));
-        assert!(model_rows(&groups, Some("cloudflare")).is_empty());
+        assert!(model_rows(&groups, Some("openai")).is_empty());
     }
 
     #[test]
