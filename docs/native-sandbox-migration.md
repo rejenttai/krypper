@@ -95,9 +95,10 @@ have therefore not been established.
   service failed while configuring isolated loopback with
   `RTM_NEWADDR: Operation not permitted`. No persistent Host security setting
   was changed. The transient services were collected and no service remained.
-- No Rejentt implementation, test, build, or native cross-platform comparison
-  was run for this source-review change. Existing CI success at the previous
-  PR head is not evidence for a new implementation or for macOS qualification.
+- No sandbox implementation or ignored real-host fixture was run as part of
+  this source review. Exact-head Verify jobs do not enable
+  `REJENTT_REAL_SANDBOX`, so their build and test results cannot be treated as
+  host confinement evidence or a Codex behavior comparison.
 - `docs/real-sandbox-fixtures.md` states that required CI does not provision
   Bubblewrap, a delegated cgroup v2 subtree or a user systemd manager. The
   manual `full_platforms` Verify workflow does not opt into those ignored host
