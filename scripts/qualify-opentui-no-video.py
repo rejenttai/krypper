@@ -71,8 +71,8 @@ def verify(path, expected):
         raise ValueError(f"{path.name}: expected SHA-256 {expected}, got {actual}")
 
 
-def download(url, destination, expected):
-    for attempt in range(3):
+def download(url, destination, expected, *, attempts=3):
+    for attempt in range(attempts):
         try:
             run([
                 "curl", "--fail", "--silent", "--show-error", "--location",
@@ -80,7 +80,7 @@ def download(url, destination, expected):
                 "--connect-timeout", 20, "--max-time", 180, "--output", destination, url,
             ])
         except subprocess.CalledProcessError:
-            if attempt == 2:
+            if attempt == attempts - 1:
                 raise
         else:
             verify(destination, expected)
@@ -118,7 +118,12 @@ def main():
         if (upstream / ".zig-version").read_text().strip() != ZIG_VERSION:
             raise ValueError("upstream Zig version does not match the reviewed pin")
         zig_tar = work / zig_file
-        download(f"https://ziglang.org/download/{ZIG_VERSION}/{zig_file}", zig_tar, zig_sha)
+        # The Windows ZIP is about 100 MB. Keep the verified endpoint and digest;
+        # allow more bounded resume attempts on slow Windows-hosted runners.
+        download(
+            f"https://ziglang.org/download/{ZIG_VERSION}/{zig_file}",
+            zig_tar, zig_sha, attempts=6 if host == "Windows" else 3,
+        )
         if host == "Windows":
             with zipfile.ZipFile(zig_tar) as package:
                 package.extractall(work)
