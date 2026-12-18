@@ -2,6 +2,10 @@ use crate::tools::{create_text_file, list_directory, read_text_file};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 
+mod chat_context;
+pub use self::chat_context::ChatContextReport;
+mod chat_session;
+pub use self::chat_session::{ChatSession, ChatSessionList, ChatSessionSummary};
 mod checkpoint_files;
 mod config;
 pub(crate) use self::config::{ModelDefaults, RoutingMode};
@@ -29,15 +33,18 @@ mod setup_probe;
 mod task;
 mod task_args;
 mod task_history;
+mod thread_title;
+pub use self::thread_title::{GeneratedThreadTitle, ThreadTitleJob};
+mod session_host;
 #[cfg(feature = "tui")]
-mod tui_local_read;
-#[cfg(feature = "tui")]
-pub use self::tui_local_read::{
-    run_session_input_events, run_tui_local_model_read_only, run_tui_local_read,
+pub use self::session_host::run_session_input_events;
+pub use self::session_host::{
+    run_chat_session_message_events, run_tui_local_model_read_only, run_tui_local_read,
     run_tui_local_read_cancellable, run_tui_session_message_events, run_tui_session_message_turn,
-    run_tui_session_turn, run_tui_work_mode_message_events, LocalReadCancellation,
-    LocalReadWorkspace, TuiBuildApproval, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn,
-    TuiWorkMode, TuiWorkModeState,
+    run_tui_session_turn, run_tui_work_mode_message_events, ChatMessageTurn, FinalMessage,
+    LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiBuildApproval,
+    TuiChatMessageTurn, TuiFinalMessage, TuiMessageTurn, TuiSessionTurn, TuiWorkMode,
+    TuiWorkModeState,
 };
 mod task_routing_state;
 use self::help::{

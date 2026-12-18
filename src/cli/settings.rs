@@ -31,8 +31,8 @@ use private_files::ensure_private_metadata_for_user;
 pub(super) use private_files::write_private_file;
 pub(super) use private_files::{
     create_private_directory, ensure_private_permissions_with_source, open_private_file,
-    persist_private_file, remove_file_if_present, set_private_directory_permissions,
-    SettingsFileRemovalError,
+    persist_private_file, persist_private_file_with, remove_file_if_present,
+    set_private_directory_permissions, SettingsFileRemovalError,
 };
 use private_files::{sync_parent_directory, write_private_file_with_outcome};
 
@@ -379,8 +379,7 @@ impl CredentialFileLock {
         Ok(Self(file))
     }
 
-    #[cfg(feature = "tui")]
-    fn try_acquire_named(
+    pub(super) fn try_acquire_named(
         path: &Path,
         file_name: &str,
         description: &str,
