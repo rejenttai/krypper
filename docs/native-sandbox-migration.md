@@ -54,13 +54,44 @@ accepting migration. Document actual commands, environments, outcomes and
 limitations. Use manual full-platform qualification where required by existing
 policy. No release, version bump or host-privilege changes are implied.
 
+## Full execution behavior parity
+
+The acceptance baseline is the actual applicable behavior of the pinned
+reference, including permission, approval, resource and process execution,
+not merely the isolation backend. Match defaults, configuration semantics
+and observable outcomes using the relevant source and compatible dependency
+versions. Maintain the adapted implementation independently.
+
+- Separate approval policy from isolation policy. Match untrusted,
+  on-request, granular and never approval semantics, rules, scoped additional
+  permissions and authorized escalation/retry. Never-ask is not full access.
+- Match read-only, workspace-write, explicitly authorized full access and
+  external-sandbox scenarios, writable roots, protected paths, filesystem
+  and network policy, general shell/direct argv and interactive/background
+  process sessions through one trusted effect boundary.
+- Match reference timeouts, output buffering/truncation, yield/resume,
+  session limits, cancellation and process-tree cleanup. Do not impose
+  extra mandatory fixed command profiles, CPU/RAM/PID ceilings, systemd or
+  cgroup prerequisites on the reference-compatible path solely because the
+  previous implementation required them.
+- Keep explicitly selected stricter resource and supervision controls as
+  separate host-owned policy where applicable. Never silently remove required
+  controls, weaken existing authorized policy, or fall back to unrestricted
+  execution. Surface conflicts with mandatory security contracts for an explicit
+  decision; a conflicting or unavailable scenario is not parity.
+- Verify native host compatibility and helper selection, approval defaults,
+  permission changes, allowed and denied effects, interactive and long-running
+  commands, resource exhaustion, failure, cancellation and recovery on
+  equivalent hosts. Classify every mismatch or missing observation; no
+  source-only or compile-only parity claims.
+
 The acceptance criteria remain normative. The source review below is partial;
 implementation, dependency closure, source attribution and runtime verification
 are not complete.
 
 ## Pinned source review
 
-The reference required by Engineering Issue #181 is OpenAI Codex commit
+The pinned technical reference is OpenAI Codex commit
 [`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
 The review was limited to source and dependency inspection; no Codex runtime or
 CLI is needed by Rejentt, and no Codex source has been copied into this change.
