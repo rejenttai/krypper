@@ -952,7 +952,19 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        self.running_workspace_task(task_id, turn_id)?;
+        let request = {
+            let task = self.running_workspace_task(task_id, turn_id)?;
+            let workspace =
+                task.workspace_root
+                    .as_ref()
+                    .map_err(|error| WorkspaceReadError::File {
+                        message: format!(
+                            "task workspace could not be resolved: {}",
+                            error.message()
+                        ),
+                    })?;
+            request.resolve_working_directory(workspace.path())
+        };
         let (generation, cancellation) = {
             let Ok(mut snapshots) = self.permission_modes.lock() else {
                 return Ok(crate::ProcessResult::denied_host_process());
@@ -979,7 +991,7 @@ impl TaskSession {
         );
 
         let result = crate::tools::process::run_host_process_observed(
-            request,
+            &request,
             Arc::clone(&cancellation),
             spawn_gate,
             observer,

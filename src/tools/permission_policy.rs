@@ -86,6 +86,7 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
             | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
         ) => EffectClass::ExternalOrUnclassified,
         Some(RegisteredEffect::FullAccessHostProcess) => EffectClass::FullAccessHostProcess,
+        Some(RegisteredEffect::ExecCommand) => EffectClass::FullAccessHostProcess,
         None => EffectClass::ExternalOrUnclassified,
     }
 }
@@ -252,6 +253,10 @@ mod tests {
         );
         assert_eq!(
             classify_registered_operation("full_access_host_process"),
+            EffectClass::FullAccessHostProcess
+        );
+        assert_eq!(
+            classify_registered_operation("exec_command"),
             EffectClass::FullAccessHostProcess
         );
     }

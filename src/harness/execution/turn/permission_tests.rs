@@ -1,4 +1,5 @@
 use super::*;
+use crate::agent_loop::WorkspaceAction;
 use crate::brain::provider_bridge::ExtensionTool;
 use crate::brain::WorkspacePlan;
 use crate::brain::WorkspacePlanError;
@@ -372,6 +373,87 @@ fn unconfirmed_full_access_action_is_unavailable() {
             action: "full_access_host_process"
         })
     ));
+}
+
+#[test]
+fn shell_command_requires_full_access_confirmation_and_runs_through_task_session() {
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    session
+        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
+        .expect("explicit task confirmation");
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "printf 'task-shell:%s' 'confirmed'".into(),
+        None,
+        Some("/bin/sh".into()),
+        Some(false),
+    )
+    .expect("valid shell request");
+    let action = super::super::WorkspaceAction::ExecCommand { request };
+    let mut decide = |_: &str, _: &[WorkspaceObservation]| action.clone();
+    let mut gate = ActionPermissionGate::new(PermissionMode::FullAccess, false, None);
+
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "Run a confirmed shell command",
+        1,
+        &mut decide,
+        &mut gate,
+    )
+    .expect("the confirmed shell action completes");
+    let process = result
+        .observations()
+        .iter()
+        .find_map(|observation| match observation {
+            WorkspaceObservation::ProcessFinished { result } => Some(result),
+            _ => None,
+        })
+        .expect("shell process result");
+
+    assert_eq!(process.outcome, crate::ProcessOutcome::Exited(0));
+    assert_eq!(process.stdout, "task-shell:confirmed");
+    assert!(process.cleanup_confirmed);
+    assert!(process.succeeded());
+    assert!(workspace.path().is_dir());
+}
+
+#[test]
+fn shell_command_is_unavailable_in_ask_mode_without_invoking_a_confirmation_bypass() {
+    let (mut session, _workspace, task_id, turn_id) = running_turn();
+    let request = crate::tools::process::HostProcessRequest::new_shell(
+        "touch must-not-exist".into(),
+        None,
+        None,
+        None,
+    )
+    .expect("valid shell request");
+    let action = super::super::WorkspaceAction::ExecCommand { request };
+    let mut decide = |_: &str, _: &[WorkspaceObservation]| action.clone();
+    let prompt_calls = Cell::new(0);
+    let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+        prompt_calls.set(prompt_calls.get() + 1);
+        Ok(true)
+    };
+    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, Some(&mut prompt));
+
+    let result = run_goal_turn_with_budget_and_permission_gate(
+        &mut session,
+        task_id,
+        turn_id,
+        "Do not execute host shell commands in Ask mode",
+        1,
+        &mut decide,
+        &mut gate,
+    );
+
+    assert!(matches!(
+        result,
+        Err(GoalTurnError::PermissionUnavailable {
+            action: "exec_command"
+        })
+    ));
+    assert_eq!(prompt_calls.get(), 0);
 }
 
 #[cfg(target_os = "linux")]

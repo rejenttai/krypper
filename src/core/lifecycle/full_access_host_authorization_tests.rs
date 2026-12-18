@@ -53,6 +53,41 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
     assert!(result.sandbox_evidence.is_none());
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn direct_argv_relative_working_directory_keeps_host_current_directory_semantics() {
+    let workspace = tempfile::tempdir().expect("workspace fixture");
+    let host_current_directory = std::env::current_dir().expect("host current directory");
+    assert_ne!(workspace.path(), host_current_directory);
+    let mut session =
+        super::TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+    let task_id = session.create_task("relative host cwd").id();
+    let turn_id = {
+        let task = session.get_task_mut(task_id).expect("task");
+        task.transition(TaskState::Running).expect("running task");
+        let turn_id = task.create_turn().expect("turn");
+        task.transition_turn(turn_id, TurnState::Running)
+            .expect("running turn");
+        turn_id
+    };
+    session
+        .set_task_permission_mode(task_id, PermissionMode::FullAccess, true)
+        .expect("confirmed Full Access mode");
+    let request =
+        crate::tools::process::HostProcessRequest::new("/bin/pwd".into(), Vec::new(), ".".into())
+            .expect("relative direct-argv cwd");
+
+    let result = session
+        .run_full_access_host_process(task_id, turn_id, &request)
+        .expect("host process dispatch");
+
+    assert_eq!(result.outcome, crate::ProcessOutcome::Exited(0));
+    assert_eq!(
+        result.stdout.trim(),
+        host_current_directory.to_string_lossy()
+    );
+}
+
 #[test]
 fn start_gate_rejects_overlap_even_after_cancellation_until_runner_cleanup_returns() {
     let mut snapshot = TaskPermissionSnapshot {

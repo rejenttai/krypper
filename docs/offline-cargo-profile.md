@@ -25,8 +25,8 @@ and fail closed; descriptive metadata and model output do not grant access.
 
 ## Fixed profile
 
-Issue #178 implements `offline_cargo_test`. Its request may omit `test_filter`
-or include one literal test-name filter of at most 256 UTF-8 bytes. Empty values,
+The registered `offline_cargo_test` operation accepts an optional `test_filter`:
+one literal test-name filter of at most 256 UTF-8 bytes. Empty values,
 control characters, option-like values and over-limit values are rejected
 before process setup. The filter uses Rust's test harness literal substring
 matching; it is passed unchanged as one argument after Cargo's fixed `--`

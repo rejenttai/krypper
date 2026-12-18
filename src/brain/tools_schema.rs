@@ -130,6 +130,7 @@ pub(crate) fn workspace_plan_tool_definitions() -> Vec<Value> {
                     | "isolated_loopback_read_only_exec"
                     | "managed_connect_read_only_exec"
                     | "full_access_host_process"
+                    | "exec_command"
             )
         })
         .map(operation_tool_definition)

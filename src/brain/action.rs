@@ -499,7 +499,10 @@ mod full_access_host_process_action_tests {
         };
         assert_eq!(request.executable(), "/usr/bin/printf");
         assert_eq!(request.arguments(), &["%s", literal]);
-        assert_eq!(request.working_directory(), std::path::Path::new("/tmp"));
+        assert_eq!(
+            request.working_directory(),
+            Some(&std::path::PathBuf::from("/tmp"))
+        );
     }
 
     #[test]
@@ -520,5 +523,29 @@ mod full_access_host_process_action_tests {
                 Err(ModelError::InvalidArguments(_))
             ));
         }
+    }
+
+    #[test]
+    fn exec_command_accepts_only_codex_command_fields() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "shell":"/bin/sh", "login":false}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("parse Codex command fields");
+        let expected = crate::tools::process::HostProcessRequest::new_shell(
+            "printf x".into(),
+            None,
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert_eq!(action, WorkspaceAction::ExecCommand { request: expected });
+        assert!(action_from_call(
+            "exec_command",
+            &json!({"cmd":"printf x", "argv":["id"]}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .is_err());
     }
 }

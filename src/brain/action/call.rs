@@ -165,6 +165,34 @@ pub(crate) fn action_from_call(
             .map_err(ModelError::InvalidArguments)?;
             Ok(WorkspaceAction::FullAccessHostProcess { request })
         }
+        "exec_command" => {
+            let arguments =
+                checked_arguments(arguments, &["cmd", "shell", "login", "workdir"], &["cmd"])?;
+            let shell = arguments
+                .get("shell")
+                .map(|_| string_argument(arguments, "shell").map(str::to_owned))
+                .transpose()?;
+            let login = arguments
+                .get("login")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or(ModelError::InvalidArguments("login must be a boolean"))
+                })
+                .transpose()?;
+            let workdir = arguments
+                .get("workdir")
+                .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
+                .transpose()?;
+            let request = crate::tools::process::HostProcessRequest::new_shell(
+                string_argument(arguments, "cmd")?.to_owned(),
+                workdir,
+                shell,
+                login,
+            )
+            .map_err(ModelError::InvalidArguments)?;
+            Ok(WorkspaceAction::ExecCommand { request })
+        }
         "read_file" => {
             let arguments = checked_arguments(arguments, &["path"], &["path"])?;
             Ok(WorkspaceAction::ReadFile {

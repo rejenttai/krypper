@@ -149,12 +149,15 @@ impl<'a> ActionPermissionGate<'a> {
         action: &WorkspaceAction,
         extensions: Option<&TurnExtensions<'_>>,
     ) -> Result<Option<Box<dyn Any>>, GoalTurnError> {
-        if let WorkspaceAction::FullAccessHostProcess { .. } = action {
+        if matches!(
+            action,
+            WorkspaceAction::FullAccessHostProcess { .. } | WorkspaceAction::ExecCommand { .. }
+        ) {
             if self.mode != PermissionMode::FullAccess
                 || !session.task_has_confirmed_full_access(task_id)
             {
                 return Err(GoalTurnError::PermissionUnavailable {
-                    action: "full_access_host_process",
+                    action: workspace_action_name(action),
                 });
             }
             return self

@@ -1,8 +1,8 @@
 # Proposed Process-Execution Safety Boundary
 
-> **Historical design proposal (#176).** The observations below describe the inspected base revision, not current capabilities. Issues #178 and #78 implement the [fixed offline Cargo profile and bounded direct-argv profile](offline-cargo-profile.md); that document describes their actual authorization, host requirements, confinement, limits and verification. The broader contracts here remain a requirements reference, not a claim that every proposed feature is implemented.
+> **Historical design proposal.** The observations below describe the inspected base revision, not current capabilities. The [fixed offline Cargo profile and bounded direct-argv profile](offline-cargo-profile.md) describe their actual authorization, host requirements, confinement, limits and verification. The broader contracts here remain a requirements reference, not a claim that every proposed feature is implemented.
 >
-> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), and the [Unix Full Access host-process update](#unix-full-access-host-process-update) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
+> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), the [Unix Full Access host-process update](#unix-full-access-host-process-update), and the [Unix Full Access shell-command update](#unix-full-access-shell-command-update) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
 
 ## Current state at dcd22b53b176668ae4b5f134d98b21b84ce55f40
 
@@ -109,7 +109,7 @@ unless documented separately.
 
 ## Request, evidence, and acceptance
 
-This note responds to Issue [#176](https://github.com/rejenttai/rejentt/issues/176), “Define process-execution safety boundary before implementation.” Its structured request is:
+This proposal defines the process-execution safety boundary. Its structured request is:
 
 - **Objective:** define safe boundaries for a possible future process-execution capability before implementing an executor.
 - **Scope:** inspect product code and tests at the task base revision; separate observed behavior, proposals, and unresolved assumptions; define boundaries and contracts for command input and authorization, workspace and cwd, environment and secrets, sandbox readiness, approval, resources and output, identity and lifecycle, streaming, cancellation, signals and exit status, and errors/unknown outcomes; analyze path, symlink, injection, hostile-output and interruption risks; give concrete allowed/denied cases and focused tests; compare approaches, dependencies, platform assumptions, open questions, and a revisit trigger.
@@ -198,7 +198,7 @@ The proposed default sandbox has no network access. A future profile requiring n
 
 Before starting any child, the host must establish all required isolation and resource controls for the selected platform: private filesystem view, workspace-only write access, non-privileged identity, process-tree containment, network policy, and hard resource ceilings. Verify setup results, not just the presence/version of a sandbox executable. If a required namespace, mount, policy, limit, or containment primitive is unavailable or cannot be verified, return `sandbox_unavailable`/`sandbox_setup_failed` and start no child. Never fall back to direct `Command::spawn`, a shell, a weaker profile, or “best effort” confinement.
 
-For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. General process execution and macOS/Windows sandbox equivalents remain unspecified; Linux architectures outside the fixed profile fail closed.
+For the fixed Linux offline Cargo profile, the implementation uses user/mount/PID/network namespaces, a minimal filesystem view, seccomp, cgroup v2 controls, and optional Landlock filesystem-write restrictions. Seccomp filters syscalls rather than filesystem paths; Landlock ABI support varies, so unsupported kernels report the control as unavailable and continue only if every existing required control succeeds. A post-detection Landlock setup failure starts no payload. These mechanisms solve different parts of the boundary and still require provisioned-host behavioral evidence. Sandboxed general shell execution and macOS/Windows sandbox equivalents remain unimplemented; Linux architectures outside the fixed profile fail closed.
 
 ## Bounds, output, lifecycle, and outcomes
 
@@ -300,6 +300,28 @@ undetected, so the flag is not a tree-wide cleanup guarantee. Mode snapshots and
 confirmation are task-local and absent after checkpoint restore. Linux host tests
 remain the only executed evidence so far; the macOS supervision path has a native
 test but has not yet been run on macOS.
+
+## Unix Full Access shell-command update
+
+The registered `exec_command` tool carries Codex-compatible `cmd`, `shell`,
+`login`, and `workdir` fields through the existing Brain → Harness → TaskSession
+path. It selects a supported shell kind from model input, then resolves the
+executable from the user shell or host paths; shell input is not executed as a
+path. Login shell behavior defaults to enabled. An omitted or empty `workdir`
+uses the captured task workspace; a relative path is resolved from that root.
+
+This command currently reuses the Full Access Unix process-group supervisor.
+Task-level trusted Full Access confirmation is required before provider startup,
+and `Ask` mode does not turn a prompt approval into host execution. The command
+still has the host user's filesystem and network access without Rejentt
+confinement. The CLI and current local-Ollama TUI route reach the shared action
+and TaskSession authority. The App Server remains initialization-only.
+
+This adaptation is not yet Codex unified-exec parity: sandboxed general shell
+execution, separate approval policy, rules/scoped grants, PTY, `write_stdin`,
+yield/resume, background process sessions, Windows process execution, and the
+matching macOS/Windows security-boundary evidence remain open. No automatic
+unconfined fallback is provided when a sandboxed request is unavailable.
 
 ## Disposable bounded-workspace update
 

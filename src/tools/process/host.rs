@@ -1,8 +1,10 @@
 //! Direct host execution for a task with explicit Full Access confirmation.
 //!
-//! This module never parses shell text and does not create a filesystem, network, syscall, or
-//! credential sandbox. Unix process-group supervision bounds retained output and lifetime and
-//! cleans up descendants that remain in the launched process group.
+//! This module does not create a filesystem, network, syscall, or credential sandbox. Direct argv
+//! remains literal. Shell text is accepted only through the separate Codex-compatible command
+//! request and only reaches the host after TaskSession's Full Access authorization.
+
+mod shell;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
 #[cfg(unix)]
@@ -39,13 +41,24 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 #[cfg(unix)]
 const CLEANUP_WAIT: Duration = Duration::from_millis(500);
 
-/// One bounded direct-argv request. Its working directory may be anywhere the current OS user
-/// can access; it is not resolved through a Rejentt workspace root.
+/// A direct-argv or shell-command request for the Full Access host supervisor.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct HostProcessRequest {
-    executable: String,
-    arguments: Vec<String>,
-    working_directory: PathBuf,
+    invocation: HostProcessInvocation,
+    working_directory: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum HostProcessInvocation {
+    DirectArgv {
+        executable: String,
+        arguments: Vec<String>,
+    },
+    ShellCommand {
+        command: String,
+        shell: Option<String>,
+        login: Option<bool>,
+    },
 }
 
 impl HostProcessRequest {
@@ -83,25 +96,96 @@ impl HostProcessRequest {
             );
         }
         Ok(Self {
-            executable,
-            arguments,
-            working_directory: PathBuf::from(working_directory),
+            invocation: HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            },
+            working_directory: Some(PathBuf::from(working_directory)),
         })
     }
 
-    #[cfg(any(test, unix))]
+    /// Validate a shell command using the pinned Codex shell-selection and argument convention.
+    /// The shell path selects a supported shell type; it is not executed as a model-supplied path.
+    pub fn new_shell(
+        command: String,
+        working_directory: Option<String>,
+        shell: Option<String>,
+        login: Option<bool>,
+    ) -> Result<Self, &'static str> {
+        if command.contains('\0') {
+            return Err("cmd must not contain NUL bytes");
+        }
+        if shell.as_ref().is_some_and(|shell| shell.contains('\0')) {
+            return Err("shell must not contain NUL bytes");
+        }
+        let working_directory =
+            working_directory.filter(|working_directory| !working_directory.is_empty());
+        if working_directory
+            .as_ref()
+            .is_some_and(|working_directory| working_directory.contains('\0'))
+        {
+            return Err("workdir must not contain NUL bytes");
+        }
+        Ok(Self {
+            invocation: HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            },
+            working_directory: working_directory.map(PathBuf::from),
+        })
+    }
+
+    #[cfg(test)]
     pub(crate) fn executable(&self) -> &str {
-        &self.executable
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv { executable, .. } => executable,
+            HostProcessInvocation::ShellCommand { .. } => "",
+        }
     }
 
-    #[cfg(any(test, unix))]
+    #[cfg(test)]
     pub(crate) fn arguments(&self) -> &[String] {
-        &self.arguments
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv { arguments, .. } => arguments,
+            HostProcessInvocation::ShellCommand { .. } => &[],
+        }
     }
 
     #[cfg(any(test, unix))]
-    pub(crate) fn working_directory(&self) -> &PathBuf {
-        &self.working_directory
+    #[cfg(test)]
+    pub(crate) fn working_directory(&self) -> Option<&PathBuf> {
+        self.working_directory.as_ref()
+    }
+
+    pub(crate) fn resolve_working_directory(&self, workspace_root: &std::path::Path) -> Self {
+        let mut request = self.clone();
+        if matches!(self.invocation, HostProcessInvocation::ShellCommand { .. }) {
+            request.working_directory = Some(match self.working_directory.as_deref() {
+                Some(path) if path.is_absolute() => path.to_path_buf(),
+                Some(path) => workspace_root.join(path),
+                None => workspace_root.to_path_buf(),
+            });
+        }
+        request
+    }
+
+    fn command(&self) -> io::Result<Command> {
+        match &self.invocation {
+            HostProcessInvocation::DirectArgv {
+                executable,
+                arguments,
+            } => {
+                let mut command = Command::new(executable);
+                command.args(arguments);
+                Ok(command)
+            }
+            HostProcessInvocation::ShellCommand {
+                command,
+                shell,
+                login,
+            } => shell::command(shell.as_deref(), command, login.unwrap_or(true)),
+        }
     }
 }
 
@@ -334,10 +418,31 @@ fn run_with_limits_and_observer(
         ));
     }
 
-    let mut command = Command::new(request.executable());
+    let mut command = match request.command() {
+        Ok(command) => command,
+        Err(error) => {
+            return host_result(
+                HostResultDetails::empty(
+                    ProcessOutcome::SpawnFailed,
+                    output_limit,
+                    started.elapsed().as_millis() as u64,
+                )
+                .with_diagnostic(error.to_string()),
+            )
+        }
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return host_result(
+            HostResultDetails::empty(
+                ProcessOutcome::SpawnFailed,
+                output_limit,
+                started.elapsed().as_millis() as u64,
+            )
+            .with_diagnostic("task workspace is unavailable for shell execution"),
+        );
+    };
     command
-        .args(request.arguments())
-        .current_dir(request.working_directory())
+        .current_dir(working_directory)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -919,6 +1024,57 @@ mod tests {
 
         assert_eq!(request.executable(), "/usr/bin/printf");
         assert_eq!(request.arguments()[1], "literal; text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicitly_authorized_shell_request_executes_command_text_with_codex_shell_arguments() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new_shell(
+            "printf 'rejentt-shell:%s' 'actual'; printf ':shell'".into(),
+            Some("/tmp".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(result.stdout, "rejentt-shell:actual:shell");
+        assert!(result.cleanup_confirmed);
+        assert!(result.succeeded());
+        assert!(result.sandbox_evidence.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_codex_shell_command_is_valid_and_runs_through_the_host_supervisor() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new_shell(
+            String::new(),
+            Some("/tmp".into()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("an empty command is valid shell input");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert!(result.cleanup_confirmed);
     }
 
     #[test]

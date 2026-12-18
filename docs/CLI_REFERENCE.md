@@ -146,18 +146,19 @@ controlling-terminal `yes` for each direct-argv action. The fixed
 while Risk-based permits only the fixed offline profile when the user roots
 are configured. Missing TTY or denied approval prevents dispatch. Full Access
 does not auto-grant either sandbox process action: fixed Cargo still requires
-its exact per-action prompt, and direct argv remains unavailable in Full Access.
+its exact per-action prompt, and offline direct argv remains unavailable in Full Access.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
 continues to report the selected permission mode and Unix host-process path.
 
-Full Access is supported on Linux and macOS for the CLI registered
-direct-argv host process action. The TUI additionally requires its built-in
-local Ollama route. Before provider startup, the CLI displays the risk and requires
+Full Access direct-argv and `exec_command` shell paths are implemented and
+Linux-supported for the CLI. The macOS code path is implemented, but native
+macOS process execution has not yet been verified. The TUI additionally
+requires its built-in local Ollama route. Before provider startup, the CLI displays the risk and requires
 the user to type `yes` in the controlling terminal for that task. A saved
 preference or `--permission-mode full-access` alone is not authorization. If
 the terminal is unavailable or the user declines, the task stops before the
-provider starts. The action runs as the current OS user with inherited
+provider starts. These host actions run as the current OS user with inherited
 environment, filesystem and network access; Rejentt provides no process
 sandbox, workspace boundary, or egress restriction for it. Outer OS/container
 policy still applies, and Full Access does not grant root. Checkpoint restore
@@ -170,6 +171,13 @@ selection does not widen it or the bounded offline read-only profile.
 Captured host-process output may be sent to the selected AI provider in the
 next request, so commands that read local secrets can expose them to that
 provider or over the process's unrestricted network access.
+
+`exec_command` accepts Codex's `cmd`, optional `shell`, `login`, and `workdir`
+fields and uses the TaskSession workspace when `workdir` is omitted. Its current
+implementation is a synchronous Unix host process: PTY, `write_stdin`,
+background-session resume, and sandboxed general shell execution remain
+unimplemented. Ask mode does not silently route it to host execution; the tool
+is unavailable unless the whole task was explicitly confirmed for Full Access.
 
 ### Verified planning and correction
 
