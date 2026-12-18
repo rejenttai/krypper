@@ -1,7 +1,7 @@
 //! Native, time-based working indicator. A caller must supply actual active
 //! lifecycle transitions. This module never starts or completes a task.
 //!
-//! Observable reference: animated activity dot, terminal-palette shimmer,
+//! Observable reference: animated activity dot, theme-palette shimmer,
 //! compact elapsed time, low-color blink and reduced-motion fallback. Keep
 //! rendering and motion separate from the runtime's event/permission authority.
 
@@ -25,8 +25,10 @@ struct Phase {
 #[derive(Clone)]
 pub(crate) struct WorkingStatus {
     row: Text,
+    strip: View,
     phase: Rc<RefCell<Option<Phase>>>,
     room: Rc<Cell<bool>>,
+    notice: Rc<RefCell<Vec<Span<'static>>>>,
     timer: Rc<Cell<Option<TimerId>>>,
     origin: Instant,
     motion: bool,
@@ -43,14 +45,23 @@ impl WorkingStatus {
     }
 
     fn with_motion(app: &App, motion: bool, truecolor: bool) -> Self {
+        let row = Text::new(app, "")
+            .height(1)
+            .min_width(0)
+            .grow(1.0)
+            .truncate(true);
+        let strip = View::new(app)
+            .row()
+            .height(1)
+            .shrink(0.0)
+            .child(&row)
+            .visible(false);
         Self {
-            row: Text::new(app, "")
-                .height(1)
-                .shrink(0.0)
-                .truncate(true)
-                .visible(false),
+            row,
+            strip,
             phase: Rc::new(RefCell::new(None)),
             room: Rc::new(Cell::new(true)),
+            notice: Rc::new(RefCell::new(Vec::new())),
             timer: Rc::new(Cell::new(None)),
             origin: app.now(),
             motion,
@@ -58,13 +69,24 @@ impl WorkingStatus {
         }
     }
 
-    pub(crate) fn widget(&self) -> &Text {
-        &self.row
+    pub(crate) fn widget(&self) -> &View {
+        &self.strip
+    }
+
+    pub(crate) fn has_notice(&self) -> bool {
+        !self.notice.borrow().is_empty()
     }
 
     pub(crate) fn set_room(&self, room: bool) {
         self.room.set(room);
-        self.row.visible(room && self.phase.borrow().is_some());
+        self.strip
+            .visible(room && (self.phase.borrow().is_some() || !self.notice.borrow().is_empty()));
+    }
+
+    pub(crate) fn notice(&self, app: &App, spans: Vec<Span<'static>>) {
+        *self.notice.borrow_mut() = spans;
+        self.set_room(self.room.get());
+        self.paint(app);
     }
 
     /// Only call on an authoritative start/resume, never just because a
@@ -128,39 +150,52 @@ impl WorkingStatus {
     /// Remove the busy row and cancel its timer on terminal outcome.
     pub(crate) fn stop(&self, app: &App) {
         self.phase.borrow_mut().take();
+        self.notice.borrow_mut().clear();
         if let Some(timer) = self.timer.take() {
             app.cancel_timer(timer);
         }
-        self.row.visible(false).set_text("");
+        self.row.set_text("");
+        self.set_room(self.room.get());
     }
 
     fn paint(&self, app: &App) {
         let Some(phase) = *self.phase.borrow() else {
+            self.row.set_text(self.notice.borrow().clone());
             return;
         };
         if !self.room.get() {
             return;
         }
         let now = app.now();
-        let palette = app.palette().and_then(|p| p.foreground.zip(p.background));
-        let colors = if self.truecolor { palette } else { None };
-        if phase.loading {
+        let theme = app.theme();
+        let colors = self
+            .truecolor
+            .then_some((theme.foreground, theme.background));
+        let mut spans = if phase.loading {
             let glyph =
                 spinner::loading_glyph(now.saturating_duration_since(phase.started), self.motion);
-            self.row.set_text(format!("{glyph} {}", phase.heading));
-            return;
+            vec![Span::raw(format!("{glyph} {}", phase.heading))]
+        } else {
+            status_spans(
+                phase.heading,
+                now.saturating_duration_since(phase.started),
+                now.saturating_duration_since(phase.heading_since),
+                now.saturating_duration_since(self.origin),
+                phase.interruptible,
+                self.motion,
+                self.truecolor,
+                colors,
+                phase.outgoing,
+            )
+        };
+        let notice = self.notice.borrow();
+        if !notice.is_empty() {
+            spans.push(Span::styled(
+                " · ",
+                Style::new().fg(crate::RejenttDark::SECONDARY),
+            ));
+            spans.extend(notice.iter().cloned());
         }
-        let spans = status_spans(
-            phase.heading,
-            now.saturating_duration_since(phase.started),
-            now.saturating_duration_since(phase.heading_since),
-            now.saturating_duration_since(self.origin),
-            phase.interruptible,
-            self.motion,
-            self.truecolor,
-            colors,
-            phase.outgoing,
-        );
         self.row.set_text(spans);
     }
 }
@@ -226,14 +261,14 @@ mod tests {
         let status = WorkingStatus::with_motion(&app, true, false);
         app.root().add(status.widget());
         status.start_loading(&app);
-        assert!(status.widget().text().starts_with("⠋ Starting task"));
+        assert!(status.row.text().starts_with("⠋ Starting task"));
         app.advance(Duration::from_millis(128));
-        assert!(status.widget().text().starts_with("⠙ Starting task"));
+        assert!(status.row.text().starts_with("⠙ Starting task"));
         status.start(&app);
-        assert!(status.widget().text().starts_with("• Working (0s"));
+        assert!(status.row.text().starts_with("• Working (0s"));
         status.stop(&app);
         app.advance(Duration::from_secs(1));
-        assert!(status.widget().text().is_empty());
+        assert!(status.row.text().is_empty());
         assert!(status.timer.get().is_none());
     }
 
@@ -244,23 +279,23 @@ mod tests {
         app.root().add(status.widget());
         assert!(!status.widget().is_visible());
         status.start(&app);
-        assert!(status.widget().text().starts_with("• Working"));
+        assert!(status.row.text().starts_with("• Working"));
         app.advance(Duration::from_millis(640));
-        assert!(status.widget().text().starts_with("◦ Working"));
+        assert!(status.row.text().starts_with("◦ Working"));
         app.advance(Duration::from_millis(640));
-        assert!(status.widget().text().starts_with("• Working"));
+        assert!(status.row.text().starts_with("• Working"));
         status.stop(&app);
         assert!(!status.widget().is_visible());
         assert!(status.timer.get().is_none());
         app.advance(Duration::from_secs(2));
-        assert!(status.widget().text().is_empty());
+        assert!(status.row.text().is_empty());
 
         let reduced = WorkingStatus::with_motion(&app, false, false);
         app.root().add(reduced.widget());
         reduced.start(&app);
-        assert!(reduced.widget().text().starts_with("Working"));
+        assert!(reduced.row.text().starts_with("Working"));
         app.advance(Duration::from_secs(1));
-        assert!(reduced.widget().text().contains("1s"));
+        assert!(reduced.row.text().contains("1s"));
         reduced.stop(&app);
     }
 
@@ -305,6 +340,38 @@ mod tests {
     }
 
     #[test]
+    fn heading_uses_app_theme_without_a_terminal_palette() {
+        let app = TestApp::with_options(
+            80,
+            24,
+            AppOptions::default().with_theme(crate::RejenttDark::theme()),
+        );
+        let status = WorkingStatus::with_motion(&app, true, true);
+        app.root().add(status.widget());
+        status.start(&app);
+        app.advance(Duration::from_millis(1000));
+        status.paint(&app);
+        let frame = app.render();
+        let rect = status.row.rect();
+        let theme = app.theme();
+        let expected = status_spans(
+            "Working",
+            Duration::from_millis(1000),
+            Duration::from_millis(1000),
+            Duration::from_millis(1000),
+            true,
+            true,
+            true,
+            Some((theme.foreground, theme.background)),
+            None,
+        );
+        let cell = frame
+            .cell(rect.screen_x as u32 + 2, rect.screen_y as u32)
+            .unwrap();
+        assert_eq!(cell.fg, expected[1].style.fg.unwrap());
+    }
+
+    #[test]
     fn heading_changes_and_compact_visibility_preserve_elapsed_clock() {
         let app = TestApp::new(80, 24);
         let status = WorkingStatus::with_motion(&app, true, false);
@@ -312,15 +379,15 @@ mod tests {
         status.start(&app);
         app.advance(Duration::from_secs(2));
         status.update(&app, "Exploring files", true);
-        assert!(status.widget().text().contains("Exploring files (2s"));
+        assert!(status.row.text().contains("Exploring files (2s"));
         status.set_room(false);
         assert!(!status.widget().is_visible());
         app.advance(Duration::from_secs(1));
         status.set_room(true);
         status.paint(&app);
-        assert!(status.widget().text().contains("3s"));
+        assert!(status.row.text().contains("3s"));
         status.update(&app, "Cancelling", false);
-        assert!(!status.widget().text().contains("esc to interrupt"));
+        assert!(!status.row.text().contains("esc to interrupt"));
         status.stop(&app);
         assert_eq!(elapsed_label(3661), "1h 01m 01s");
     }

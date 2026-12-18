@@ -16,9 +16,7 @@ use rejentt::cli::{
     LocalReadWorkspace, TuiMessageTurn,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
-use rejentt::streaming::{
-    StreamEnvelope, StreamEvent, TaskActivityKind, TaskInvocationOutcome, TaskPhase,
-};
+use rejentt::streaming::{StreamEnvelope, StreamEvent, TaskInvocationOutcome, TaskPhase};
 use std::cell::RefCell;
 use std::io;
 use std::path::Path;
@@ -53,7 +51,7 @@ impl Host {
 }
 
 enum Update {
-    Event(StreamEnvelope),
+    Event(StreamEnvelope, Instant),
     Finished(io::Result<TuiMessageTurn>),
 }
 
@@ -61,15 +59,17 @@ struct Running {
     rx: Receiver<Update>,
     cancellation: LocalReadCancellation,
     worker: JoinHandle<()>,
-    activity: Option<Text>,
-    pending_finish: Option<io::Result<TuiMessageTurn>>,
-    prompt: Text,
+    prompt: View,
+    prompt_time: Option<Text>,
     submitted: Option<String>,
     projection: Projection,
+    started: Option<Instant>,
+    elapsed_success: Option<Duration>,
     assistant: Option<AssistantMessage>,
     assistant_visible: bool,
     assistant_blocked: bool,
     assistant_decision: Option<u64>,
+    pending_finish: Option<io::Result<TuiMessageTurn>>,
 }
 
 #[derive(Default)]
@@ -80,9 +80,7 @@ struct Projection {
     last_decision: Option<u64>,
     progress: Option<(u64, u8)>,
     usage: Option<String>,
-    activity_count: u64,
-    last_activity_position: Option<u64>,
-    last_activity: &'static str,
+    token_label: Option<String>,
 }
 
 impl Projection {
@@ -103,6 +101,7 @@ impl Projection {
                 self.last_decision = None;
                 self.progress = None;
                 self.usage = None;
+                self.token_label = None;
                 true
             }
             StreamEvent::TaskPhaseChanged {
@@ -136,21 +135,9 @@ impl Projection {
                         .is_some_and(|(active, stage)| active == *decision && stage < 2)
                     && !text.is_empty()
             }
-            StreamEvent::TaskActivityRecorded {
-                task_id,
-                turn_id,
-                activity_position,
-                kind,
-                ..
-            } if self.task.as_ref() == Some(task_id)
-                && self.turn.as_ref() == Some(turn_id)
-                && self
-                    .last_activity_position
-                    .is_none_or(|prior| *activity_position > prior) =>
+            StreamEvent::TaskActivityRecorded { task_id, .. }
+                if self.task.as_ref() == Some(task_id) =>
             {
-                self.last_activity_position = Some(*activity_position);
-                self.activity_count = self.activity_count.saturating_add(1);
-                self.last_activity = activity_label(kind.clone());
                 true
             }
             StreamEvent::TaskOutcome {
@@ -176,6 +163,11 @@ impl Projection {
                     return false;
                 }
                 self.last_decision = Some(usage.decision);
+                self.token_label = provider_token_label(
+                    usage.total_tokens,
+                    usage.prompt_tokens,
+                    usage.completion_tokens,
+                );
                 self.usage = usage.has_aggregate_counts().then(|| {
                     let count = |n: Option<u64>| n.map_or_else(|| "?".into(), |v| v.to_string());
                     format!(
@@ -190,6 +182,38 @@ impl Projection {
             }
         }
     }
+}
+
+// Compact decimal presentation only; never combine or reclassify counts.
+fn compact_token_count(count: u64) -> String {
+    let (unit, suffix, decimals) = match count {
+        0..=999 => return count.to_string(),
+        1_000..=9_999 => (1_000, 'k', 2),
+        10_000..=99_999 => (1_000, 'k', 1),
+        100_000..=999_999 => return format!("{}k", count / 1_000),
+        1_000_000..=9_999_999 => (1_000_000, 'm', 2),
+        _ => (1_000_000, 'm', 1),
+    };
+    format!("{:.decimals$}{suffix}", count as f64 / f64::from(unit))
+}
+
+fn provider_token_label(
+    total: Option<u64>,
+    input: Option<u64>,
+    output: Option<u64>,
+) -> Option<String> {
+    let count = match (total, input, output) {
+        (Some(total), _, _) => format!("{} tokens", compact_token_count(total)),
+        (None, Some(input), Some(output)) => format!(
+            "{} in · {} out",
+            compact_token_count(input),
+            compact_token_count(output)
+        ),
+        (None, Some(input), None) => format!("{} input tokens", compact_token_count(input)),
+        (None, None, Some(output)) => format!("{} output tokens", compact_token_count(output)),
+        (None, None, None) => return None,
+    };
+    Some(format!("{count} · last decision"))
 }
 
 // Only fixed labels; an operation proposal is not a dispatched action.
@@ -209,17 +233,6 @@ fn phase_label(phase: &TaskPhase) -> &'static str {
     }
 }
 
-fn activity_label(kind: TaskActivityKind) -> &'static str {
-    match kind {
-        TaskActivityKind::FileRead | TaskActivityKind::FileRangeRead => "File read",
-        TaskActivityKind::DirectoryListed => "Directory listed",
-        TaskActivityKind::TextSearched | TaskActivityKind::TreeTextSearched => "Text search",
-        TaskActivityKind::ActionFailed => "Action failed",
-        TaskActivityKind::BudgetExhausted => "Action budget exhausted",
-        _ => "Activity recorded",
-    }
-}
-
 pub(crate) struct Chat {
     shell: Shell,
     host: Host,
@@ -230,7 +243,7 @@ pub(crate) struct Chat {
     timer: Option<TimerId>,
     title: TitleStatus,
     invocations: usize,
-    last_unstarted_prompt: Option<Text>,
+    last_unstarted_prompt: Option<View>,
 }
 
 impl Chat {
@@ -422,6 +435,8 @@ impl Chat {
             MenuAction::Select(route) => {
                 if self.running.is_none() {
                     self.host.route = Some(route);
+                    self.shell.set_tokens(None);
+                    self.notice(app, "");
                     self.close_menu(app);
                     self.idle_footer();
                 }
@@ -446,16 +461,29 @@ impl Chat {
 
     fn idle_footer(&self) {
         let label = self.host.route.as_ref().map_or_else(
-            || "Manual model required · Ctrl+P commands".to_owned(),
+            || "Manual model required · ".to_owned(),
             |route| {
                 format!(
-                    "{} · {} · Ask / read-only · Ctrl+P commands",
+                    "{} · {} · Ask / read-only · ",
                     safe_text(&route.provider),
                     safe_text(&route.model),
                 )
             },
         );
-        self.shell.footer.set_text(label);
+        self.shell
+            .footer
+            .set_text(crate::RejenttDark::shortcut(label, "Ctrl+P", " commands"));
+    }
+
+    fn notice(&self, app: &App, text: impl Into<String>) {
+        let text = text.into();
+        let spans = if text.is_empty() {
+            Vec::new()
+        } else {
+            vec![Span::styled(text, Style::new().fg(app.theme().muted))]
+        };
+        self.shell.status.notice(app, spans);
+        self.shell.resize(app.size().0, app.size().1);
     }
 
     fn open_command(&mut self, app: &App, command: Command) {
@@ -469,15 +497,16 @@ impl Chat {
             self.slash.close(app);
             self.shell.draft.set_text("");
         } else {
-            self.shell
-                .footer
-                .set_text("Command unavailable while working");
+            self.notice(app, "Command unavailable while working");
         }
     }
 
     fn submit(state: &Rc<RefCell<Self>>, app: &App) {
         let mut chat = state.borrow_mut();
         let goal = chat.shell.draft.text();
+        if goal.trim().is_empty() {
+            return;
+        }
         if let Some(command) = Command::parse(&goal) {
             chat.open_command(app, command);
             return;
@@ -486,27 +515,21 @@ impl Chat {
         // the completion overlay visible after committing the draft.
         chat.slash.close(app);
         if chat.running.is_some() {
-            // The streaming frontend does not admit follow-up work. Keep the
-            // draft editable until the runtime owns that decision.
-            chat.shell
-                .footer
-                .set_text("Task active · draft retained · Esc to interrupt");
+            // Do not silently submit a second independent invocation or
+            // represent it as steering. Keep the user's pending draft intact.
+            chat.notice(app, "Task active · draft retained · Esc to interrupt");
             return;
         }
         if chat.invocations >= MAX_INVOCATIONS {
-            chat.shell
-                .footer
-                .set_text("Pilot history limit · restart to continue");
+            chat.notice(app, "Pilot history limit · restart to continue");
             return;
         }
         let Some(route) = chat.host.route.clone() else {
             chat.idle_footer();
             return;
         };
-        if goal.trim().is_empty() || goal.len() > 4096 || safe_text(&goal) != goal {
-            chat.shell
-                .footer
-                .set_text("Enter a nonempty, bounded message");
+        if goal.len() > 4096 || safe_text(&goal) != goal {
+            chat.notice(app, "Enter a nonempty, bounded message");
             return;
         }
         let workspace = chat.host.workspace.clone();
@@ -523,40 +546,41 @@ impl Chat {
                     &worker_goal,
                     &worker_control,
                     &mut |event| {
-                        tx.send(Update::Event(event))
+                        tx.send(Update::Event(event, Instant::now()))
                             .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
                     },
                 );
                 let _ = tx.send(Update::Finished(result));
             });
         let Ok(worker) = worker else {
-            chat.shell.footer.set_text("Could not start task worker");
+            chat.notice(app, "Could not start task worker");
             return;
         };
         chat.invocations += 1;
-        let prompt = Text::new(app, format!("❯ {goal}"))
-            .wrap(WrapMode::Word)
-            .shrink(0.0);
+        let time = chat.shell.message_clock.capture(app);
+        let prompt = crate::RejenttDark::submitted_prompt(app, &goal, time.as_ref());
         // Keep the submitted text visible in history even if setup fails.
         chat.shell.transcript.add(&prompt);
         chat.shell.draft.set_text("");
         chat.title.set(app, TitleMode::Working);
-        chat.shell.footer.set_text("Starting task…");
+        chat.shell.set_tokens(None);
         chat.shell.status.start_loading(app);
         chat.shell.resize(app.size().0, app.size().1);
         chat.running = Some(Running {
             rx,
             cancellation,
             worker,
-            activity: None,
             pending_finish: None,
             prompt,
+            prompt_time: time,
             submitted: Some(goal),
             projection: Projection::default(),
             assistant: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
+            started: None,
+            elapsed_success: None,
         });
         let tick = state.clone();
         chat.timer = Some(app.set_interval(TICK, move |cx| {
@@ -572,9 +596,16 @@ impl Chat {
             running.cancellation.request();
             self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
-            self.shell
-                .footer
-                .set_text("Cancellation requested… · Ctrl+C to exit");
+            let prefix = if running.started.is_none() {
+                "Cancellation requested… · "
+            } else {
+                ""
+            };
+            self.shell.status.notice(
+                app,
+                crate::RejenttDark::shortcut(prefix, "Ctrl+C", " to exit"),
+            );
+            self.shell.resize(app.size().0, app.size().1);
         }
     }
 
@@ -587,7 +618,7 @@ impl Chat {
                 break;
             }
             match running.rx.try_recv() {
-                Ok(Update::Event(envelope)) => {
+                Ok(Update::Event(envelope, received_at)) => {
                     if !running.projection.accept(&envelope.event) {
                         continue;
                     }
@@ -596,17 +627,22 @@ impl Chat {
                             if let Some(mut prior) = running.assistant.take() {
                                 let _ = prior.interrupt();
                             }
-                            running.activity = None;
-                            running.projection.activity_count = 0;
                             running.assistant_visible = false;
                             running.assistant_blocked = false;
                             running.assistant_decision = None;
                             running.submitted.take();
+                            self.shell.set_tokens(None);
+                            running.started.get_or_insert(received_at);
+                            running.elapsed_success = None;
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
                                 self.shell.status.update(app, "Cancelling", false);
+                                self.shell.status.notice(
+                                    app,
+                                    crate::RejenttDark::shortcut("", "Ctrl+C", " to exit"),
+                                );
                             } else {
-                                self.shell.footer.set_text("Usage unavailable");
+                                self.notice(app, "Usage unavailable");
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
@@ -627,8 +663,6 @@ impl Chat {
                                 if let Some(mut prior) = running.assistant.take() {
                                     let _ = prior.interrupt();
                                 }
-                                running.activity = None;
-                                running.projection.activity_count = 0;
                                 running.assistant_decision = None;
                                 running.assistant_visible = false;
                                 running.assistant_blocked = false;
@@ -655,50 +689,45 @@ impl Chat {
                                 continue;
                             }
                             running.assistant_decision = Some(decision);
-                            if running.assistant.is_none() {
-                                // Freeze the preceding activity group before
-                                // mounting the next chronological answer.
-                                running.activity = None;
-                                running.projection.activity_count = 0;
-                            }
                             let message = running.assistant.get_or_insert_with(|| {
-                                AssistantMessage::mount(
+                                let time = self.shell.message_clock.capture(app);
+                                AssistantMessage::mount_timed(
                                     app,
                                     &self.shell.transcript,
                                     MAX_REPLY_BYTES,
+                                    time.as_ref(),
                                 )
                             });
                             // The 16-KiB total limit is below the 32-KiB paint queue.
                             // The sync_channel provides bounded host backpressure.
                             running.assistant_blocked = message.append(&text).is_err();
                         }
-                        StreamEvent::TaskActivityRecorded { .. } => {
-                            let activity = running.activity.get_or_insert_with(|| {
-                                let row = Text::new(app, "")
-                                    .fg(app.theme().muted)
-                                    .wrap(WrapMode::Word)
-                                    .shrink(0.0);
-                                self.shell.transcript.add(&row);
-                                row
-                            });
-                            activity.set_text(format!(
-                                "• {} activities · {}",
-                                running.projection.activity_count, running.projection.last_activity
-                            ));
-                        }
-                        StreamEvent::TaskOutcome { .. } => {
+                        // The history event remains authoritative, but only
+                        // phase/outcome signals drive live presentation.
+                        StreamEvent::TaskActivityRecorded { .. } => {}
+                        StreamEvent::TaskOutcome {
+                            turn_id, outcome, ..
+                        } => {
+                            if outcome == TaskInvocationOutcome::Succeeded
+                                && running.projection.turn.as_ref() == Some(&turn_id)
+                            {
+                                running.elapsed_success = running
+                                    .started
+                                    .and_then(|start| received_at.checked_duration_since(start));
+                            }
                             self.shell.status.stop(app);
                             self.shell.resize(app.size().0, app.size().1);
                         }
                         _ => {
+                            self.shell
+                                .set_tokens(running.projection.token_label.as_deref());
                             if !running.cancellation.requested() {
-                                self.shell.footer.set_text(
-                                    running
-                                        .projection
-                                        .usage
-                                        .as_deref()
-                                        .unwrap_or("Usage unavailable"),
-                                );
+                                let usage = if running.projection.token_label.is_some() {
+                                    ""
+                                } else {
+                                    "Usage unavailable"
+                                };
+                                self.notice(app, usage);
                             }
                         }
                     }
@@ -803,15 +832,26 @@ impl Chat {
                                 let _ = prior.interrupt();
                             }
                         }
+                        let time = self.shell.message_clock.capture(app);
                         let message = assistant.get_or_insert_with(|| {
-                            AssistantMessage::mount(app, &self.shell.transcript, MAX_REPLY_BYTES)
+                            AssistantMessage::mount_timed(
+                                app,
+                                &self.shell.transcript,
+                                MAX_REPLY_BYTES,
+                                time.as_ref(),
+                            )
                         });
                         label = if message.complete(&reply.text).is_ok() {
                             assistant.take();
+                            if !delivery_incomplete {
+                                if let Some(elapsed) = running.elapsed_success {
+                                    add_worked_line(app, &self.shell.transcript, elapsed);
+                                }
+                            }
                             if reply.truncated {
                                 "Completed · Reply truncated (4096 characters)"
                             } else {
-                                "Completed"
+                                ""
                             }
                         } else {
                             "Reply could not be displayed"
@@ -835,8 +875,8 @@ impl Chat {
         if rejected_before_start {
             if let Some(goal) = submitted {
                 self.invocations = self.invocations.saturating_sub(1);
-                if let Some(activity) = running.activity {
-                    activity.detach();
+                if let Some(time) = running.prompt_time {
+                    time.detach();
                 }
                 if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
@@ -860,12 +900,12 @@ impl Chat {
                 }
             }
         }
-        let mut summary = match projection.usage {
-            Some(usage) => format!("{label} · {usage}"),
-            None => label.to_owned(),
-        };
+        let mut summary = label.to_owned();
         if delivery_incomplete {
-            summary.push_str(" · Live updates interrupted");
+            if !summary.is_empty() {
+                summary.push_str(" · ");
+            }
+            summary.push_str("Live updates interrupted");
         }
         self.title.set(
             app,
@@ -875,7 +915,7 @@ impl Chat {
                 TitleMode::Idle
             },
         );
-        self.shell.footer.set_text(summary);
+        self.notice(app, summary);
     }
 
     // App::run consumes the handle and tears down all native widgets,
@@ -906,6 +946,17 @@ fn finish_worker_on_exit(worker: JoinHandle<()>) {
     }
     // Dropping the handle detaches the stalled worker only while the
     // executable exits. No further invocation can be started here.
+}
+
+fn add_worked_line(app: &App, transcript: &ScrollBox, elapsed: Duration) {
+    let note = Text::new(app, format!("Worked for {:.1}s", elapsed.as_secs_f64()))
+        .fg(crate::RejenttDark::SECONDARY)
+        .height(1)
+        .truncate(true)
+        .shrink(0.0)
+        .margin_edge(Edge::Top, 1);
+    crate::transcript_layout::align_message(app, &note);
+    transcript.add(&note);
 }
 
 // The same in-process invocation returns a canonical reply independently of
@@ -994,15 +1045,17 @@ mod tests {
             rx,
             cancellation: cancellation.clone(),
             worker: thread::spawn(|| {}),
-            activity: None,
-            prompt: Text::new(app, ""),
-            pending_finish: None,
+            prompt: crate::RejenttDark::submitted_prompt(app, "", None),
+            prompt_time: None,
             submitted: None,
             projection: Projection::default(),
+            started: None,
+            elapsed_success: None,
             assistant: None,
             assistant_visible: false,
             assistant_blocked: false,
             assistant_decision: None,
+            pending_finish: None,
         });
         cancellation
     }
@@ -1097,6 +1150,13 @@ mod tests {
             assert_eq!(
                 chat.borrow().shell.transcript.children().len(),
                 baseline + 1
+            );
+            let chat = chat.borrow();
+            let echo = chat.last_unstarted_prompt.as_ref().unwrap();
+            assert_eq!(
+                echo.children().len(),
+                1,
+                "unadmitted draft echo has no time"
             );
         }
     }
@@ -1342,29 +1402,295 @@ mod tests {
     }
 
     #[test]
-    fn activity_projection_rejects_replayed_and_foreign_turn_results() {
-        let mut projection = Projection::default();
-        let activity = |turn: &str, position| StreamEvent::TaskActivityRecorded {
-            task_id: "task".into(),
-            turn_id: turn.into(),
-            activity_position: position,
-            kind: TaskActivityKind::FileRead,
-            tool_call_id: None,
+    fn worked_duration_keeps_the_first_accepted_start_across_continued_turns() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let first = Instant::now();
+        for (sequence, seconds, event) in [
+            (
+                1,
+                0,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "first".into(),
+                },
+            ),
+            (
+                2,
+                8,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                },
+            ),
+            (
+                3,
+                12,
+                StreamEvent::TaskOutcome {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                    outcome: TaskInvocationOutcome::Succeeded,
+                },
+            ),
+        ] {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                first + Duration::from_secs(seconds),
+            ))
+            .unwrap();
+        }
+        chat.drain(&app);
+        let running = chat.running.as_ref().unwrap();
+        assert_eq!(running.elapsed_success, Some(Duration::from_secs(12)));
+        assert_eq!(running.started, Some(first));
+    }
+
+    #[test]
+    fn worked_line_has_one_blank_row_and_preserves_transcript_inset() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        let mut answer = AssistantMessage::mount(&app, &chat.shell.transcript, 4096);
+        answer.append("Response body").unwrap();
+        answer.paint_tick().unwrap();
+        let row = |text: &str, body: &str| {
+            text.lines()
+                .position(|line| line.starts_with(body))
+                .unwrap()
         };
-        assert!(projection.accept(&StreamEvent::TurnStarted {
-            task_id: "task".into(),
-            turn_id: "first".into(),
-        }));
-        assert!(projection.accept(&activity("first", 1)));
-        assert!(!projection.accept(&activity("first", 1)));
-        assert!(!projection.accept(&activity("foreign", 2)));
-        assert_eq!(projection.activity_count, 1);
-        assert!(projection.accept(&StreamEvent::TurnStarted {
-            task_id: "task".into(),
-            turn_id: "next".into(),
-        }));
-        assert!(!projection.accept(&activity("first", 2)));
-        assert!(projection.accept(&activity("next", 2)));
+        let preview = app.render().text();
+        let y = row(&preview, "     Response body");
+        answer.complete("Response body").unwrap();
+        add_worked_line(&app, &chat.shell.transcript, Duration::from_millis(550));
+        let final_frame = app.render().text();
+        assert_eq!(row(&final_frame, "     Response body"), y);
+        assert_eq!(row(&final_frame, "     Worked for 0.6s"), y + 2);
+        assert_eq!(final_frame.matches("Worked for").count(), 1);
+    }
+
+    #[test]
+    fn compact_counts_follow_reference_ranges_without_changing_scope() {
+        for (count, expected) in [
+            (999, "999"),
+            (1_000, "1.00k"),
+            (1_234, "1.23k"),
+            (12_345, "12.3k"),
+            (128_900, "128k"),
+            (1_234_567, "1.23m"),
+            (12_345_678, "12.3m"),
+        ] {
+            assert_eq!(compact_token_count(count), expected);
+        }
+        assert_eq!(
+            provider_token_label(None, Some(12_345), Some(999)).as_deref(),
+            Some("12.3k in · 999 out · last decision")
+        );
+        assert_eq!(
+            provider_token_label(Some(128_900), Some(12_345), None).as_deref(),
+            Some("128k tokens · last decision")
+        );
+    }
+
+    #[test]
+    fn token_labels_use_only_reported_counts_in_workspace_header() {
+        assert_eq!(provider_token_label(None, None, None), None);
+        assert_eq!(
+            provider_token_label(Some(95), Some(91), Some(4)).as_deref(),
+            Some("95 tokens · last decision")
+        );
+        let split = provider_token_label(None, Some(91), Some(4)).unwrap();
+        assert_eq!(split, "91 in · 4 out · last decision");
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        chat.shell.set_tokens(Some(&split));
+        chat.notice(&app, "Reply truncated");
+        let frame = app.render().text();
+        let row = frame.lines().find(|line| line.contains(&split)).unwrap();
+        assert!(!row.contains("Reply truncated"));
+        assert!(row.trim_end().ends_with(&split), "{row}");
+        assert!(row.find(&split).unwrap() > 40);
+        assert!(!row.contains('%'));
+        chat.notice(&app, "");
+        assert!(app.render().text().contains(&split));
+        chat.shell.resize(47, 16);
+        assert!(!chat.shell.status.widget().is_visible());
+        chat.shell.resize(80, 24);
+        let widened = app.render().text();
+        assert_eq!(widened.matches(&split).count(), 1);
+        chat.shell.set_tokens(None);
+        assert!(!app.render().text().contains(&split));
+    }
+
+    #[test]
+    fn token_header_uses_outer_edge_and_status_keeps_composer_inner_edge() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        chat.shell.set_tokens(Some("95 tokens · last decision"));
+        chat.notice(&app, "Reply truncated");
+        let frame = app.render().text();
+        let status = frame
+            .lines()
+            .find(|line| line.contains("Reply truncated"))
+            .unwrap();
+        let prompt = frame
+            .lines()
+            .find(|line| line.contains("Write a draft"))
+            .unwrap();
+        let border = frame.lines().find(|line| line.contains('╭')).unwrap();
+        assert_eq!(
+            status.find("Reply truncated"),
+            prompt.chars().position(|ch| ch == '❯')
+        );
+        assert_eq!(
+            frame
+                .lines()
+                .find(|line| line.contains("95 tokens"))
+                .unwrap()
+                .trim_end()
+                .chars()
+                .count(),
+            border.trim_end().chars().count()
+        );
+        app.resize(47, 16);
+        let compact = app.render().text();
+        let status = compact
+            .lines()
+            .find(|line| line.contains("Reply truncated"))
+            .unwrap();
+        let prompt = compact
+            .lines()
+            .find(|line| line.contains("Write a draft"))
+            .unwrap();
+        assert_eq!(
+            status.find("Reply truncated"),
+            prompt.chars().position(|ch| ch == '❯')
+        );
+        assert!(!compact.contains("95 tokens"));
+    }
+
+    #[test]
+    fn enter_on_blank_drafts_is_a_noop_with_a_configured_model() {
+        for rows in [7, 24] {
+            let (app, chat) = test_chat(rows);
+            select_audio_only_fixture(&mut chat.borrow_mut());
+            for draft in ["", "   \n\t"] {
+                chat.borrow().shell.draft.set_text(draft);
+                let before = app.render().text();
+                let history_rows = chat.borrow().shell.transcript.children().len();
+                app.press("enter");
+                assert_eq!(app.render().text(), before);
+                let current = chat.borrow();
+                assert_eq!(current.shell.draft.text(), draft);
+                assert_eq!(current.shell.transcript.children().len(), history_rows);
+                assert_eq!(current.invocations, 0);
+                assert!(current.running.is_none());
+                assert!(!current.shell.status.widget().is_visible());
+            }
+        }
+    }
+
+    #[test]
+    fn above_composer_notice_does_not_replace_route_footer_or_menu_hint() {
+        let (app, chat) = test_chat(24);
+        let chat = chat.borrow();
+        let old_footer = chat.shell.footer.text();
+        assert!(old_footer.contains("Ctrl+P commands"));
+        chat.notice(&app, "Reply could not be displayed");
+        let warning = app.render().text();
+        assert!(warning.contains("Reply could not be displayed"));
+        assert!(warning.contains(&old_footer));
+        let status = chat.shell.status.widget().rect();
+        assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 7);
+        chat.shell.resize(80, 7);
+        let compact = app.render().text();
+        assert_eq!(compact.matches("Reply could not be displayed").count(), 1);
+        assert!(compact.contains(&old_footer));
+        let status = chat.shell.status.widget().rect();
+        assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 24);
+        chat.shell.resize(80, 24);
+        app.render();
+        assert!(chat.shell.status.widget().is_visible());
+        chat.notice(&app, "");
+        assert!(!chat.shell.status.widget().is_visible());
+        assert_eq!(chat.shell.footer.text(), old_footer);
+    }
+
+    #[test]
+    fn activity_metadata_does_not_create_transcript_rows_or_interrupt_working_status() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let baseline = chat.shell.transcript.children().len();
+        let send = |sequence, event| {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                Instant::now(),
+            ))
+            .unwrap();
+        };
+        send(
+            1,
+            StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+            },
+        );
+        send(
+            2,
+            StreamEvent::TaskPhaseChanged {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                decision: 1,
+                phase: TaskPhase::ContextCompacted,
+            },
+        );
+        send(
+            3,
+            StreamEvent::TaskActivityRecorded {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                activity_position: 1,
+                kind: rejentt::task_lifecycle::TaskActivityKind::Completed,
+                tool_call_id: None,
+            },
+        );
+        chat.drain(&app);
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
+        let frame = app.render().text();
+        assert!(frame.contains("Observation context compacted"), "{frame}");
+        assert!(!frame.contains("activities") && !frame.contains("Activity recorded"));
+        chat.cancel(&app);
+        assert!(app.render().text().contains("Cancelling"));
+        send(
+            4,
+            StreamEvent::TaskOutcome {
+                task_id: "task".into(),
+                turn_id: "turn".into(),
+                outcome: TaskInvocationOutcome::Cancelled,
+            },
+        );
+        chat.drain(&app);
+        assert!(!app.render().text().contains("Cancelling"));
+        assert!(chat.running.as_ref().unwrap().elapsed_success.is_none());
+        assert!(!app.render().text().contains("Worked for"));
+        drop(tx);
+        chat.drain(&app);
+        assert!(chat.running.is_none());
+        assert_eq!(chat.shell.transcript.children().len(), baseline);
     }
 
     #[test]
@@ -1500,8 +1826,10 @@ mod tests {
             rx,
             cancellation: LocalReadCancellation::default(),
             worker: thread::spawn(|| {}),
-            activity: None,
-            prompt: Text::new(&app, ""),
+            prompt: crate::RejenttDark::submitted_prompt(&app, "", None),
+            prompt_time: None,
+            started: None,
+            elapsed_success: None,
             pending_finish: None,
             submitted: None,
             projection: Projection::default(),
@@ -1514,7 +1842,7 @@ mod tests {
         Chat::submit(&chat, &app);
         let state = chat.borrow();
         assert_eq!(state.shell.draft.text(), "งานถัดไป");
-        assert!(state.shell.footer.text().contains("draft retained"));
+        assert!(app.render().text().contains("draft retained"));
         assert!(state.running.is_some());
         assert_eq!(state.invocations, 0);
     }

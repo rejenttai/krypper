@@ -75,6 +75,11 @@ impl ResponsesArguments {
         if self.output_index.is_none() {
             return Err(ArgumentsError::InvalidEvent);
         }
+        // Serde also accepts positional struct fields in JSON arrays. The
+        // Responses tool contract requires a named result in an object.
+        if !self.bytes.trim_start().starts_with('{') {
+            return Err(ArgumentsError::InvalidJson);
+        }
         let Completion { result } =
             serde_json::from_str(&self.bytes).map_err(|_| ArgumentsError::InvalidJson)?;
         Ok(serde_json::json!({ "result": result }))

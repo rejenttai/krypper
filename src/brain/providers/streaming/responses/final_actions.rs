@@ -208,11 +208,12 @@ mod tests {
     }
 
     #[test]
-    fn canonical_completion_rejects_ambiguous_result_keys() {
+    fn canonical_completion_requires_an_unambiguous_result_object() {
         use super::ArgumentsError;
 
         for (arguments, valid) in [
-            (r#"{"result":"done"}"#, true),
+            (r#" {"result":"done"}"#, true),
+            (r#"["done"]"#, false),
             (r#"{"result":"first","result":"second"}"#, false),
         ] {
             let mut assembly = ResponsesFinalActions::new(1, 128);

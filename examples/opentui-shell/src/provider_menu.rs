@@ -91,9 +91,12 @@ fn layout_browse(
         .position(Edge::Left, geometry.left)
         .position(Edge::Top, geometry.top)
         .width(geometry.width)
-        .height(geometry.height)
-        .padding_y(u16::from(!geometry.tight))
-        .padding_x(DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2));
+        .height(geometry.height);
+    crate::RejenttDark::menu_insets(
+        panel,
+        DIALOG_INSET.min(geometry.width.saturating_sub(1) / 2),
+        u16::from(!geometry.tight),
+    );
     list.height(geometry.list_rows)
         .margin_edge(Edge::Top, u16::from(!geometry.tight))
         .grow(0.0);
@@ -232,6 +235,8 @@ struct RowWidgets {
     container: View,
     label: Text,
     detail: Text,
+    label_is_key: bool,
+    detail_is_key: bool,
 }
 
 type Activation = Rc<dyn Fn(&App)>;
@@ -309,6 +314,7 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
+            let command = matches!(&row.target, Target::Command(_));
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
                 .grow(1.0)
@@ -322,10 +328,12 @@ impl Browser {
                 row.description.as_str()
             };
             let detail = Text::new(app, detail_text.to_owned())
-                .fg(theme.muted)
+                .fg(crate::RejenttDark::SECONDARY)
                 .max_width(Length::percent(45.0))
                 .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
                 .truncate(true);
+            let label_is_key = command && row.label.starts_with('/');
+            let detail_is_key = command && row.description.starts_with('/');
             let item = View::new(app)
                 .row()
                 .height(1)
@@ -381,6 +389,8 @@ impl Browser {
                 container: item,
                 label,
                 detail,
+                label_is_key,
+                detail_is_key,
             });
             line += 1;
         }
@@ -418,9 +428,21 @@ impl Browser {
             item.label.attributes(Attributes::NONE);
             item.detail.attributes(Attributes::NONE);
             item.container.bg(background);
-            item.label.fg(foreground).bg(background);
+            item.label
+                .fg(if !active && item.label_is_key {
+                    crate::RejenttDark::SHORTCUT_KEY
+                } else {
+                    foreground
+                })
+                .bg(background);
             item.detail
-                .fg(if active { foreground } else { theme.muted })
+                .fg(if active {
+                    foreground
+                } else if item.detail_is_key {
+                    crate::RejenttDark::SHORTCUT_KEY
+                } else {
+                    crate::RejenttDark::SECONDARY
+                })
                 .bg(background);
         }
         self.keep_selection_visible(list);
@@ -693,8 +715,12 @@ impl ProviderMenu {
             .max_length(2048)
             .colors(theme.foreground, theme.surface)
             .focused_colors(theme.foreground, theme.surface)
-            .placeholder_color(theme.muted);
-        let escape = Text::new(app, "esc").fg(theme.muted).width(3).shrink(0.0);
+            .placeholder_color(crate::RejenttDark::SECONDARY);
+        let escape = Text::new(app, "esc")
+            .fg(crate::RejenttDark::SHORTCUT_KEY)
+            .bold()
+            .width(3)
+            .shrink(0.0);
         let search = View::new(app)
             .row()
             .height(1)
@@ -720,15 +746,15 @@ impl ProviderMenu {
             .position(Edge::Top, 0)
             .position(Edge::Left, 0)
             .z_index(2999)
-            .bg(Color::rgba(0, 0, 0, 150))
+            .bg(crate::RejenttDark::MENU_OVERLAY)
             .visible(false);
         let panel = View::new(app)
             .column()
             .absolute()
             .z_index(3000)
             .bg(theme.surface)
-            .padding_x(DIALOG_INSET)
-            .padding_y(1)
+            .border(BorderStyle::Rounded)
+            .border_color(theme.border)
             .min_height(0)
             .child(&heading)
             .child(&search)
@@ -831,9 +857,12 @@ impl ProviderMenu {
             .position(Edge::Left, cols.saturating_sub(width) / 2)
             .position(Edge::Top, top)
             .width(width)
-            .height(height)
-            .padding_y(1)
-            .padding_x(DIALOG_INSET.min(width.saturating_sub(1) / 2));
+            .height(height);
+        crate::RejenttDark::menu_insets(
+            &self.panel,
+            DIALOG_INSET.min(width.saturating_sub(1) / 2),
+            u16::from(height >= 3),
+        );
         if let Page::Review(pending) = &self.page {
             self.details.set_text(review_text(pending, cols, rows));
         }
