@@ -230,7 +230,6 @@ struct Row {
 struct RowWidgets {
     line: usize,
     container: View,
-    marker: Text,
     label: Text,
     detail: Text,
 }
@@ -247,6 +246,7 @@ struct Browser {
     query: String,
     generation: u64,
     on_activate: Option<Activation>,
+    slash_popup: bool,
 }
 
 impl Browser {
@@ -309,14 +309,22 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
-            let marker = Text::new(app, " ").width(1).shrink(0.0);
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
                 .grow(1.0)
                 .truncate(true);
-            let detail = Text::new(app, row.description.clone())
+            // Keep aliases in the row for filtering, not as visible menu shortcuts.
+            let detail_text = if matches!(&row.target, Target::Command(_))
+                && row.description.starts_with('/')
+            {
+                ""
+            } else {
+                row.description.as_str()
+            };
+            let detail = Text::new(app, detail_text.to_owned())
                 .fg(theme.muted)
                 .max_width(Length::percent(45.0))
+                .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
                 .truncate(true);
             let item = View::new(app)
                 .row()
@@ -324,7 +332,7 @@ impl Browser {
                 .shrink(0.0)
                 .width(Length::percent(100.0))
                 .gap(1)
-                .child(&marker)
+                .padding_edge(Edge::Left, 2)
                 .child(&label)
                 .child(&detail);
             let weak = Rc::downgrade(state);
@@ -371,7 +379,6 @@ impl Browser {
             browser.items.push(RowWidgets {
                 line,
                 container: item,
-                marker,
                 label,
                 detail,
             });
@@ -408,11 +415,9 @@ impl Browser {
             } else {
                 theme.foreground
             };
+            item.label.attributes(Attributes::NONE);
+            item.detail.attributes(Attributes::NONE);
             item.container.bg(background);
-            item.marker
-                .set_text(if active { "▏" } else { " " })
-                .fg(theme.accent)
-                .bg(background);
             item.label.fg(foreground).bg(background);
             item.detail
                 .fg(if active { foreground } else { theme.muted })
@@ -544,7 +549,10 @@ impl SlashMenu {
             shell: shell.clone(),
             list,
             content,
-            browser: Rc::new(RefCell::new(Browser::default())),
+            browser: Rc::new(RefCell::new(Browser {
+                slash_popup: true,
+                ..Browser::default()
+            })),
             open: false,
         }
     }
@@ -1596,6 +1604,35 @@ mod tests {
     }
 
     #[test]
+    fn centered_palette_searches_slash_aliases_without_showing_them() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        let frame = app.render();
+        assert!(frame.text().contains("Connect provider"));
+        assert!(!frame.text().contains("/connect"));
+        Browser::filter(&menu.browser, &app, "/models", &menu.list, &menu.content);
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::Command(Command::Models))
+        );
+        assert!(!app.render().text().contains("/models"));
+        menu.close(&app);
+
+        let mut slash = SlashMenu::mount(&app, &shell);
+        shell.draft.set_text("/");
+        app.render();
+        slash.refresh(&app, "/", false);
+        assert!(app.render().text().contains("/connect"));
+    }
+
+    #[test]
     fn command_palette_opens_nested_settings_without_consuming_draft() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -1675,6 +1712,114 @@ mod tests {
         assert_eq!(Command::parse("/settings "), Some(Command::Settings));
         assert!(slash_query("/tmp/path").is_none());
         assert!(slash_query("read /settings").is_none());
+    }
+
+    #[test]
+    fn slash_selection_uses_only_the_background() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut slash = SlashMenu::mount(&app, &shell);
+        app.render();
+        shell.draft.set_text("/");
+        slash.refresh(&app, "/", false);
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = slash.browser.borrow();
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        app.theme().highlight_bg
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                for widget in [&row.label, &row.detail] {
+                    let rect = widget.rect();
+                    let cell = frame
+                        .cell(rect.screen_x as u32, rect.screen_y as u32)
+                        .unwrap();
+                    assert!(!cell.attributes.contains(Attributes::BOLD));
+                }
+            }
+            drop(browser);
+            if active == 0 {
+                slash.move_selection(&app, true);
+            }
+        }
+        assert_eq!(shell.draft.text(), "/");
+        assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn centered_menu_uses_the_same_background_only_selection() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        for active in 0..=1 {
+            let frame = app.render();
+            let browser = menu.browser.borrow();
+            assert!(browser.items.len() >= 2);
+            for (index, row) in browser.items.iter().take(2).enumerate() {
+                let rect = row.container.rect();
+                let first = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert_eq!(
+                    first.bg,
+                    if index == active {
+                        app.theme().highlight_bg
+                    } else {
+                        app.theme().surface
+                    }
+                );
+                assert_eq!(row.label.rect().screen_x - rect.screen_x, 2.0);
+                let rect = row.label.rect();
+                let cell = frame
+                    .cell(rect.screen_x as u32, rect.screen_y as u32)
+                    .unwrap();
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+            }
+            drop(browser);
+            if active == 0 {
+                menu.move_selection(&app, true);
+            }
+        }
+    }
+
+    #[test]
+    fn slash_detail_leaves_two_cells_at_the_right_edge() {
+        for (cols, rows) in [(140, 36), (47, 16)] {
+            let app = TestApp::new(cols, rows);
+            let shell = Shell::mount(&app, Path::new("/workspace"), None);
+            app.render();
+            let mut slash = SlashMenu::mount(&app, &shell);
+            shell.draft.set_text("/");
+            slash.refresh(&app, "/", false);
+            app.render();
+            let browser = slash.browser.borrow();
+            let row = browser.items.first().unwrap();
+            let item = row.container.rect();
+            let detail = row.detail.rect();
+            assert!(detail.width > 0.0);
+            assert_eq!(
+                item.screen_x + f64::from(item.width) - detail.screen_x - f64::from(detail.width),
+                2.0
+            );
+            assert_eq!(shell.draft.text(), "/");
+            assert!(shell.draft.is_focused());
+        }
     }
 
     #[test]

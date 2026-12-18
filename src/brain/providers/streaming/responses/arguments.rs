@@ -63,4 +63,20 @@ impl ResponsesArguments {
         }
         serde_json::from_str(&self.bytes).map_err(|_| ArgumentsError::InvalidJson)
     }
+
+    // Parse the completion before conversion to Value, which otherwise
+    // collapses repeated result keys and can disagree with the preview.
+    pub(super) fn parse_completion(&self) -> Result<serde_json::Value, ArgumentsError> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Completion {
+            result: String,
+        }
+        if self.output_index.is_none() {
+            return Err(ArgumentsError::InvalidEvent);
+        }
+        let Completion { result } =
+            serde_json::from_str(&self.bytes).map_err(|_| ArgumentsError::InvalidJson)?;
+        Ok(serde_json::json!({ "result": result }))
+    }
 }

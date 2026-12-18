@@ -246,7 +246,12 @@ impl ResponsesCallBatch {
                     .function_names
                     .get(index)
                     .ok_or(ArgumentsError::UnexpectedIndex)?;
-                Ok((call_id, name.clone(), arguments.parse_completed()?))
+                let parsed = if name == "complete_task" {
+                    arguments.parse_completion()?
+                } else {
+                    arguments.parse_completed()?
+                };
+                Ok((call_id, name.clone(), parsed))
             })
             .collect()
     }

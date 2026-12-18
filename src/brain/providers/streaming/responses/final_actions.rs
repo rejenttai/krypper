@@ -206,4 +206,49 @@ mod tests {
             assert_eq!(shown, expected);
         }
     }
+
+    #[test]
+    fn canonical_completion_rejects_ambiguous_result_keys() {
+        use super::ArgumentsError;
+
+        for (arguments, valid) in [
+            (r#"{"result":"done"}"#, true),
+            (r#"{"result":"first","result":"second"}"#, false),
+        ] {
+            let mut assembly = ResponsesFinalActions::new(1, 128);
+            let item = json!({
+                "type": "function_call", "call_id": "call_fixture", "name": "complete_task"
+            });
+            for event in [
+                frame(
+                    "response.output_item.added",
+                    json!({"output_index": 0, "item": item}),
+                ),
+                frame(
+                    "response.function_call_arguments.delta",
+                    json!({"output_index": 0, "delta": arguments}),
+                ),
+                frame(
+                    "response.function_call_arguments.done",
+                    json!({"output_index": 0}),
+                ),
+                frame(
+                    "response.output_item.done",
+                    json!({"output_index": 0, "item": item}),
+                ),
+            ] {
+                assert_eq!(assembly.consume_with_metadata(&event).unwrap(), None);
+            }
+            let end = frame(
+                "response.completed",
+                json!({"response": {"status":"completed"}}),
+            );
+            let outcome = assembly.consume_with_metadata(&end);
+            if valid {
+                assert_eq!(outcome.unwrap().unwrap()[0].2, json!({"result":"done"}));
+            } else {
+                assert_eq!(outcome, Err(ArgumentsError::InvalidJson));
+            }
+        }
+    }
 }
