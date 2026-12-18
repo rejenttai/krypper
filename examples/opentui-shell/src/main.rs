@@ -19,6 +19,8 @@ mod transcript_layout;
 
 use appearance::RejenttDark;
 use opentui::prelude::*;
+#[cfg(feature = "runtime-host")]
+use rejentt::cli::TuiWorkspacePermission;
 use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
@@ -49,7 +51,9 @@ struct Shell {
     #[cfg(feature = "runtime-host")]
     work_mode: Rc<Cell<Option<&'static str>>>,
     #[cfg(feature = "runtime-host")]
-    mode_permission: Rc<Cell<Option<&'static str>>>,
+    mode_permission: Rc<Cell<Option<TuiWorkspacePermission>>>,
+    #[cfg(feature = "runtime-host")]
+    mode_border_focused: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
     permission_room: Rc<Cell<bool>>,
     #[cfg(feature = "runtime-host")]
@@ -148,6 +152,8 @@ impl Shell {
             #[cfg(feature = "runtime-host")]
             mode_permission: Rc::new(Cell::new(None)),
             #[cfg(feature = "runtime-host")]
+            mode_border_focused: Rc::new(Cell::new(false)),
+            #[cfg(feature = "runtime-host")]
             permission_room: Rc::new(Cell::new(false)),
             #[cfg(feature = "runtime-host")]
             work_mode_label,
@@ -163,6 +169,11 @@ impl Shell {
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
+        #[cfg(feature = "runtime-host")]
+        {
+            let focus_shell = shell.clone();
+            shell.draft.on_focus(move |_, _| focus_shell.layout_work_mode());
+        }
         shell.draft.focus();
         shell
     }
@@ -218,7 +229,11 @@ impl Shell {
     }
 
     #[cfg(feature = "runtime-host")]
-    fn set_work_mode(&self, label: Option<&'static str>, permission: Option<&'static str>) {
+    fn set_work_mode(
+        &self,
+        label: Option<&'static str>,
+        permission: Option<TuiWorkspacePermission>,
+    ) {
         self.work_mode.set(label);
         self.mode_permission.set(permission);
         self.layout_work_mode();
@@ -232,19 +247,37 @@ impl Shell {
             .get()
             .filter(|_| self.permission_room.get());
         if let Some(mode) = mode {
-            let mode_text = format!(" {mode}");
-            let suffix = permission.map_or_else(|| " ".to_owned(), |label| format!(" · {label} "));
-            let title = format!("{mode_text}{suffix}");
-            if self.work_mode_label.text() != title {
-                // The label vocabulary is ASCII plus the single-cell middle dot.
+            let focused = self.draft.is_focused();
+            let focus_changed = self.mode_border_focused.replace(focused) != focused;
+            let border_color = if focused {
+                RejenttDark::COMPOSER_FOCUSED_BORDER
+            } else {
+                RejenttDark::COMPOSER_BORDER
+            };
+            let mode_style = Style::new().fg(RejenttDark::WORK_MODE_LABEL).bold();
+            let (title, spans) = if let Some(permission) = permission {
+                let (label, label_color) = match permission {
+                    TuiWorkspacePermission::ReadOnly => ("Read", border_color),
+                    TuiWorkspacePermission::Ask => ("Ask", RejenttDark::WORK_MODE_LABEL),
+                    TuiWorkspacePermission::Auto => ("Auto", RejenttDark::WORK_MODE_LABEL),
+                    TuiWorkspacePermission::FullAccess => ("Full", RejenttDark::WORK_MODE_LABEL),
+                };
+                (
+                    format!(" {label} • {mode} "),
+                    vec![
+                        Span::styled(format!(" {label}"), Style::new().fg(label_color)),
+                        Span::styled(" • ", Style::new().fg(border_color)),
+                        Span::styled(format!("{mode} "), mode_style),
+                    ],
+                )
+            } else {
+                let text = format!(" {mode} ");
+                (text.clone(), vec![Span::styled(text, mode_style)])
+            };
+            if focus_changed || self.work_mode_label.text() != title {
+                // Every glyph in this label, including the bullet, occupies one cell.
                 self.work_mode_label.width(title.chars().count() as u16);
-                self.work_mode_label.set_text(vec![
-                    Span::styled(
-                        mode_text,
-                        Style::new().fg(RejenttDark::WORK_MODE_LABEL).bold(),
-                    ),
-                    Span::styled(suffix, Style::new().fg(RejenttDark::WORK_MODE_LABEL)),
-                ]);
+                self.work_mode_label.set_text(spans);
             }
         }
         self.work_mode_label.visible(mode.is_some());
@@ -556,13 +589,18 @@ mod tests {
         assert_eq!(edge.symbol, "─");
         assert_ne!(edge.fg, RejenttDark::WORK_MODE_LABEL);
         assert!(!edge.attributes.contains(Attributes::BOLD));
-        for permission in ["Ask", "Auto", "Full Access"] {
+        for (permission, label) in [
+            (TuiWorkspacePermission::Ask, "Ask"),
+            (TuiWorkspacePermission::Auto, "Auto"),
+            (TuiWorkspacePermission::FullAccess, "Full"),
+        ] {
             shell.set_work_mode(Some("Build"), Some(permission));
             let frame = app.render();
             let bottom = frame.row(row);
-            let start = bottom.find(permission).unwrap();
+            assert!(bottom.contains(&format!("{label} • Build")));
+            let start = bottom.find(label).unwrap();
             let start = bottom[..start].chars().count() as u32;
-            for column in start..start + permission.chars().count() as u32 {
+            for column in start..start + label.chars().count() as u32 {
                 let cell = frame.cell(column, row).unwrap();
                 assert_eq!(cell.fg, RejenttDark::WORK_MODE_LABEL);
                 assert!(!cell.attributes.contains(Attributes::BOLD));
@@ -576,8 +614,26 @@ mod tests {
                 .attributes
                 .contains(Attributes::BOLD));
         }
-        shell.set_work_mode(Some("Plan"), None);
-        assert!(app.render().row(row).contains("Plan"));
+        shell.set_work_mode(Some("Plan"), Some(TuiWorkspacePermission::ReadOnly));
+        for focused in [true, false, true] {
+            if focused {
+                shell.draft.focus();
+            } else {
+                app.blur();
+            }
+            let frame = app.render();
+            let bottom = frame.row(row);
+            assert!(bottom.contains("Read • Plan"));
+            let read = bottom.find("Read").unwrap();
+            let read = bottom[..read].chars().count() as u32;
+            let bullet = read + 5;
+            let edge = frame.cell(area.screen_x as u32 + 1, row).unwrap();
+            for column in [read, bullet] {
+                let cell = frame.cell(column, row).unwrap();
+                assert_eq!(cell.fg, edge.fg);
+                assert!(!cell.attributes.contains(Attributes::BOLD));
+            }
+        }
         assert_eq!(shell.draft.text(), "Keep this draft");
         shell.set_work_mode(None, None);
         assert!(!app.render().row(row).contains("Plan"));

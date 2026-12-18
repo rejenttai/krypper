@@ -616,7 +616,7 @@ impl Chat {
 
     fn refresh_access_display(&self) {
         let mode = self.mode.selected();
-        let permission = self.mode.snapshot().effective_permission().label();
+        let permission = self.mode.snapshot().effective_permission();
         self.shell
             .set_work_mode(Some(mode.label()), Some(permission));
         self.idle_footer();
@@ -1677,7 +1677,8 @@ mod tests {
             provider: "ollama".into(),
             model: "qwen3:0.6b".into(),
         });
-        chat.shell.set_work_mode(Some("Build"), Some("Ask"));
+        chat.shell
+            .set_work_mode(Some("Build"), Some(TuiWorkspacePermission::Ask));
         chat.shown_reasoning = Some(TuiReasoning::Thinking);
         chat.mode.select(TuiWorkMode::Build, true).unwrap();
         for choice in [TuiWorkspacePermission::Ask, TuiWorkspacePermission::Auto] {
@@ -1690,14 +1691,17 @@ mod tests {
             assert!(app
                 .render()
                 .text()
-                .contains(&format!("Build · {}", choice.label())));
+                .contains(&format!("{} • Build", choice.label())));
             let frame = app.render();
             assert!(!frame.text().contains("Build · Thinking"));
             assert!(frame.text().contains("qwen3:0.6b · Thinking"));
         }
         chat.mode.select(TuiWorkMode::Plan, true).unwrap();
         chat.refresh_access_display();
-        assert!(app.render().text().contains("Plan · Read-only"));
+        assert!(app.render().text().contains("Read • Plan"));
+        chat.mode.select(TuiWorkMode::Build, true).unwrap();
+        chat.refresh_access_display();
+        assert!(app.render().text().contains("Auto • Build"));
         assert!(!chat.shell.footer.text().contains("Read-only"));
     }
 
