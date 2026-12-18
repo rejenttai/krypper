@@ -263,6 +263,7 @@ pub fn run_tui_session_turn(
         events,
         cancellation,
         false,
+        true,
     )?;
     Ok(TuiSessionTurn {
         exit_code: turn.exit_code,
@@ -290,6 +291,7 @@ pub fn run_tui_session_message_turn(
         &[InputPart::Text(goal)],
         events,
         cancellation,
+        true,
         true,
     )
 }
@@ -320,7 +322,15 @@ pub fn run_session_input_events(
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
-    run_session_message_turn(workspace, route, input, &mut sink, cancellation, true)
+    run_session_message_turn(
+        workspace,
+        route,
+        input,
+        &mut sink,
+        cancellation,
+        true,
+        false,
+    )
 }
 
 // JsonlSink writes one encoded envelope and flushes it. Adapt that existing
@@ -394,27 +404,38 @@ fn run_session_message_turn(
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
     report_usage: bool,
+    allow_catalog_profile: bool,
 ) -> io::Result<TuiMessageTurn> {
     use crate::brain::ModelProvider;
 
-    let provider = ModelProvider::parse(&route.provider).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a built-in session provider",
-        )
-    })?;
-    crate::brain::validate_model_name_for_provider(&route.model, provider)
-        .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
     let goal = prepare_text_input(input)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
-    if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
-        .map_err(io::Error::other)?
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            InputError::IncompatibleTextToolModel,
-        ));
-    }
+    let profile_source = if let Some(provider) = ModelProvider::parse(&route.provider) {
+        crate::brain::validate_model_name_for_provider(&route.model, provider)
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+        if !crate::catalog_data::builtin_text_tool_session_supported(&route.provider, &route.model)
+            .map_err(io::Error::other)?
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                InputError::IncompatibleTextToolModel,
+            ));
+        }
+        None
+    } else {
+        if !allow_catalog_profile {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected a built-in session provider",
+            ));
+        }
+        Some(super::model_selection::prepare_session_profile_source(
+            &route.provider,
+            &route.model,
+            SESSION_MAX_ACTIONS,
+            route.connection_binding,
+        )?)
+    };
     let args = session_turn_arguments(route, goal);
     let session = TaskSession::with_workspace_root(Arc::clone(&workspace.0));
     let answer = std::cell::RefCell::new(None);
@@ -427,6 +448,7 @@ fn run_session_message_turn(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         report_usage,
+        profile_source,
     );
     complete_frontend_result(execution, answer.into_inner())
 }
@@ -454,6 +476,8 @@ fn complete_frontend_result(
     })
 }
 
+const SESSION_MAX_ACTIONS: usize = 4;
+
 fn session_turn_arguments(
     route: &crate::frontend::session_model::SessionModelRoute,
     goal: &str,
@@ -470,7 +494,7 @@ fn session_turn_arguments(
         "--goal",
         goal,
         "--max-actions",
-        "4",
+        &SESSION_MAX_ACTIONS.to_string(),
         "--json",
         "--task-start-event",
         "--task-history-events",
@@ -540,6 +564,7 @@ mod tests {
         let mut route = crate::frontend::session_model::SessionModelRoute {
             provider: "ollama".into(),
             model: "fixture".into(),
+            connection_binding: None,
         };
         let cancellation = super::LocalReadCancellation::default();
         let check = |route: &_, parts: &[_], expected| {
@@ -673,6 +698,7 @@ mod tests {
         let route = crate::frontend::session_model::SessionModelRoute {
             provider: "gemini".to_owned(),
             model: "gemini-3.1-flash-tts-preview".to_owned(),
+            connection_binding: None,
         };
         let control = LocalReadCancellation::default();
         let mut output = Vec::new();
@@ -696,6 +722,7 @@ mod tests {
             let route = crate::frontend::session_model::SessionModelRoute {
                 provider: provider.to_owned(),
                 model: "fixture-model".to_owned(),
+                connection_binding: None,
             };
             let args = session_turn_arguments(&route, "Fixture goal");
             assert!(!args.iter().any(|arg| arg == "--stream-text-jsonl"));
