@@ -1,7 +1,7 @@
 //! Native, time-based working indicator. A caller must supply actual active
 //! lifecycle transitions. This module never starts or completes a task.
 //!
-//! Observable reference: animated activity dot, terminal-palette shimmer,
+//! Observable reference: animated activity dot, theme-palette shimmer,
 //! compact elapsed time, low-color blink and reduced-motion fallback. Keep
 //! rendering and motion separate from the runtime's event/permission authority.
 
@@ -68,6 +68,10 @@ impl WorkingStatus {
 
     pub(crate) fn widget(&self) -> &View {
         &self.strip
+    }
+
+    pub(crate) fn has_notice(&self) -> bool {
+        !self.notice.borrow().is_empty()
     }
 
     pub(crate) fn set_room(&self, room: bool) {
@@ -141,8 +145,8 @@ impl WorkingStatus {
             return;
         }
         let now = app.now();
-        let palette = app.palette().and_then(|p| p.foreground.zip(p.background));
-        let colors = if self.truecolor { palette } else { None };
+        let theme = app.theme();
+        let colors = self.truecolor.then_some((theme.foreground, theme.background));
         let mut spans = status_spans(
             phase.heading,
             now.saturating_duration_since(phase.started),
@@ -329,6 +333,37 @@ mod tests {
             Some((bg, fg)),
         );
         assert_ne!(later[3].style.fg, light[3].style.fg);
+    }
+
+    #[test]
+    fn heading_uses_app_theme_without_a_terminal_palette() {
+        let app = TestApp::with_options(
+            80,
+            24,
+            AppOptions::default().with_theme(crate::RejenttDark::theme()),
+        );
+        let status = WorkingStatus::with_motion(&app, true, true);
+        app.root().add(status.widget());
+        status.start(&app);
+        app.advance(Duration::from_millis(1000));
+        status.paint(&app);
+        let frame = app.render();
+        let rect = status.row.rect();
+        let theme = app.theme();
+        let expected = status_spans(
+            "Working",
+            Duration::from_millis(1000),
+            Duration::from_millis(1000),
+            Duration::from_millis(1000),
+            true,
+            true,
+            true,
+            Some((theme.foreground, theme.background)),
+        );
+        let cell = frame
+            .cell(rect.screen_x as u32 + 2, rect.screen_y as u32)
+            .unwrap();
+        assert_eq!(cell.fg, expected[1].style.fg.unwrap());
     }
 
     #[test]

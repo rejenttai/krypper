@@ -1297,8 +1297,14 @@ mod tests {
         assert!(warning.contains(&old_footer));
         let status = chat.shell.status.widget().rect();
         assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 7);
         chat.shell.resize(80, 7);
-        assert!(!chat.shell.status.widget().is_visible());
+        let compact = app.render().text();
+        assert_eq!(compact.matches("Reply could not be displayed").count(), 1);
+        assert!(compact.contains(&old_footer));
+        let status = chat.shell.status.widget().rect();
+        assert_eq!(status.screen_y + 1.0, chat.shell.composer.rect().screen_y);
+        app.resize(80, 24);
         chat.shell.resize(80, 24);
         app.render();
         assert!(chat.shell.status.widget().is_visible());
