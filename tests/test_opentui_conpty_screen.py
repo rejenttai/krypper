@@ -12,6 +12,20 @@ spec.loader.exec_module(conpty)
 
 
 class StatusScreenTests(unittest.TestCase):
+    def test_console_can_paint_several_rows_without_cursor_moves_or_newlines(self):
+        output = conpty.Output(80, 24, replay_screen=True)
+        composer = b"  Write a draft...".ljust(80)
+        footer = b"  Scripted preview - Esc to exit".ljust(80)
+        output.chunks.put_nowait(b"\x1b[?1049h\x1b[19;1H" + composer + b" " * 160)
+        output.chunks.put_nowait(b"\x1b[38;5;248m" + footer + b"\x1b[20;7H")
+        output.expect(b"preview", also_visible=b"Write a draft...")
+        self.assertIn("Write a draft...", output.screen.text_tail()[0])
+
+    def test_linefeed_at_the_bottom_scrolls_the_console_region(self):
+        screen = conpty.StatusScreen(20, 3)
+        screen.feed(b"top\r\nline two\r\nline three\r\nline four")
+        self.assertEqual(screen.text_tail(), ["line two", "line three", "line four"])
+
     def test_cancelled_retains_an_unchanged_cell_across_fragmented_csi(self):
         screen = conpty.StatusScreen(80, 24)
         screen.feed(b"\x1b[23;11Hrunning")
