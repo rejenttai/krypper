@@ -1,28 +1,28 @@
 //! Direct host execution for a task with explicit Full Access confirmation.
 //!
 //! This module never parses shell text and does not create a filesystem, network, syscall, or
-//! credential sandbox. Linux process-group supervision bounds retained output and lifetime and
+//! credential sandbox. Unix process-group supervision bounds retained output and lifetime and
 //! cleans up descendants that remain in the launched process group.
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputStream};
 use rejentt_sandbox::{ProcessOutputObserver, SpawnAuthorizationGate};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::io::{self, Read};
 use std::path::PathBuf;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::sync::atomic::AtomicU8;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::time::Instant;
 
 pub(crate) const MAX_HOST_EXEC_ARGUMENTS: usize = 32;
@@ -32,11 +32,11 @@ pub(crate) const MAX_HOST_EXEC_TEXT_BYTES: usize = 4_096;
 
 const HOST_EXEC_WALL_LIMIT: Duration = Duration::from_secs(300);
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const CLEANUP_WAIT: Duration = Duration::from_millis(500);
 
 /// One bounded direct-argv request. Its working directory may be anywhere the current OS user
@@ -89,23 +89,23 @@ impl HostProcessRequest {
         })
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, unix))]
     pub(crate) fn executable(&self) -> &str {
         &self.executable
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, unix))]
     pub(crate) fn arguments(&self) -> &[String] {
         &self.arguments
     }
 
-    #[cfg(any(test, target_os = "linux"))]
+    #[cfg(any(test, unix))]
     pub(crate) fn working_directory(&self) -> &PathBuf {
         &self.working_directory
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 #[derive(Default)]
 struct CapturedOutput {
     stdout: Vec<u8>,
@@ -116,7 +116,7 @@ struct CapturedOutput {
     observer_panicked: bool,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl CapturedOutput {
     fn record_observer_panic(&mut self, output_delivery: &ProcessOutputDelivery<'_>) -> bool {
         if output_delivery.observer_panicked() {
@@ -128,7 +128,7 @@ impl CapturedOutput {
 }
 
 /// Drains currently available bytes without blocking in bounded chunks.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn drain_pipe(
     pipe: &mut impl Read,
     stdout: bool,
@@ -179,26 +179,26 @@ fn drain_pipe(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 enum PipeDrainOutcome {
     Eof,
     Pending,
     ObserverStopped,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const WATCHDOG_CANCELLED: u8 = 1;
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 const WATCHDOG_TIMED_OUT: u8 = 2;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 struct ProcessGroupWatchdog {
     stop: Arc<AtomicBool>,
     outcome: Arc<AtomicU8>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl ProcessGroupWatchdog {
     fn start(
         process_group: u32,
@@ -258,7 +258,7 @@ impl ProcessGroupWatchdog {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 impl Drop for ProcessGroupWatchdog {
     fn drop(&mut self) {
         let _ = self.stop();
@@ -294,7 +294,7 @@ pub(crate) fn run_observed(
     )
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, unix))]
 fn run_with_limits(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
@@ -312,7 +312,7 @@ fn run_with_limits(
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
@@ -629,7 +629,7 @@ fn run_with_limits_and_observer(
     result
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(unix))]
 fn run_with_limits_and_observer(
     _request: &HostProcessRequest,
     _cancelled: Arc<AtomicBool>,
@@ -640,11 +640,11 @@ fn run_with_limits_and_observer(
 ) -> ProcessResult {
     host_result(
         HostResultDetails::empty(ProcessOutcome::HostExecutionUnavailable, output_limit, 0)
-            .with_diagnostic("direct host execution is currently supported only on Linux"),
+            .with_diagnostic("direct host execution is supported only on Unix platforms"),
     )
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     // SAFETY: fcntl is called with a live pipe descriptor owned by the child handle.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -658,7 +658,7 @@ fn set_nonblocking(fd: std::os::fd::RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
     // SAFETY: siginfo_t is a plain C output struct; waitid initializes it before it is read.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
@@ -680,7 +680,7 @@ fn child_exited_without_reaping(child: &Child) -> io::Result<bool> {
     Ok(unsafe { info.si_pid() } != 0)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn terminate_process_group(
     process_group: u32,
     child: &mut Child,
@@ -718,7 +718,7 @@ fn terminate_process_group(
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn finish_without_readers(
     child: &mut Child,
     process_group: u32,
@@ -746,7 +746,7 @@ fn finish_without_readers(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn stdout_bytes_to_string(bytes: Vec<u8>) -> String {
     String::from_utf8_lossy(&bytes).into_owned()
 }
@@ -815,6 +815,97 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_access_process_uses_the_unix_supervisor() {
+        use super::run;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf rejentt-macos-host-process".into()],
+            "/tmp".into(),
+        )
+        .expect("valid direct-argv request");
+        let gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+        let result = run(&request, Arc::new(AtomicBool::new(false)), gate);
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
+        assert_eq!(result.stdout, "rejentt-macos-host-process");
+        assert!(result.cleanup_confirmed);
+        assert!(result.succeeded());
+        assert!(result.sandbox_evidence.is_none());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_full_access_supervisor_enforces_timeout_cancellation_and_output_bounds() {
+        use super::{run_with_limits, HOST_EXEC_OUTPUT_LIMIT};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let timeout_request =
+            HostProcessRequest::new("/bin/sleep".into(), vec!["2".into()], "/tmp".into())
+                .expect("valid timeout request");
+        let timed_out = run_with_limits(
+            &timeout_request,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_millis(50),
+            HOST_EXEC_OUTPUT_LIMIT,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut);
+        assert!(timed_out.cleanup_confirmed);
+        assert!(!timed_out.succeeded());
+
+        let cancellation = Arc::new(AtomicBool::new(false));
+        let trigger = Arc::clone(&cancellation);
+        let cancel_thread = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            trigger.store(true, Ordering::SeqCst);
+        });
+        let cancelled = run_with_limits(
+            &timeout_request,
+            cancellation,
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_secs(2),
+            HOST_EXEC_OUTPUT_LIMIT,
+        );
+        cancel_thread.join().expect("cancellation trigger");
+        assert_eq!(cancelled.outcome, ProcessOutcome::Cancelled);
+        assert!(cancelled.cleanup_confirmed);
+        assert!(!cancelled.succeeded());
+
+        let output_request = HostProcessRequest::new(
+            "/usr/bin/head".into(),
+            vec!["-c".into(), "100".into(), "/dev/zero".into()],
+            "/tmp".into(),
+        )
+        .expect("valid output request");
+        let output_limited = run_with_limits(
+            &output_request,
+            Arc::new(AtomicBool::new(false)),
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            }),
+            Duration::from_secs(2),
+            10,
+        );
+        assert_eq!(output_limited.outcome, ProcessOutcome::OutputLimitExceeded);
+        assert!(output_limited.truncated);
+        assert!(output_limited.cleanup_confirmed);
+        assert!(!output_limited.succeeded());
     }
 
     #[test]

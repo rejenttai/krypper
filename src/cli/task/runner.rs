@@ -93,11 +93,11 @@ where
     };
 
     let full_access_confirmed = if resolved.permission_mode == PermissionMode::FullAccess {
-        if !cfg!(target_os = "linux") {
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
             return usage_error(
                 error,
                 Some("task"),
-                "Full Access host execution is currently available only on Linux; no task was started",
+                "Full Access host execution is currently available only on Linux and macOS; no task was started",
             );
         }
         if host.pinned_session.is_some() {

@@ -193,7 +193,7 @@ installs a fresh one-shot TaskSession grant. Missing TTY, decline, invalid
 settings or unsupported Linux controls fail closed. Checkpoint resume needs the
 explicit profile flag again and starts with no restored grants. Full Access
 does not grant authority to the bounded offline direct-argv actions described
-here. Its [separate Linux host-process action](process-execution-safety.md#linux-full-access-host-process-update)
+here. Its [separate Unix host-process action](process-execution-safety.md#unix-full-access-host-process-update)
 requires task-scoped user confirmation and runs outside those sandboxed
 profiles. The fixed Cargo action retains its exact per-action prompt in Full
 Access.

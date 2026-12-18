@@ -8,7 +8,7 @@ decision-source boundary in `src/brain/` is implemented; broader **Core** and
 **Brain** layout remains proposed.
 
 Process access is enforced by registered Tools and TaskSession profiles. The
-Linux CLI also supports a separately confirmed Full Access direct-argv action,
+Linux and macOS CLI also support a separately confirmed Full Access direct-argv action,
 which runs with the host user's environment, filesystem and network, without a
 Rejentt sandbox, workspace boundary or egress restriction. Rejentt does not
 implicitly invoke a shell or parse a shell command string. A shell can still

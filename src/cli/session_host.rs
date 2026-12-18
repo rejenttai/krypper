@@ -472,10 +472,12 @@ impl TuiWorkModeState {
                 "Ask requires workspace approval support",
             ));
         }
-        if approval == TuiWorkspacePermission::FullAccess && !cfg!(target_os = "linux") {
+        if approval == TuiWorkspacePermission::FullAccess
+            && !cfg!(any(target_os = "linux", target_os = "macos"))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
-                "Full Access requires Linux",
+                "Full Access requires Linux or macOS",
             ));
         }
         self.0.build_approval = approval;
@@ -670,7 +672,7 @@ impl TuiFullAccessSession {
 pub fn tui_full_access_supported(
     route: &crate::frontend::session_model::SessionModelRoute,
 ) -> bool {
-    cfg!(target_os = "linux")
+    cfg!(any(target_os = "linux", target_os = "macos"))
         && route.provider == "ollama"
         && crate::brain::validate_model_name(&route.model).is_ok()
 }
@@ -705,7 +707,7 @@ fn validate_full_access_consent(
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Full Access requires Linux and the built-in local Ollama route",
+            "Full Access requires Linux or macOS and the built-in local Ollama route",
         ));
     }
     if access.effective_permission() != TuiWorkspacePermission::FullAccess || confirmation != "yes"
@@ -745,7 +747,7 @@ fn check_full_access_confirmation(
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Full Access requires Linux and the built-in local Ollama route",
+            "Full Access requires Linux or macOS and the built-in local Ollama route",
         ));
     }
     if !confirmation.is_some_and(|proof| {
@@ -1369,7 +1371,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn full_access_session_requires_consent_and_cannot_leak_or_survive_revocation() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-session-");
@@ -1443,7 +1445,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn native_full_access_confirmation_is_local_exact_and_expires() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-access-proof-");

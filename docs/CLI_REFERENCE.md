@@ -149,10 +149,11 @@ does not auto-grant either sandbox process action: fixed Cargo still requires
 its exact per-action prompt, and direct argv remains unavailable in Full Access.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
-continues to report the selected permission mode and Linux host-process path.
+continues to report the selected permission mode and Unix host-process path.
 
-Full Access is Linux-only and applies to the registered direct-argv host
-process action. Before provider startup, the CLI displays the risk and requires
+Full Access is supported on Linux and macOS for the CLI registered
+direct-argv host process action. The TUI additionally requires its built-in
+local Ollama route. Before provider startup, the CLI displays the risk and requires
 the user to type `yes` in the controlling terminal for that task. A saved
 preference or `--permission-mode full-access` alone is not authorization. If
 the terminal is unavailable or the user declines, the task stops before the

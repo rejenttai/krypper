@@ -2,7 +2,7 @@
 
 > **Historical design proposal (#176).** The observations below describe the inspected base revision, not current capabilities. Issues #178 and #78 implement the [fixed offline Cargo profile and bounded direct-argv profile](offline-cargo-profile.md); that document describes their actual authorization, host requirements, confinement, limits and verification. The broader contracts here remain a requirements reference, not a claim that every proposed feature is implemented.
 >
-> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), and the [Linux Full Access host-process update](#linux-full-access-host-process-update) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
+> See [the historical Cargo implementation snapshot](#current-state-at-dcd22b53b176668ae4b5f134d98b21b84ce55f40), the [C3 direct-argv update](#c3-direct-argv-update), and the [Unix Full Access host-process update](#unix-full-access-host-process-update) for implemented behavior. The remaining sections are retained as the original requirements and threat model.
 
 ## Current state at dcd22b53b176668ae4b5f134d98b21b84ce55f40
 
@@ -168,7 +168,7 @@ flowchart LR
 ## Proposed request and authorization contract
 
 The profile constraints in this section apply to sandboxed process profiles. The
-explicit Linux Full Access exception is documented later: it permits a
+explicit Unix Full Access exception is documented later: it permits a
 user-confirmed direct-argv host process without Rejentt sandboxing.
 
 Do not add an unrestricted `shell(command: string)` interface. A future registered Tool should accept a closed, versioned schema with a policy-owned **profile ID**, a bounded list of validated argument values, and a workspace-relative cwd. For example, a profile may define a fixed executable and permitted argument grammar while the request supplies only a test selection. Unknown fields, arbitrary executable paths, shell fragments, environment edits, sandbox flags, resource-limit increases, host paths, and user-selected output destinations are rejected.
@@ -275,9 +275,9 @@ Compatibility with other coding agents is a measurement question, not evidence o
 
 Revisit this note before implementation if the supported OS set changes, a new command profile needs network or credentials, the sandbox backend cannot meet a contract, process output becomes a structured tool protocol, or observed development workloads require changing limits. Any contract relaxation requires a new threat review and explicit policy decision.
 
-## Linux Full Access host-process update
+## Unix Full Access host-process update
 
-The CLI supports a separate Linux-only `full_access_host_process` action when the
+The CLI supports a separate Linux and macOS `full_access_host_process` action when the
 task has Full Access mode and the user confirms that mode through the controlling
 terminal before provider startup. A saved preference or `--permission-mode`
 selection does not authorize a task. Missing terminal access and declined
@@ -291,13 +291,15 @@ workspace fence, or egress restriction; outer OS/container policy still applies.
 This mode does not grant root or authorize unknown actions, extension tools, the
 fixed offline Cargo profile, or the bounded offline read-only profile.
 
-The Linux runner uses a dedicated process group, a five-minute wall limit, a
+The Unix runner uses a dedicated process group, a five-minute wall limit, a
 one-MiB combined output cap, and bounded cleanup polling. Cancellation, timeout,
 output overflow, or unconfirmed process-group/pipe cleanup cannot be reported as
 successful. The cleanup flag covers only the launched process group and captured
 pipe EOF; a child that calls `setsid` or otherwise escapes the group can survive
 undetected, so the flag is not a tree-wide cleanup guarantee. Mode snapshots and
-confirmation are task-local and absent after checkpoint restore.
+confirmation are task-local and absent after checkpoint restore. Linux host tests
+remain the only executed evidence so far; the macOS supervision path has a native
+test but has not yet been run on macOS.
 
 ## Disposable bounded-workspace update
 

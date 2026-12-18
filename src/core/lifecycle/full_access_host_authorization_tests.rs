@@ -1,7 +1,7 @@
 use super::{
     full_access_host_spawn_gate, full_access_host_start_available, TaskPermissionSnapshot,
 };
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use super::{TaskState, TurnState};
 use crate::tools::permission_policy::PermissionMode;
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
     let workspace = tempfile::tempdir().expect("workspace fixture");
