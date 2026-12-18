@@ -89,6 +89,16 @@ The acceptance criteria remain normative. The source review below is partial;
 implementation, dependency closure, source attribution and runtime verification
 are not complete.
 
+## Full execution parity
+
+Match the applicable observable behavior of the pinned reference 1:1 across the complete execution path, not merely backend primitives. Adopt and adapt relevant source and compatible pinned dependency versions, then maintain independently.
+
+- Separate approval policy from sandbox policy. Match untrusted, on-request, granular and never approval behavior, command rules, scoped permission requests, approved escalation and retry; never equate no approval prompts with unrestricted access.
+- Match read-only, workspace-write, full-access and external-sandbox semantics, writable roots, protected paths, filesystem and network permissions, general shell/direct argv execution, interactive PTY, background sessions and cancellation. Preserve one trusted authorization boundary.
+- Match resource and process semantics: configurable execution timeouts, output buffering/truncation, yield/resume, session limits, termination and cleanup. Do not impose extra mandatory fixed command profiles, CPU/RAM/PID ceilings, systemd or cgroup prerequisites on the parity path solely because the previous implementation used them. Preserve explicitly selected stricter controls where applicable. If an existing mandatory safety requirement conflicts with reference behavior, identify the conflict for maintainer resolution; do not silently weaken required controls or claim parity.
+- Match native host selection, supported helper versions and platform prerequisites. Verify actual positive, denial, failure, cancellation, resource and recovery outcomes against the pinned reference on comparable native hosts. Any unverified or mismatched scenario remains open.
+- Keep the existing backend until replacement acceptance; no automatic unrestricted fallback, host security changes or release. Complete the cohesive implementation in this draft.
+
 ## Pinned source review
 
 The pinned technical reference is OpenAI Codex commit
