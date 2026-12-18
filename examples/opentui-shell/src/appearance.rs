@@ -10,7 +10,9 @@ impl RejenttDark {
     pub(super) const COMPOSER_BORDER: Color = Color::hex(0x404048);
     pub(super) const COMPOSER_FOCUSED_BORDER: Color = Color::hex(0x505058);
     #[cfg(feature = "runtime-host")]
-    pub(super) const WORK_MODE_LABEL: Color = Color::hex(0xff304f);
+    pub(super) const WORK_MODE_LABEL: Color = Color::hex(0xff7133);
+    #[cfg(feature = "runtime-host")]
+    pub(super) const REASONING_LABEL: Color = Color::hex(0xffffff);
 
     #[cfg(feature = "runtime-host")]
     pub(super) const USER_MESSAGE: Color = Color::hex(0x242424);
