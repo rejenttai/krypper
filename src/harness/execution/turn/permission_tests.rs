@@ -413,7 +413,7 @@ fn shell_command_requires_full_access_confirmation_and_runs_through_task_session
 
     assert_eq!(process.outcome, crate::ProcessOutcome::Exited(0));
     assert_eq!(process.stdout, "task-shell:confirmed");
-    assert!(process.cleanup_confirmed);
+    assert!(process.cleanup_confirmed, "{process:?}");
     assert!(process.succeeded());
     assert!(workspace.path().is_dir());
 }

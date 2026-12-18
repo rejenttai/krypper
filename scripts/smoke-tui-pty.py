@@ -22,7 +22,7 @@ import time
 from tui_loopback_fixture import OllamaFixture
 
 
-def wait_for(fd, marker, timeout=12):
+def wait_for(fd, marker, timeout=12, screen=None):
     deadline = time.monotonic() + timeout
     seen = bytearray()
     while time.monotonic() < deadline:
@@ -32,11 +32,16 @@ def wait_for(fd, marker, timeout=12):
         if not data:
             break
         seen.extend(data)
+        if screen is not None:
+            screen.feed(data)
         if marker in seen:
             return bytes(seen)
         if len(seen) > 65536:
             raise RuntimeError("unexpected amount of terminal output")
-    raise RuntimeError(f"missing terminal text {marker!r}; tail={bytes(seen[-240:])!r}")
+    state = f"; screen={screen.rows!r}" if screen is not None else ""
+    raise RuntimeError(
+        f"missing terminal text {marker!r}; tail={bytes(seen[-240:])!r}{state}"
+    )
 
 
 def assert_viewer_never_toggled_paste(master, slave, output, label):
@@ -2444,7 +2449,7 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     # The first reply replaced the welcome text. Switch without
                     # submitting again; the footer must still track the selection.
                     os.write(master, b"/model\r")
-                    screen.feed(wait_for(master, b"Enter: choose"))
+                    wait_for(master, b"Enter: choose", screen=screen)
                     os.write(master, b"gpt-4.1")
                     screen.wait_for(master, b"> openai / gpt-4.1", row=9, contains=True)
                     os.write(master, b"\r")
