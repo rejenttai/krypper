@@ -593,7 +593,7 @@ impl Chat {
                         StreamEvent::TurnStarted { .. } => {
                             running.submitted.take();
                             self.shell.set_tokens(None);
-                            running.started = Some(received_at);
+                            running.started.get_or_insert(received_at);
                             running.elapsed_success = None;
                             self.shell.status.start(app);
                             if running.cancellation.requested() {
@@ -1183,6 +1183,57 @@ mod tests {
         assert!(!app.text().contains("Switch model"));
         chat.borrow_mut().finish(&app, None);
         assert!(app.text().contains("Switch model"));
+    }
+
+    #[test]
+    fn worked_duration_keeps_the_first_accepted_start_across_continued_turns() {
+        let (app, chat) = test_chat(24);
+        let (tx, rx) = mpsc::sync_channel(4);
+        let mut chat = chat.borrow_mut();
+        idle_worker(&app, &mut chat);
+        chat.running.as_mut().unwrap().rx = rx;
+        let first = Instant::now();
+        for (sequence, seconds, event) in [
+            (
+                1,
+                0,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "first".into(),
+                },
+            ),
+            (
+                2,
+                8,
+                StreamEvent::TurnStarted {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                },
+            ),
+            (
+                3,
+                12,
+                StreamEvent::TaskOutcome {
+                    task_id: "task".into(),
+                    turn_id: "continued".into(),
+                    outcome: TaskInvocationOutcome::Succeeded,
+                },
+            ),
+        ] {
+            tx.send(Update::Event(
+                StreamEnvelope {
+                    version: 1,
+                    sequence,
+                    event,
+                },
+                first + Duration::from_secs(seconds),
+            ))
+            .unwrap();
+        }
+        chat.drain(&app);
+        let running = chat.running.as_ref().unwrap();
+        assert_eq!(running.elapsed_success, Some(Duration::from_secs(12)));
+        assert_eq!(running.started, Some(first));
     }
 
     #[test]
