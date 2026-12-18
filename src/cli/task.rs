@@ -225,6 +225,7 @@ pub(super) fn run_pinned_frontend_task(
     bind_cancellation: &BindCancellation<'_>,
     on_answer: &DeliverAnswer<'_>,
     frontend_usage: bool,
+    profile_source: Option<ModelDecisionSource>,
 ) -> io::Result<i32> {
     runner::run_task_impl(
         arguments,
@@ -237,7 +238,7 @@ pub(super) fn run_pinned_frontend_task(
             workspace_reads_only: true,
             pinned_session: Some(session),
             retained_chat: None,
-            pinned_setup_source: None,
+            pinned_setup_source: profile_source,
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage,

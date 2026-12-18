@@ -638,6 +638,16 @@ impl Chat {
             && projection.task.is_none()
             && !running.cancellation.task_was_bound();
         let mut label = "Task result unavailable";
+        let connection_changed = joined
+            && result.as_ref().is_some_and(|result| {
+                result
+                    .as_ref()
+                    .err()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(|error| {
+                        error.is::<rejentt::frontend::session_model::SessionConnectionChanged>()
+                    })
+            });
         if let (true, Some(Ok(result))) = (joined, result) {
             let outcome = terminal_outcome(&projection, &result);
             match (outcome, result.exit_code) {
@@ -674,14 +684,22 @@ impl Chat {
                 if self.shell.draft.text().is_empty() {
                     running.prompt.detach();
                     self.shell.draft.set_text(&goal);
-                    label = "Task not started · check model connection · draft restored";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · draft restored"
+                    } else {
+                        "Task not started · check model connection · draft restored"
+                    };
                 } else {
                     // Preserve recovery without allowing repeated rejections
                     // to bypass the history bound using provisional widgets.
                     if let Some(previous) = self.last_unstarted_prompt.replace(running.prompt) {
                         previous.detach();
                     }
-                    label = "Task not started · check model connection · submitted text in history";
+                    label = if connection_changed {
+                        "Connection changed · reselect in /model · submitted text in history"
+                    } else {
+                        "Task not started · check model connection · submitted text in history"
+                    };
                 }
             }
         }
@@ -823,6 +841,7 @@ mod tests {
         chat.host.route = Some(SessionModelRoute {
             provider: "gemini".into(),
             model: "gemini-3.1-flash-tts-preview".into(),
+            connection_binding: None,
         });
     }
 

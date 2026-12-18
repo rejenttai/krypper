@@ -558,6 +558,7 @@ mod tests {
         let route = SessionModelRoute {
             provider: "ollama".into(),
             model: "fixture-model".into(),
+            connection_binding: None,
         };
         let mut offered = 0;
         let result = run_chat_session_message_events(
@@ -581,6 +582,67 @@ mod tests {
         let chat = ChatSession::resume_at(thread_id, workspace.path(), &directory).unwrap();
         let context = super::super::chat_context::prepare(chat.session(), &route, "retry").unwrap();
         assert_eq!(context.goal, "retry");
+    }
+
+    #[test]
+    fn retained_chat_rejects_known_incompatible_model_before_admission() {
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let mut chat =
+            ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "gemini".into(),
+            model: "gemini-3.1-flash-tts-preview".into(),
+            connection_binding: None,
+        };
+        let cancellation = crate::cli::LocalReadCancellation::default();
+        let result = crate::cli::run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "read a fixture",
+            &cancellation,
+            &mut |_| panic!("an incompatible model must not admit a retained turn"),
+        );
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::InvalidInput);
+        assert!(!cancellation.task_was_bound());
+        assert_eq!(chat.session().list_tasks()[0].state(), TaskState::Pending);
+    }
+
+    #[test]
+    fn cancellation_in_initial_boundary_records_cancelled_turn_and_terminal_event() {
+        use crate::streaming::{StreamEvent, TaskInvocationOutcome};
+        let workspace = TempDir::with_prefix("rejentt-chat-workspace-");
+        let state = TempDir::with_prefix("rejentt-chat-state-");
+        let mut chat =
+            ChatSession::create_at(workspace.path(), &state.path().join("sessions")).unwrap();
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".into(),
+            model: "fixture-model".into(),
+            connection_binding: None,
+        };
+        let cancellation = crate::cli::LocalReadCancellation::default();
+        let mut cancelled_events = 0;
+        let result = crate::cli::run_chat_session_message_events(
+            &mut chat,
+            &route,
+            "read a fixture",
+            &cancellation,
+            &mut |frame| {
+                match frame.event {
+                    StreamEvent::TurnStarted { .. } => cancellation.request(),
+                    StreamEvent::TaskOutcome {
+                        outcome: TaskInvocationOutcome::Cancelled,
+                        ..
+                    } => cancelled_events += 1,
+                    _ => {}
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_ok(), "{:?}", result.err());
+        assert_eq!(cancelled_events, 1);
+        let task = &chat.session().list_tasks()[0];
+        assert_eq!(task.state(), TaskState::Cancelled);
     }
 
     #[test]
@@ -622,6 +684,7 @@ mod tests {
         let route = crate::frontend::session_model::SessionModelRoute {
             provider: "ollama".into(),
             model: "fixture-model".into(),
+            connection_binding: None,
         };
         std::fs::remove_file(chat.path.with_extension("connection")).unwrap();
         let error = crate::cli::run_chat_session_message_events(
