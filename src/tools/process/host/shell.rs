@@ -158,9 +158,46 @@ fn ultimate_fallback_shell() -> Shell {
 
 fn find_on_path(name: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join(name))
-        .find(|candidate| is_executable_file(candidate))
+    let path_names =
+        executable_candidate_names(name, cfg!(windows), std::env::var_os("PATHEXT").as_deref());
+    std::env::split_paths(&path).find_map(|directory| {
+        path_names
+            .iter()
+            .map(|candidate| directory.join(candidate))
+            .find(|candidate| is_executable_file(candidate))
+    })
+}
+
+fn executable_candidate_names(
+    name: &str,
+    windows: bool,
+    pathext: Option<&std::ffi::OsStr>,
+) -> Vec<std::ffi::OsString> {
+    if !windows || Path::new(name).extension().is_some() {
+        return vec![name.into()];
+    }
+
+    let extensions = pathext
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let candidates: Vec<_> = extensions
+        .split(';')
+        .filter(|extension| !extension.is_empty())
+        .map(|extension| {
+            let extension = if extension.starts_with('.') {
+                extension.to_owned()
+            } else {
+                format!(".{extension}")
+            };
+            std::ffi::OsString::from(format!("{name}{extension}"))
+        })
+        .collect();
+    if candidates.is_empty() {
+        vec![name.into()]
+    } else {
+        candidates
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -240,8 +277,25 @@ fn user_shell_path() -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use super::{command, detect_shell_type, ShellType};
+    use super::{command, detect_shell_type, executable_candidate_names, ShellType};
+    use std::ffi::OsStr;
     use std::path::Path;
+
+    #[test]
+    fn windows_shell_lookup_uses_pathext_and_keeps_explicit_extensions() {
+        assert_eq!(
+            executable_candidate_names("pwsh", true, Some(OsStr::new(".EXE;.CMD"))),
+            vec![OsStr::new("pwsh.EXE"), OsStr::new("pwsh.CMD")]
+        );
+        assert_eq!(
+            executable_candidate_names("pwsh.exe", true, Some(OsStr::new(".CMD"))),
+            vec![OsStr::new("pwsh.exe")]
+        );
+        assert_eq!(
+            executable_candidate_names("bash", false, None),
+            vec![OsStr::new("bash")]
+        );
+    }
 
     #[test]
     fn shell_type_detection_matches_codex_supported_names() {
