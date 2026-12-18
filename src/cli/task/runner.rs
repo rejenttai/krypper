@@ -575,6 +575,7 @@ where
             history_start,
             model_usage_jsonl,
             frontend_progress: host.frontend_usage,
+            frontend_answers: host.frontend_answers,
             usage_route: usage_route
                 .as_ref()
                 .map(|(provider, model)| (*provider, model.as_str())),

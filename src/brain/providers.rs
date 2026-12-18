@@ -219,6 +219,18 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
         self.prepare_metadata(prompt, kind)?()
     }
 
+    // Independent of raw CLI preview support. Other adapters stay final-only.
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        _on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+    }
+
     fn supports_text_deltas(&self) -> bool {
         false
     }
@@ -324,6 +336,28 @@ impl ProviderDecisionSource for ResponsesDecisionSource {
         self.prepare_metadata_request(prompt, kind)
     }
 
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+            self.stream_observed(
+                goal,
+                observations,
+                guidance,
+                cancellation,
+                |_| Ok(()),
+                Some(on_result),
+            )
+        } else {
+            Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+        }
+    }
+
     fn supports_final_token_usage(&self) -> bool {
         self.supports_builtin_final_usage()
     }
@@ -371,6 +405,28 @@ impl ProviderDecisionSource for AnthropicDecisionSource {
         self.prepare_metadata_request(prompt, kind)
     }
 
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        if self.supports_cli_text_deltas() && self.native_stream_enabled() {
+            self.stream_observed(
+                goal,
+                observations,
+                guidance,
+                cancellation,
+                |_| Ok(()),
+                Some(on_result),
+            )
+        } else {
+            Ok(self.choose_action_with_metadata(goal, observations, guidance, cancellation))
+        }
+    }
+
     fn supports_text_deltas(&self) -> bool {
         self.supports_cli_text_deltas()
     }
@@ -405,6 +461,17 @@ impl ProviderDecisionSource for OpenAiCompatibleDecisionSource {
         kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_metadata_request(prompt, kind)
+    }
+
+    fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> Result<DecisionSelection, ModelError> {
+        self.choose_observed(goal, observations, guidance, cancellation, Some(on_result))
     }
 
     fn set_repository_context(&mut self, context: Value) -> Result<(), &'static str> {
@@ -698,6 +765,24 @@ impl ModelDecisionSource {
         } else {
             selection
         }
+    }
+
+    pub(crate) fn choose_frontend_action(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        guidance: Option<&str>,
+        cancellation: Option<&AtomicBool>,
+        on_result: &mut dyn FnMut(String),
+    ) -> DecisionSelection {
+        self.choose_with_context(
+            goal,
+            observations,
+            cancellation,
+            |source, goal, observations| {
+                source.choose_frontend_action(goal, observations, guidance, cancellation, on_result)
+            },
+        )
     }
 
     pub(crate) fn choose_action_with_text_deltas(

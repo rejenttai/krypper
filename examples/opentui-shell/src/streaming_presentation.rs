@@ -25,6 +25,7 @@ pub(crate) enum PresentationError {
 
 pub(crate) struct AssistantMessage {
     document: Markdown,
+    status: Text,
     pending: String,
     max_bytes: usize,
     closed: bool,
@@ -39,9 +40,16 @@ impl AssistantMessage {
             .shrink(0.0)
             .margin_edge(Edge::Top, 1);
         crate::transcript_layout::align_message(app, &document);
+        let status = Text::new(app, "Streaming · unconfirmed")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0);
+        crate::transcript_layout::align_message(app, &status);
         transcript.add(&document);
+        transcript.add(&status);
         Self {
             document,
+            status,
             pending: String::new(),
             max_bytes,
             closed: false,
@@ -59,10 +67,18 @@ impl AssistantMessage {
             return Self::mount(app, transcript, max_bytes);
         };
         let document = Markdown::new(app).streaming(true);
+        let status = Text::new(app, "Streaming · unconfirmed")
+            .fg(app.theme().muted)
+            .height(1)
+            .shrink(0.0);
+        crate::transcript_layout::align_message(app, &status);
         transcript
             .add(&crate::message_clock::row(app, &document, Some(time)).margin_edge(Edge::Top, 1));
+        // Removing the provisional marker must not move the answer or clock.
+        transcript.add(&status);
         Self {
             document,
+            status,
             pending: String::new(),
             max_bytes,
             closed: false,
@@ -126,6 +142,7 @@ impl AssistantMessage {
         }
         // Canonical completion supersedes the unpainted preview as well.
         self.pending = String::new();
+        self.status.visible(false);
         self.close();
         Ok(())
     }
@@ -139,6 +156,7 @@ impl AssistantMessage {
         if !pending.is_empty() {
             self.document.append(&pending);
         }
+        self.status.set_text("Interrupted · unconfirmed reply");
         self.close();
         Ok(())
     }
@@ -269,6 +287,8 @@ mod tests {
             message.document.markdown(),
             "Partial answer\n\n```rust\nfn main() {}"
         );
+        assert!(message.status.is_visible());
+        assert_eq!(message.status.text(), "Interrupted · unconfirmed reply");
         assert_eq!(shell.draft.text(), "unsent draft");
         assert!(shell.draft.is_focused());
         assert_eq!(message.append("late"), Err(PresentationError::Closed));

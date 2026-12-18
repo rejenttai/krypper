@@ -34,6 +34,14 @@ pub enum StreamEvent {
         item_id: String,
         kind: ItemKind,
     },
+    /// Transient assistant answer, scoped to a single frontend decision.
+    /// Never a decision preview. Only the host result commits the message.
+    AssistantTextDelta {
+        task_id: String,
+        turn_id: String,
+        decision: u64,
+        text: String,
+    },
     TextDelta {
         item_id: String,
         text: String,

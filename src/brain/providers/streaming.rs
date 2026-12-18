@@ -2,6 +2,7 @@ mod anthropic;
 mod compatible;
 mod gemini;
 mod responses;
+mod result;
 
 use crate::contracts::sse::SseFrame;
 

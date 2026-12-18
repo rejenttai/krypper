@@ -268,8 +268,7 @@ pub fn run_tui_session_turn(
         &[InputPart::Text(goal)],
         events,
         cancellation,
-        false,
-        true,
+        SessionDelivery::LegacyOutcome,
     )?;
     Ok(SessionTurn {
         exit_code: turn.exit_code,
@@ -297,15 +296,14 @@ pub fn run_tui_session_message_turn(
         &[InputPart::Text(goal)],
         events,
         cancellation,
-        true,
-        true,
+        SessionDelivery::MessageMetadata,
     )
 }
 
 /// Typed delivery of the same bounded metadata envelopes as the JSONL host.
 /// The callback executes synchronously on the task worker. Consumers should
 /// use bounded backpressure and return an error when disconnected.
-/// Final assistant content is still returned separately, not fabricated deltas.
+/// Final assistant content is returned separately.
 pub fn run_tui_session_message_events(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
@@ -315,6 +313,29 @@ pub fn run_tui_session_message_events(
 ) -> io::Result<MessageTurn> {
     let mut sink = FrontendFrameSink::new(deliver);
     run_tui_session_message_turn(workspace, route, goal, &mut sink, cancellation)
+}
+
+/// Explicitly opt into transient assistant text in addition to bounded metadata.
+/// Do not persist or log transient text: it can differ from the final reply.
+/// The callback executes synchronously on the task worker. Consumers should
+/// use bounded backpressure and return an error when disconnected.
+/// Final assistant content is still returned separately.
+pub fn run_tui_session_streaming_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    cancellation: &LocalReadCancellation,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    let mut sink = FrontendFrameSink::new(deliver);
+    run_session_message_turn(
+        workspace,
+        route,
+        &[InputPart::Text(goal)],
+        &mut sink,
+        cancellation,
+        SessionDelivery::TransientTui,
+    )
 }
 
 /// Work mode selected by the user, independent of Permissions. The selection
@@ -536,6 +557,7 @@ pub fn run_tui_work_mode_message_events(
         approval,
         None,
         deliver,
+        SessionDelivery::MessageMetadata,
     )
 }
 
@@ -795,6 +817,36 @@ pub fn run_tui_access_message_events_with_full_access(
         approval,
         confirmation,
         deliver,
+        SessionDelivery::MessageMetadata,
+    )
+}
+
+/// Opt the native renderer into provisional text without changing the
+/// effective permission or the requirements for Full Access confirmation.
+#[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
+pub fn run_tui_access_streaming_message_events(
+    workspace: &LocalReadWorkspace,
+    route: &crate::frontend::session_model::SessionModelRoute,
+    goal: &str,
+    access: TuiTurnAccess,
+    reasoning: super::TuiReasoningTurn,
+    cancellation: &LocalReadCancellation,
+    approval: Option<&mut TuiBuildApproval<'_>>,
+    confirmation: Option<TuiFullAccessConfirmation>,
+    deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+) -> io::Result<TuiMessageTurn> {
+    run_tui_access_message_events_internal(
+        workspace,
+        route,
+        goal,
+        access,
+        reasoning.value_for(route)?,
+        cancellation,
+        approval,
+        confirmation,
+        deliver,
+        SessionDelivery::TransientTui,
     )
 }
 
@@ -809,6 +861,7 @@ fn run_tui_access_message_events_internal(
     approval: Option<&mut TuiBuildApproval<'_>>,
     confirmation: Option<TuiFullAccessConfirmation>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
+    delivery: SessionDelivery,
 ) -> io::Result<TuiMessageTurn> {
     check_full_access_confirmation(workspace, route, goal, access, cancellation, confirmation)?;
     let mut sink = FrontendFrameSink::new(deliver);
@@ -830,8 +883,7 @@ fn run_tui_access_message_events_internal(
         &input,
         &mut sink,
         cancellation,
-        true,
-        true,
+        delivery,
         Some(access.mode),
         reasoning,
         access.effective_permission(),
@@ -995,8 +1047,7 @@ pub fn run_session_input_events(
         input,
         &mut sink,
         cancellation,
-        true,
-        false,
+        SessionDelivery::TypedInputMetadata,
     )
 }
 
@@ -1064,14 +1115,45 @@ impl Write for FrontendFrameSink<'_> {
     }
 }
 
+/// The shared typed-input route keeps its model preflight and metadata-only
+/// contract. Transient answer text is opted into by the dedicated native TUI.
+#[derive(Clone, Copy)]
+enum SessionDelivery {
+    LegacyOutcome,
+    MessageMetadata,
+    TransientTui,
+    #[cfg(any(feature = "tui", test))]
+    TypedInputMetadata,
+}
+
+impl SessionDelivery {
+    const fn report_usage(self) -> bool {
+        !matches!(self, Self::LegacyOutcome)
+    }
+
+    #[cfg(any(feature = "tui", test))]
+    const fn allows_catalog_profile(self) -> bool {
+        !matches!(self, Self::TypedInputMetadata)
+    }
+
+    #[cfg(not(any(feature = "tui", test)))]
+    const fn allows_catalog_profile(self) -> bool {
+        // Headless builds have no separate typed-input frontend entry point.
+        true
+    }
+
+    const fn stream_answers(self) -> bool {
+        matches!(self, Self::TransientTui)
+    }
+}
+
 fn run_session_message_turn(
     workspace: &LocalReadWorkspace,
     route: &crate::frontend::session_model::SessionModelRoute,
     input: &[InputPart<'_>],
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-    report_usage: bool,
-    allow_catalog_profile: bool,
+    delivery: SessionDelivery,
 ) -> io::Result<MessageTurn> {
     run_session_message_turn_with_mode(
         workspace,
@@ -1079,8 +1161,7 @@ fn run_session_message_turn(
         input,
         events,
         cancellation,
-        report_usage,
-        allow_catalog_profile,
+        delivery,
         None,
         None,
         TuiWorkspacePermission::ReadOnly,
@@ -1095,8 +1176,7 @@ fn run_session_message_turn_with_mode(
     input: &[InputPart<'_>],
     events: &mut dyn Write,
     cancellation: &LocalReadCancellation,
-    report_usage: bool,
-    allow_catalog_profile: bool,
+    delivery: SessionDelivery,
     mode: Option<TuiWorkMode>,
     reasoning: Option<bool>,
     permission: TuiWorkspacePermission,
@@ -1121,7 +1201,7 @@ fn run_session_message_turn_with_mode(
         }
         None
     } else {
-        if !allow_catalog_profile {
+        if !delivery.allows_catalog_profile() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "expected a built-in session provider",
@@ -1167,7 +1247,8 @@ fn run_session_message_turn_with_mode(
             *answer.borrow_mut() = Some(final_message(session_id, task_id, turn_id, result));
         },
         super::task::PinnedFrontendOptions {
-            frontend_usage: report_usage,
+            frontend_usage: delivery.report_usage(),
+            frontend_answers: delivery.stream_answers() && profile_source.is_none(),
             profile_source,
             #[cfg(feature = "tui")]
             reasoning,
@@ -1243,11 +1324,8 @@ fn final_message(
     turn_id: uuid::Uuid,
     result: &str,
 ) -> FinalMessage {
-    let mut clean = result.chars().filter(|ch| {
-        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-            || *ch == '\n'
-    });
-    let text = clean.by_ref().take(4096).collect();
+    let mut clean = super::task::answer_chars(result);
+    let text = clean.by_ref().take(super::task::ANSWER_LIMIT).collect();
     FinalMessage {
         session_id,
         task_id,
@@ -1778,6 +1856,20 @@ mod tests {
         );
         assert!(output.is_empty());
         assert!(control.0.lock().unwrap().task_flag.is_none());
+    }
+
+    #[test]
+    fn only_native_delivery_opts_into_transient_assistant_text() {
+        for delivery in [
+            SessionDelivery::LegacyOutcome,
+            SessionDelivery::MessageMetadata,
+            SessionDelivery::TypedInputMetadata,
+        ] {
+            assert!(!delivery.stream_answers());
+        }
+        assert!(SessionDelivery::TransientTui.stream_answers());
+        assert!(!SessionDelivery::TypedInputMetadata.allows_catalog_profile());
+        assert!(SessionDelivery::TransientTui.allows_catalog_profile());
     }
 
     #[test]

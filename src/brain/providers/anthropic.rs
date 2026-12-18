@@ -242,7 +242,29 @@ impl AnthropicDecisionSource {
         observations: &[WorkspaceObservation],
         project_guidance: Option<&str>,
         cancellation: Option<&std::sync::atomic::AtomicBool>,
+        on_text: F,
+    ) -> Result<DecisionSelection, ModelError>
+    where
+        F: FnMut(String) -> Result<(), ModelError>,
+    {
+        self.stream_observed(
+            goal,
+            observations,
+            project_guidance,
+            cancellation,
+            on_text,
+            None,
+        )
+    }
+
+    pub(super) fn stream_observed<F>(
+        &mut self,
+        goal: &str,
+        observations: &[WorkspaceObservation],
+        project_guidance: Option<&str>,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
         mut on_text: F,
+        mut on_result: Option<&mut dyn FnMut(String)>,
     ) -> Result<DecisionSelection, ModelError>
     where
         F: FnMut(String) -> Result<(), ModelError>,
@@ -285,9 +307,13 @@ impl AnthropicDecisionSource {
             &request,
             cancellation,
             |frame| {
-                let text = assembly
-                    .push(&frame)
-                    .map_err(map_anthropic_assembly_error)?;
+                let text = match on_result.as_mut() {
+                    Some(deliver) if advertised_tools.contains("complete_task") => {
+                        assembly.push_observed(&frame, Some(*deliver))
+                    }
+                    _ => assembly.push(&frame),
+                }
+                .map_err(map_anthropic_assembly_error)?;
                 if let Some(text) = text {
                     on_text(text)?;
                 }
@@ -314,6 +340,13 @@ impl AnthropicDecisionSource {
         })
     }
 
+    pub(super) fn native_stream_enabled(&self) -> bool {
+        ModelProvider::Anthropic
+            .capabilities()
+            .native_decision_streaming
+            && stream_flag_enabled(std::env::var_os("REJENTT_ANTHROPIC_STREAM").as_deref())
+    }
+
     fn choose(
         &mut self,
         goal: &str,
@@ -324,10 +357,7 @@ impl AnthropicDecisionSource {
             goal,
             observations,
             project_guidance,
-            ModelProvider::Anthropic
-                .capabilities()
-                .native_decision_streaming
-                && stream_flag_enabled(std::env::var_os("REJENTT_ANTHROPIC_STREAM").as_deref()),
+            self.native_stream_enabled(),
         )
     }
 
@@ -347,10 +377,7 @@ impl AnthropicDecisionSource {
         if cancellation.is_none() {
             return self.choose(goal, observations, project_guidance);
         }
-        let streaming = ModelProvider::Anthropic
-            .capabilities()
-            .native_decision_streaming
-            && stream_flag_enabled(std::env::var_os("REJENTT_ANTHROPIC_STREAM").as_deref());
+        let streaming = self.native_stream_enabled();
         if streaming {
             self.stream_validated_action(goal, observations, project_guidance, cancellation)
         } else {

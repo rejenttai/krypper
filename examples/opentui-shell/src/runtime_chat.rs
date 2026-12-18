@@ -2,6 +2,7 @@
 //! host; the UI receives its typed metadata and correlated canonical answer.
 //! This is not multi-turn model memory, raw provider preview or a second loop.
 
+use crate::motion::title::{TitleMode, TitleStatus};
 use crate::{
     provider_menu::{
         Command, FollowUpBehavior, FollowUpCapabilities, MenuAction, ProviderMenu, SlashMenu,
@@ -11,10 +12,9 @@ use crate::{
 };
 use opentui::prelude::*;
 use rejentt::cli::{
-    run_tui_access_message_events_with_full_access, session_model_default,
-    tui_full_access_supported, tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace,
-    TuiFullAccessSession, TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState,
-    TuiWorkspacePermission,
+    run_tui_access_streaming_message_events, session_model_default, tui_full_access_supported,
+    tui_reasoning_options, LocalReadCancellation, LocalReadWorkspace, TuiFullAccessSession,
+    TuiMessageTurn, TuiReasoning, TuiReasoningState, TuiWorkModeState, TuiWorkspacePermission,
 };
 use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
 use rejentt::frontend::turn_control::{LaunchOutcome, SessionFollowUpQueue};
@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 const CHANNEL_CAPACITY: usize = 16;
 const EVENTS_PER_TICK: usize = 8;
-const TICK: Duration = Duration::from_millis(32);
+const TICK: Duration = crate::motion::scheduler::FRAME_INTERVAL;
 const MAX_INVOCATIONS: usize = 32;
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 const SHUTDOWN_GRACE: Duration = Duration::from_millis(250);
@@ -77,6 +77,11 @@ struct Running {
     projection: Projection,
     started: Option<Instant>,
     elapsed_success: Option<Duration>,
+    assistant: Option<AssistantMessage>,
+    assistant_visible: bool,
+    assistant_blocked: bool,
+    assistant_decision: Option<u64>,
+    pending_finish: Option<io::Result<TuiMessageTurn>>,
 }
 
 #[derive(Default)]
@@ -129,6 +134,19 @@ impl Projection {
                 self.progress = Some(next);
                 true
             }
+            StreamEvent::AssistantTextDelta {
+                task_id,
+                turn_id,
+                decision,
+                text,
+            } => {
+                self.task.as_ref() == Some(task_id)
+                    && self.turn.as_ref() == Some(turn_id)
+                    && self
+                        .progress
+                        .is_some_and(|(active, stage)| active == *decision && stage < 2)
+                    && !text.is_empty()
+            }
             StreamEvent::TaskActivityRecorded { task_id, .. }
                 if self.task.as_ref() == Some(task_id) =>
             {
@@ -138,7 +156,7 @@ impl Projection {
                 task_id,
                 turn_id,
                 outcome,
-            } if self.task.as_ref() == Some(task_id) => {
+            } if self.task.as_ref() == Some(task_id) && self.turn.as_ref() == Some(turn_id) => {
                 self.terminal = Some((turn_id.clone(), *outcome));
                 true
             }
@@ -291,6 +309,7 @@ pub(crate) struct Chat {
     full_access_session: TuiFullAccessSession,
     running: Option<Running>,
     timer: Option<TimerId>,
+    title: TitleStatus,
     invocations: usize,
     last_unstarted_prompt: Option<View>,
 }
@@ -316,6 +335,7 @@ impl Chat {
             full_access_session: TuiFullAccessSession::default(),
             running: None,
             timer: None,
+            title: TitleStatus::new(app),
             invocations: 0,
             last_unstarted_prompt: None,
         }));
@@ -494,7 +514,9 @@ impl Chat {
             } else if key.matches("ctrl+c") {
                 cx.prevent_default();
                 cx.stop_propagation();
-                keys.borrow_mut().cancel(cx.app());
+                let mut chat = keys.borrow_mut();
+                chat.cancel(cx.app());
+                chat.title.set(cx.app(), TitleMode::Idle);
                 cx.app().quit();
             } else if key.matches("esc")
                 && (keys.borrow().running.is_some() || keys.borrow().host.follow_ups.can_recover())
@@ -960,7 +982,7 @@ impl Chat {
                             }
                         }
                     };
-                let result = run_tui_access_message_events_with_full_access(
+                let result = run_tui_access_streaming_message_events(
                     &workspace,
                     &worker_route,
                     &worker_goal,
@@ -988,17 +1010,24 @@ impl Chat {
         if clear_draft {
             chat.shell.draft.set_text("");
         }
+        chat.title.set(app, TitleMode::Working);
         chat.shell.set_tokens(None);
-        chat.notice(app, "Starting task…");
+        chat.shell.status.start_loading(app);
+        chat.shell.resize(app.size().0, app.size().1);
         chat.running = Some(Running {
             route,
             rx,
             cancellation,
             worker,
+            pending_finish: None,
             prompt,
             prompt_time: time,
             submitted: Some(goal),
             projection: Projection::default(),
+            assistant: None,
+            assistant_visible: false,
+            assistant_blocked: false,
+            assistant_decision: None,
             started: None,
             elapsed_success: None,
         });
@@ -1014,10 +1043,11 @@ impl Chat {
         self.host.follow_ups.hold();
         self.refresh_follow_up(app);
         if let Some(running) = &self.running {
-            if running.projection.terminal.is_some() {
+            if running.projection.terminal.is_some() || running.pending_finish.is_some() {
                 return;
             }
             running.cancellation.request();
+            self.shell.status.start(app);
             self.shell.status.update(app, "Cancelling", false);
             let prefix = if running.started.is_none() {
                 "Cancellation requested… · "
@@ -1044,6 +1074,9 @@ impl Chat {
             let Some(running) = &mut self.running else {
                 return;
             };
+            if running.pending_finish.is_some() {
+                break;
+            }
             match running.rx.try_recv() {
                 Ok(Update::Event(envelope, received_at)) => {
                     if !running.projection.accept(&envelope.event) {
@@ -1051,6 +1084,12 @@ impl Chat {
                     }
                     match envelope.event {
                         StreamEvent::TurnStarted { .. } => {
+                            if let Some(mut prior) = running.assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                            running.assistant_visible = false;
+                            running.assistant_blocked = false;
+                            running.assistant_decision = None;
                             running.submitted.take();
                             self.host.follow_ups.acknowledge_start();
                             let follow_up = self.host.follow_ups.preview();
@@ -1072,10 +1111,61 @@ impl Chat {
                             }
                             self.shell.resize(app.size().0, app.size().1);
                         }
-                        StreamEvent::TaskPhaseChanged { phase, .. } => {
-                            if !running.cancellation.requested() {
+                        StreamEvent::TaskPhaseChanged {
+                            phase, decision, ..
+                        } => {
+                            if running.cancellation.requested() {
+                                continue;
+                            }
+                            // A subsequent decision is not a continuation of an
+                            // earlier completion preview. Preserve its prefix as
+                            // interrupted history, not as the canonical reply.
+                            if matches!(&phase, TaskPhase::SelectingAction)
+                                && running
+                                    .assistant_decision
+                                    .is_some_and(|prior| prior < decision)
+                            {
+                                if let Some(mut prior) = running.assistant.take() {
+                                    let _ = prior.interrupt();
+                                }
+                                running.assistant_decision = None;
+                                running.assistant_visible = false;
+                                running.assistant_blocked = false;
+                                self.shell.status.start(app);
+                                self.shell.resize(app.size().0, app.size().1);
+                            }
+                            if !running.assistant_visible {
                                 self.shell.status.update(app, phase_label(&phase), true);
                             }
+                        }
+                        StreamEvent::AssistantTextDelta { text, decision, .. } => {
+                            if running.cancellation.requested() || running.assistant_blocked {
+                                continue;
+                            }
+                            if text.len() > MAX_REPLY_BYTES
+                                || safe_text(&text) != text
+                                || running
+                                    .assistant_decision
+                                    .is_some_and(|prior| prior != decision)
+                            {
+                                // Preserve only the contiguous accepted prefix; an
+                                // authoritative final reply may still replace it.
+                                running.assistant_blocked = true;
+                                continue;
+                            }
+                            running.assistant_decision = Some(decision);
+                            let message = running.assistant.get_or_insert_with(|| {
+                                let time = self.shell.message_clock.capture(app);
+                                AssistantMessage::mount_timed(
+                                    app,
+                                    &self.shell.transcript,
+                                    MAX_REPLY_BYTES,
+                                    time.as_ref(),
+                                )
+                            });
+                            // The 16-KiB total limit is below the 32-KiB paint queue.
+                            // The sync_channel provides bounded host backpressure.
+                            running.assistant_blocked = message.append(&text).is_err();
                         }
                         // The history event remains authoritative, but only
                         // phase/outcome signals drive live presentation.
@@ -1128,15 +1218,48 @@ impl Chat {
                     }
                 }
                 Ok(Update::Finished(result)) => {
-                    self.finish(app, Some(result));
-                    return;
+                    // Keep an already accepted burst on the same native
+                    // pacing path instead of jumping immediately to the final
+                    // response when the transport finishes in one UI tick.
+                    running.pending_finish = Some(result);
+                    break;
                 }
-                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
                     self.finish(app, None);
                     return;
                 }
             }
+        }
+        if let Some(running) = self.running.as_mut() {
+            if let Some(message) = running.assistant.as_mut() {
+                if message.has_pending()
+                    && message.paint_tick() == Ok(true)
+                    && !running.assistant_visible
+                {
+                    running.assistant_visible = true;
+                    if !running.cancellation.requested() {
+                        // Keep the indicator until transcript output actually paints.
+                        self.shell.status.stop(app);
+                        self.shell.resize(app.size().0, app.size().1);
+                    }
+                }
+            }
+        }
+        let finished = self.running.as_mut().and_then(|running| {
+            if running.assistant_blocked
+                || running
+                    .assistant
+                    .as_ref()
+                    .is_none_or(|message| !message.has_pending())
+            {
+                running.pending_finish.take()
+            } else {
+                None
+            }
+        });
+        if let Some(result) = finished {
+            self.finish(app, Some(result));
         }
     }
 
@@ -1159,6 +1282,7 @@ impl Chat {
         if self.slash.is_open() {
             self.slash.refresh(app, &self.shell.draft.text(), false);
         }
+        let mut assistant = running.assistant;
         let projection = running.projection;
         let submitted = running.submitted;
         drop(running.rx);
@@ -1175,6 +1299,7 @@ impl Chat {
             && projection.task.is_none()
             && !was_bound;
         let mut label = "Task result unavailable";
+        let mut paused = false;
         let mut verified_reply = false;
         let connection_changed = joined
             && result.as_ref().is_some_and(|result| {
@@ -1194,14 +1319,22 @@ impl Chat {
                         reply_matches(&projection, reply, delivery_incomplete)
                             && !reply.text.trim().is_empty()
                     }) {
+                        if projection.turn.as_deref() != Some(reply.turn_id.to_string().as_str()) {
+                            if let Some(mut prior) = assistant.take() {
+                                let _ = prior.interrupt();
+                            }
+                        }
                         let time = self.shell.message_clock.capture(app);
-                        let mut message = AssistantMessage::mount_timed(
-                            app,
-                            &self.shell.transcript,
-                            MAX_REPLY_BYTES,
-                            time.as_ref(),
-                        );
+                        let message = assistant.get_or_insert_with(|| {
+                            AssistantMessage::mount_timed(
+                                app,
+                                &self.shell.transcript,
+                                MAX_REPLY_BYTES,
+                                time.as_ref(),
+                            )
+                        });
                         label = if message.complete(&reply.text).is_ok() {
+                            assistant.take();
                             verified_reply = projection.turn.as_deref()
                                 == Some(reply.turn_id.to_string().as_str());
                             if !delivery_incomplete {
@@ -1222,10 +1355,16 @@ impl Chat {
                     }
                 }
                 (Some(TaskInvocationOutcome::Cancelled), 130) => label = "Cancelled",
-                (Some(TaskInvocationOutcome::Paused), 0) => label = "Paused",
+                (Some(TaskInvocationOutcome::Paused), 0) => {
+                    paused = true;
+                    label = "Paused";
+                }
                 (Some(TaskInvocationOutcome::Failed), _) => label = "Failed",
                 _ => {}
             }
+        }
+        if let Some(mut partial) = assistant {
+            let _ = partial.interrupt();
         }
         if launched_follow_up {
             self.host
@@ -1285,6 +1424,14 @@ impl Chat {
             }
             summary.push_str("Live updates interrupted");
         }
+        self.title.set(
+            app,
+            if paused {
+                TitleMode::Paused
+            } else {
+                TitleMode::Idle
+            },
+        );
         self.notice(app, summary);
     }
 
@@ -1428,6 +1575,11 @@ mod tests {
             projection: Projection::default(),
             started: None,
             elapsed_success: None,
+            assistant: None,
+            assistant_visible: false,
+            assistant_blocked: false,
+            assistant_decision: None,
+            pending_finish: None,
         });
         cancellation
     }
@@ -1753,6 +1905,70 @@ mod tests {
         assert!(!app.text().contains("Switch model"));
         chat.borrow_mut().finish(&app, None);
         assert!(app.text().contains("Switch model"));
+    }
+
+    #[test]
+    fn assistant_deltas_require_active_turn_and_decision() {
+        let mut p = Projection::default();
+        let delta = |turn: &str, decision, text: &str| StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: turn.into(),
+            decision,
+            text: text.into(),
+        };
+        assert!(!p.accept(&delta("turn", 1, "before")));
+        assert!(p.accept(&StreamEvent::TurnStarted {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+        }));
+        assert!(!p.accept(&delta("turn", 1, "before decision")));
+        assert!(p.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        assert!(!p.accept(&delta("other", 1, "wrong turn")));
+        assert!(!p.accept(&delta("turn", 2, "wrong decision")));
+        assert!(p.accept(&delta("turn", 1, "one")));
+        assert!(p.accept(&delta("turn", 1, "two")));
+        assert!(p.accept(&StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: "turn".into(),
+            outcome: TaskInvocationOutcome::Cancelled,
+        }));
+        assert!(!p.accept(&delta("turn", 1, "late")));
+    }
+
+    #[test]
+    fn stale_turn_outcome_cannot_end_current_answer_stream() {
+        let mut projection = Projection::default();
+        for turn_id in ["prior", "current"] {
+            assert!(projection.accept(&StreamEvent::TurnStarted {
+                task_id: "task".into(),
+                turn_id: turn_id.into(),
+            }));
+        }
+        let outcome = |turn_id: &str| StreamEvent::TaskOutcome {
+            task_id: "task".into(),
+            turn_id: turn_id.into(),
+            outcome: TaskInvocationOutcome::Succeeded,
+        };
+        assert!(!projection.accept(&outcome("prior")));
+        assert!(projection.terminal.is_none());
+        assert!(projection.accept(&StreamEvent::TaskPhaseChanged {
+            task_id: "task".into(),
+            turn_id: "current".into(),
+            decision: 1,
+            phase: TaskPhase::SelectingAction,
+        }));
+        assert!(projection.accept(&StreamEvent::AssistantTextDelta {
+            task_id: "task".into(),
+            turn_id: "current".into(),
+            decision: 1,
+            text: "answer".into(),
+        }));
+        assert!(projection.accept(&outcome("current")));
     }
 
     #[test]
@@ -2138,7 +2354,7 @@ mod tests {
         assert!(projection.usage.is_none());
         assert!(projection.accept(&StreamEvent::TaskOutcome {
             task_id: "task".into(),
-            turn_id: "turn".into(),
+            turn_id: "next".into(),
             outcome: TaskInvocationOutcome::Cancelled,
         }));
         assert!(!projection.accept(&report("task", 3)));
@@ -2242,6 +2458,11 @@ mod tests {
             elapsed_success: None,
             submitted: None,
             projection: Projection::default(),
+            pending_finish: None,
+            assistant: None,
+            assistant_visible: false,
+            assistant_blocked: false,
+            assistant_decision: None,
         });
         state.shell.draft.set_text("queued draft");
         state.queue_draft(&app);

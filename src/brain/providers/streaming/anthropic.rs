@@ -1,4 +1,5 @@
 use super::provider_text_delta;
+use super::result::ResultText;
 use crate::contracts::sse::SseFrame;
 use crate::contracts::tool_call_id::ToolCallId;
 use serde_json::Value;
@@ -16,6 +17,7 @@ pub(crate) enum AnthropicAssemblyError {
 /// It returns text deltas separately from tool arguments and never executes a
 /// tool. The caller remains responsible for validating the final action.
 pub(crate) struct AnthropicFinalActions {
+    result: Option<ResultText>,
     blocks: BTreeMap<usize, (Option<ToolCallId>, String, String)>,
     text_blocks: BTreeSet<usize>,
     seen_blocks: BTreeSet<usize>,
@@ -30,6 +32,7 @@ pub(crate) struct AnthropicFinalActions {
 impl AnthropicFinalActions {
     pub(crate) fn new(max_bytes_per_call: usize) -> Self {
         Self {
+            result: None,
             blocks: BTreeMap::new(),
             text_blocks: BTreeSet::new(),
             seen_blocks: BTreeSet::new(),
@@ -47,12 +50,20 @@ impl AnthropicFinalActions {
         &mut self,
         frame: &SseFrame,
     ) -> Result<Option<String>, AnthropicAssemblyError> {
+        self.push_observed(frame, None)
+    }
+
+    pub(crate) fn push_observed(
+        &mut self,
+        frame: &SseFrame,
+        on_result: Option<&mut dyn FnMut(String)>,
+    ) -> Result<Option<String>, AnthropicAssemblyError> {
         if self.completed || self.failed {
             self.failed = true;
             return Err(Self::invalid_tool_call());
         }
 
-        let result = self.push_frame(frame);
+        let result = self.push_frame(frame, on_result);
         if result.is_err() {
             self.failed = true;
         }
@@ -90,7 +101,11 @@ impl AnthropicFinalActions {
         Ok((tool_call_id, name, arguments))
     }
 
-    fn push_frame(&mut self, frame: &SseFrame) -> Result<Option<String>, AnthropicAssemblyError> {
+    fn push_frame(
+        &mut self,
+        frame: &SseFrame,
+        on_result: Option<&mut dyn FnMut(String)>,
+    ) -> Result<Option<String>, AnthropicAssemblyError> {
         let event: Value =
             serde_json::from_str(&frame.data).map_err(|_| AnthropicAssemblyError::InvalidJson)?;
         if frame.event.as_deref() != event["type"].as_str() {
@@ -129,6 +144,15 @@ impl AnthropicFinalActions {
                     };
                     if !self.blocks.is_empty() {
                         return Err(Self::invalid_tool_call());
+                    }
+                    if on_result.is_some()
+                        && name == "complete_task"
+                        && tool_call_id.is_some()
+                        && block["input"]
+                            .as_object()
+                            .is_some_and(|input| input.is_empty())
+                    {
+                        self.result = Some(ResultText::default());
                     }
                     self.blocks
                         .insert(index, (tool_call_id, name.to_owned(), String::new()));
@@ -172,6 +196,11 @@ impl AnthropicFinalActions {
                         return Err(Self::invalid_tool_call());
                     }
                     arguments.push_str(chunk);
+                    if let (Some(projection), Some(deliver)) = (&mut self.result, on_result) {
+                        if let Some(text) = projection.push(chunk) {
+                            deliver(text);
+                        }
+                    }
                 }
             }
             Some("content_block_stop") => {
@@ -261,6 +290,61 @@ mod tests {
             "content_block_start",
             json!({"index":index,"content_block":{"type":"text","text":""}}),
         )
+    }
+
+    #[test]
+    fn result_projection_requires_a_named_identified_empty_completion_block() {
+        for block in [
+            json!({"type":"tool_use","id":"toolu_other","name":"read_file","input":{}}),
+            json!({"type":"tool_use","name":"complete_task","input":{}}),
+            json!({"type":"tool_use","id":"toolu_other","name":"complete_task","input":{"extra":"private"}}),
+        ] {
+            let mut actions = AnthropicFinalActions::new(128);
+            let mut reject = |_| panic!("not a qualified completion");
+            actions
+                .push_observed(
+                    &frame(
+                        "content_block_start",
+                        json!({"index":0,"content_block":block}),
+                    ),
+                    Some(&mut reject),
+                )
+                .unwrap();
+            actions
+                .push_observed(
+                    &argument_delta(0, r#"{"result":"not an answer"}"#),
+                    Some(&mut reject),
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn result_projection_cannot_cross_a_closed_block_or_failed_stream() {
+        let mut actions = AnthropicFinalActions::new(128);
+        let mut shown = String::new();
+        let mut deliver = |text: String| shown.push_str(&text);
+        actions.push_observed(&frame("content_block_start",
+            json!({"index":0,"content_block":{"type":"tool_use","id":"toolu_one","name":"complete_task","input":{}}})), Some(&mut deliver)).unwrap();
+        actions
+            .push_observed(
+                &argument_delta(0, r#"{"result":"answer"}"#),
+                Some(&mut deliver),
+            )
+            .unwrap();
+        actions
+            .push_observed(
+                &frame("content_block_stop", json!({"index":0})),
+                Some(&mut deliver),
+            )
+            .unwrap();
+        for index in [0, 1] {
+            assert!(actions
+                .push_observed(&argument_delta(index, "private"), Some(&mut deliver))
+                .is_err());
+        }
+        assert_eq!(shown, "answer");
+        assert!(actions.finish_with_metadata().is_err());
     }
 
     fn complete_tool_prefix() -> AnthropicFinalActions {

@@ -109,6 +109,7 @@ where
             bind_cancellation: None,
             on_answer: None,
             frontend_usage: false,
+            frontend_answers: false,
         },
         load_configured_selection,
     )
@@ -157,6 +158,15 @@ struct PendingChatContext<'a> {
     report: &'a std::cell::RefCell<Option<super::ChatContextReport>>,
 }
 
+pub(super) const ANSWER_LIMIT: usize = 4096;
+
+pub(super) fn answer_chars(result: &str) -> impl Iterator<Item = char> + '_ {
+    result.chars().filter(|ch| {
+        !ch.is_control() && !matches!(ch, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || *ch == '\n'
+    })
+}
+
 struct TaskHost<'a> {
     use_config: bool,
     workspace_reads_only: bool,
@@ -171,6 +181,7 @@ struct TaskHost<'a> {
     bind_cancellation: Option<&'a BindCancellation<'a>>,
     on_answer: Option<&'a DeliverAnswer<'a>>,
     frontend_usage: bool,
+    frontend_answers: bool,
 }
 
 pub(super) fn run_pinned_setup_probe(
@@ -200,6 +211,7 @@ pub(super) fn run_pinned_setup_probe(
             bind_cancellation: None,
             on_answer: None,
             frontend_usage: false,
+            frontend_answers: false,
         },
         |_| Ok(None),
     )
@@ -233,6 +245,7 @@ pub(super) fn run_pinned_local_task(
             bind_cancellation: Some(bind_cancellation),
             on_answer: None,
             frontend_usage: false,
+            frontend_answers: false,
         },
         |_| Ok(None),
     )
@@ -240,6 +253,7 @@ pub(super) fn run_pinned_local_task(
 
 pub(super) struct PinnedFrontendOptions<'a> {
     pub(super) frontend_usage: bool,
+    pub(super) frontend_answers: bool,
     pub(super) profile_source: Option<ModelDecisionSource>,
     #[cfg(feature = "tui")]
     pub(super) reasoning: Option<bool>,
@@ -277,6 +291,7 @@ pub(super) fn run_pinned_frontend_task_with_build_prompt<'a>(
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage: options.frontend_usage,
+            frontend_answers: options.frontend_answers,
         },
         |_| Ok(None),
     )
@@ -309,6 +324,7 @@ pub(super) fn run_pinned_frontend_task_in_chat(
             bind_cancellation: Some(bind_cancellation),
             on_answer: Some(on_answer),
             frontend_usage: true,
+            frontend_answers: false,
         },
         |_| Ok(None),
     )
