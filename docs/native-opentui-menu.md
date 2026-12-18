@@ -1,5 +1,7 @@
 # Native OpenTUI menu (experimental)
 
+Parts of Rejentt’s terminal UI are inspired by [OpenCode](https://github.com/anomalyco/opencode).
+
 This menu is isolated from provider expansion and the streaming/runtime changes.
 The standalone host uses the configured built-in model groups and provider
 directory already present on main. The existing CLI remains the authority for

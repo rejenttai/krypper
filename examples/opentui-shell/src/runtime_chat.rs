@@ -387,8 +387,9 @@ impl Chat {
                 if key.matches("ctrl+c") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    chat.cancel(cx.app());
-                    cx.app().quit();
+                    if !chat.menu.clear_filter_or_input(cx.app()) {
+                        chat.back_or_close_menu(cx.app());
+                    }
                 } else if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
@@ -400,6 +401,14 @@ impl Chat {
                     cx.prevent_default();
                     cx.stop_propagation();
                     chat.menu.move_selection(cx.app(), key.matches("down"));
+                } else if let Some(action) = ["pageup", "pagedown", "home", "end"]
+                    .into_iter()
+                    .find(|action| key.matches(*action))
+                {
+                    if chat.menu.navigate_list(cx.app(), action) {
+                        cx.prevent_default();
+                        cx.stop_propagation();
+                    }
                 } else if (key.matches("left") || key.matches("right"))
                     && chat.menu.cycle_choice(cx.app(), key.matches("right"))
                 {
@@ -435,9 +444,7 @@ impl Chat {
                 if key.matches("esc") {
                     cx.prevent_default();
                     cx.stop_propagation();
-                    let mut chat = keys.borrow_mut();
-                    chat.slash.close(cx.app());
-                    chat.cancel(cx.app());
+                    keys.borrow_mut().slash.close(cx.app());
                     return;
                 }
                 if key.matches("tab") {
@@ -486,8 +493,8 @@ impl Chat {
         state
     }
 
-    pub(crate) fn resize_menu(&self, cols: u16, rows: u16) {
-        self.menu.resize(cols, rows);
+    pub(crate) fn resize_menu(&self, app: &App, cols: u16, rows: u16) {
+        self.menu.resize_with_app(app, cols, rows);
     }
 
     fn activate_menu(&mut self, app: &App) {
@@ -1228,9 +1235,9 @@ mod tests {
             },
         );
         let resize_chat = chat.clone();
-        app.on_resize(move |_, cols, rows| {
+        app.on_resize(move |cx, cols, rows| {
             shell.resize(cols, rows);
-            resize_chat.borrow().resize_menu(cols, rows);
+            resize_chat.borrow().resize_menu(cx.app(), cols, rows);
         });
         app.render();
         (app, chat)
@@ -1369,20 +1376,41 @@ mod tests {
     }
 
     #[test]
-    fn modal_ctrl_c_and_first_busy_slash_escape_signal_cancellation() {
+    fn busy_inline_slash_escape_only_dismisses_until_the_composer() {
         let (app, chat) = test_chat(24);
         let cancellation = idle_worker(&app, &mut chat.borrow_mut());
         app.type_text("/");
         app.render();
         assert!(chat.borrow().slash.is_visible(&app));
         app.press("esc");
-        assert!(cancellation.requested());
+        assert!(!cancellation.requested());
         assert!(!chat.borrow().slash.is_open());
-        chat.borrow_mut().finish(&app, None);
-        let cancel_on_quit = idle_worker(&app, &mut chat.borrow_mut());
+        assert_eq!(chat.borrow().shell.draft.text(), "/");
+        app.press("esc");
+        assert!(cancellation.requested());
+    }
+
+    #[test]
+    fn busy_modal_ctrl_c_clears_search_then_closes_without_cancelling() {
+        let (app, chat) = test_chat(24);
+        let cancellation = idle_worker(&app, &mut chat.borrow_mut());
+        app.type_text("retained draft");
         app.press("ctrl+p");
+        app.type_text("xxxx");
+        app.render();
+        assert!(app.text().contains("xxxx"));
         app.press("ctrl+c");
-        assert!(cancel_on_quit.requested());
+        app.render();
+        assert!(chat.borrow().menu.is_open());
+        assert!(!app.text().contains("xxxx"));
+        assert!(!cancellation.requested());
+        app.press("ctrl+c");
+        assert!(!chat.borrow().menu.is_open());
+        assert!(chat.borrow().shell.draft.is_focused());
+        assert_eq!(chat.borrow().shell.draft.text(), "retained draft");
+        assert!(!cancellation.requested());
+        app.press("esc");
+        assert!(cancellation.requested());
     }
 
     #[test]

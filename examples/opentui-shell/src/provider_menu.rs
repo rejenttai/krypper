@@ -22,6 +22,10 @@ const DIALOG_INSET: u16 = 3;
 const FULL_NOTICE_ROWS: u16 = 5;
 const FULL_NOTICE: &str = "Full runs without a sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
 
+fn menu_hints_fit(cols: u16, rows: u16) -> bool {
+    cols >= 25 && rows >= 10
+}
+
 fn full_notice_fits(cols: u16, rows: u16) -> bool {
     cols >= 44 && rows >= 16
 }
@@ -79,11 +83,12 @@ fn browse_geometry(heading: &Text, browser: &Browser, cols: u16, rows: u16) -> D
     let content_rows = browser.items.last().map_or(1, |item| {
         u16::try_from(item.line.saturating_add(1)).unwrap_or(u16::MAX)
     });
-    let reserve = if browser.full_disclosure && full_notice_fits(cols, rows) {
-        FULL_NOTICE_ROWS
-    } else {
-        0
-    };
+    let reserve = u16::from(menu_hints_fit(cols, rows))
+        + if browser.full_disclosure && full_notice_fits(cols, rows) {
+            FULL_NOTICE_ROWS
+        } else {
+            0
+        };
     let mut geometry = list_geometry(cols, rows, DIALOG_WIDTH, content_rows, heading.is_visible());
     geometry.height = geometry.height.saturating_add(reserve).min(rows);
     geometry.top = geometry.top.min(rows.saturating_sub(geometry.height));
@@ -229,10 +234,27 @@ fn command_rows(busy: bool, slash: bool) -> Vec<Row> {
             description: if slash {
                 command.title()
             } else {
-                command.slash()
+                match command {
+                    Command::Connect => "Configure a connection",
+                    Command::Models => "Choose a model",
+                    Command::Mode => "Switch between Plan and Build",
+                    Command::Reasoning => "Choose model reasoning",
+                    Command::Permissions => "Choose Build access",
+                    Command::Settings => "Choose follow-up behavior",
+                }
             }
             .into(),
-            category: if slash { "" } else { "Suggested" }.into(),
+            category: if slash {
+                ""
+            } else if matches!(
+                command,
+                Command::Connect | Command::Models | Command::Settings
+            ) {
+                "Suggested"
+            } else {
+                "Session"
+            }
+            .into(),
             target: Target::Command(command),
         })
         .collect()
@@ -271,11 +293,8 @@ struct Row {
 struct RowWidgets {
     line: usize,
     container: View,
-    marker: Text,
     label: Text,
     detail: Text,
-    label_is_key: bool,
-    detail_is_key: bool,
 }
 
 type Activation = Rc<dyn Fn(&App)>;
@@ -291,6 +310,8 @@ struct Browser {
     generation: u64,
     on_activate: Option<Activation>,
     full_disclosure: bool,
+    full_fit: bool,
+    slash_popup: bool,
 }
 
 impl Browser {
@@ -307,10 +328,16 @@ impl Browser {
         browser.query = needle.clone();
         browser.generation = browser.generation.wrapping_add(1);
         let generation = browser.generation;
+        browser.full_fit = full_notice_fits(app.size().0, app.size().1);
+        let full_fit = browser.full_fit;
         let mut ranked: Vec<_> = browser
             .rows
             .iter()
             .enumerate()
+            .filter(|(_, row)| {
+                full_fit
+                    || row.target != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+            })
             .filter_map(|(index, row)| row_score(row, &needle).map(|score| (index, score)))
             .collect();
         if !needle.is_empty() {
@@ -353,23 +380,22 @@ impl Browser {
                 }
                 previous = row.category.clone();
             }
-            let marker = Text::new(app, " ").width(1).shrink(0.0);
-            let command = matches!(&row.target, Target::Command(_));
+            let slash = browser.slash_popup;
             let label = Text::new(app, row.label.clone())
                 .min_width(0)
-                .grow(1.0)
+                .max_width(Length::percent(100.0))
+                .grow(if slash { 1.0 } else { 0.0 })
+                .shrink(if slash { 1.0 } else { 0.0 })
                 .truncate(true);
             let detail = Text::new(app, row.description.clone())
                 .fg(crate::RejenttDark::SECONDARY)
-                .max_width(Length::percent(45.0))
+                .min_width(0)
+                .grow(if slash { 0.0 } else { 1.0 })
                 .truncate(true);
-            let label_is_key = command && row.label.starts_with('/');
-            let detail_is_key = command && row.description.starts_with('/');
-            if label_is_key {
-                label.bold();
-            }
-            if detail_is_key {
-                detail.bold();
+            if slash {
+                detail
+                    .max_width(Length::percent(45.0))
+                    .margin_edge(Edge::Right, 2);
             }
             let item = View::new(app)
                 .row()
@@ -377,7 +403,7 @@ impl Browser {
                 .shrink(0.0)
                 .width(Length::percent(100.0))
                 .gap(1)
-                .child(&marker)
+                .padding_edge(Edge::Left, 2)
                 .child(&label)
                 .child(&detail);
             let weak = Rc::downgrade(state);
@@ -424,21 +450,18 @@ impl Browser {
             browser.items.push(RowWidgets {
                 line,
                 container: item,
-                marker,
                 label,
                 detail,
-                label_is_key,
-                detail_is_key,
             });
             line += 1;
         }
         if browser.items.is_empty() {
-            content.add(
-                &Text::new(app, "No results found")
-                    .fg(theme.muted)
-                    .height(1)
-                    .shrink(0.0),
-            );
+            let empty = if needle.is_empty() {
+                "No items available"
+            } else {
+                "No results found"
+            };
+            content.add(&Text::new(app, empty).fg(theme.muted).height(1).shrink(0.0));
         }
         list.scroll_to(0.0, 0.0);
         browser.select(app, list, selected);
@@ -464,22 +487,10 @@ impl Browser {
                 theme.foreground
             };
             item.container.bg(background);
-            item.marker
-                .set_text(if active { "▏" } else { " " })
-                .fg(theme.accent)
-                .bg(background);
-            item.label
-                .fg(if !active && item.label_is_key {
-                    crate::RejenttDark::SHORTCUT_KEY
-                } else {
-                    foreground
-                })
-                .bg(background);
+            item.label.fg(foreground).bg(background);
             item.detail
                 .fg(if active {
                     foreground
-                } else if item.detail_is_key {
-                    crate::RejenttDark::SHORTCUT_KEY
                 } else {
                     crate::RejenttDark::SECONDARY
                 })
@@ -550,7 +561,8 @@ fn row_score(row: &Row, needle: &str) -> Option<u32> {
             if let Some(score) = match_score(command.slash().trim_start_matches('/'), query) {
                 return Some(2000 + score);
             }
-            return match_score(command.title(), query);
+            return match_score(command.title(), query)
+                .or_else(|| match_score(&row.description, query));
         }
     }
     let title = match_score(&row.label, needle);
@@ -611,7 +623,10 @@ impl SlashMenu {
             shell: shell.clone(),
             list,
             content,
-            browser: Rc::new(RefCell::new(Browser::default())),
+            browser: Rc::new(RefCell::new(Browser {
+                slash_popup: true,
+                ..Browser::default()
+            })),
             open: false,
         }
     }
@@ -733,6 +748,7 @@ pub(crate) struct ProviderMenu {
     content: View,
     details: Text,
     full_disclosure: Text,
+    key_hints: Text,
     browser: Rc<RefCell<Browser>>,
     page: Page,
     follow_up: FollowUpBehavior,
@@ -798,6 +814,12 @@ impl ProviderMenu {
             .height(FULL_NOTICE_ROWS)
             .shrink(0.0)
             .visible(false);
+        let key_hints = Text::new(app, "")
+            .height(1)
+            .shrink(0.0)
+            .truncate(true)
+            .align(Alignment::Right)
+            .visible(false);
         let backdrop = View::new(app)
             .absolute()
             .position(Edge::Top, 0)
@@ -816,6 +838,7 @@ impl ProviderMenu {
             .child(&header)
             .child(&list)
             .child(&full_disclosure)
+            .child(&key_hints)
             .child(&details)
             .visible(false);
         shell.root.child(&backdrop).child(&panel);
@@ -851,6 +874,7 @@ impl ProviderMenu {
             content,
             details,
             full_disclosure,
+            key_hints,
             browser,
             page: Page::Closed,
             follow_up: FollowUpBehavior::default(),
@@ -896,11 +920,39 @@ impl ProviderMenu {
         !matches!(self.page, Page::Closed)
     }
 
+    pub(crate) fn resize_with_app(&self, app: &App, cols: u16, rows: u16) {
+        let refresh = {
+            let browser = self.browser.borrow();
+            browser.full_disclosure && browser.full_fit != full_notice_fits(cols, rows)
+        };
+        if matches!(self.page, Page::Browse) && refresh {
+            Browser::filter(
+                &self.browser,
+                app,
+                &self.input.value(),
+                &self.list,
+                &self.content,
+            );
+        }
+        self.resize(cols, rows);
+    }
+
     pub(crate) fn resize(&self, cols: u16, rows: u16) {
         if !self.is_open() {
             return;
         }
         self.backdrop.width(cols).height(rows);
+        let show_keys = matches!(self.page, Page::Browse) && menu_hints_fit(cols, rows);
+        self.key_hints.visible(show_keys);
+        if show_keys {
+            let mut hints = crate::RejenttDark::shortcut("", "↑/↓", " move  ");
+            if cols >= 60 {
+                hints.extend(crate::RejenttDark::shortcut("", "PgUp/PgDn", " page  "));
+                hints.extend(crate::RejenttDark::shortcut("", "Home/End", " jump  "));
+            }
+            hints.extend(crate::RejenttDark::shortcut("", "Enter", " select"));
+            self.key_hints.set_text(hints);
+        }
         self.full_disclosure.visible(
             matches!(self.page, Page::Browse)
                 && self.browser.borrow().full_disclosure
@@ -1088,7 +1140,7 @@ impl ProviderMenu {
             TuiWorkspacePermission::FullAccess,
         ];
         let (cols, height) = app.size();
-        let show_full = self.full_access_available && full_notice_fits(cols, height);
+        let show_full = self.full_access_available;
         let choices = &choices[..if show_full { 3 } else { 2 }];
         let rows = choices
             .iter()
@@ -1113,8 +1165,11 @@ impl ProviderMenu {
         self.show_rows(app, "Permissions", rows);
         self.browser.borrow_mut().full_disclosure = show_full;
         self.resize(cols, height);
-        if let Some(chosen) = choices.iter().position(|p| *p == self.build_permission) {
-            self.browser.borrow_mut().select(app, &self.list, chosen);
+        let mut browser = self.browser.borrow_mut();
+        if let Some(chosen) = browser.matches.iter().position(|&index| {
+            browser.rows[index].target == Target::WorkspacePermission(self.build_permission)
+        }) {
+            browser.select(app, &self.list, chosen);
         }
     }
 
@@ -1371,6 +1426,41 @@ impl ProviderMenu {
     fn browse_has_row_space(&self, app: &App) -> bool {
         let (cols, rows) = app.size();
         cols > 0 && browse_geometry(&self.heading, &self.browser.borrow(), cols, rows).list_rows > 0
+    }
+
+    pub(crate) fn clear_filter_or_input(&self, app: &App) -> bool {
+        if !self.input.is_focused() || self.input.value().is_empty() {
+            return false;
+        }
+        self.input.set_value("");
+        if matches!(self.page, Page::Browse) {
+            Browser::filter(&self.browser, app, "", &self.list, &self.content);
+            self.resize(app.size().0, app.size().1);
+        }
+        true
+    }
+
+    pub(crate) fn navigate_list(&self, app: &App, action: &str) -> bool {
+        if !matches!(self.page, Page::Browse) {
+            return false;
+        }
+        if !self.browse_has_row_space(app) {
+            return true;
+        }
+        let mut browser = self.browser.borrow_mut();
+        let count = browser.matches.len();
+        if count == 0 {
+            return true;
+        }
+        let index = match action {
+            "pageup" => (browser.selected_index + count - 10 % count) % count,
+            "pagedown" => (browser.selected_index + 10) % count,
+            "home" => 0,
+            "end" => count - 1,
+            _ => return false,
+        };
+        browser.select(app, &self.list, index);
+        true
     }
 
     pub(crate) fn move_selection(&self, app: &App, down: bool) {
@@ -1838,6 +1928,31 @@ mod tests {
     }
 
     #[test]
+    fn palette_descriptions_keys_and_slash_aliases_have_distinct_roles() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        let frame = app.render().text();
+        assert!(frame.contains("Switch model Choose a model"));
+        assert!(frame.contains("PgUp/PgDn"));
+        assert!(frame.contains("Enter select"));
+        assert!(!frame.contains("/models"));
+        let browser = menu.browser.borrow();
+        let item = &browser.items[0];
+        let label = item.label.rect();
+        assert_eq!(
+            item.detail.rect().screen_x,
+            label.screen_x + f64::from(label.width) + 1.0
+        );
+    }
+
+    #[test]
     fn searchable_dialogs_put_the_search_row_before_titles_and_options() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -1874,10 +1989,15 @@ mod tests {
         assert!(frame.contains("Full runs without a sandbox."));
         assert!(frame.contains("changes, or this session closes."));
         app.resize(44, 15);
-        menu.resize(44, 15);
-        assert!(matches!(menu.activate(&app), MenuAction::Stay));
+        menu.resize_with_app(&app, 44, 15);
+        assert!(!app.render().text().contains("Full runs without a sandbox."));
+        assert!(menu.browser.borrow().matches.iter().all(|&index| {
+            menu.browser.borrow().rows[index].target
+                != Target::WorkspacePermission(TuiWorkspacePermission::FullAccess)
+        }));
         app.resize(44, 16);
-        menu.resize(44, 16);
+        menu.resize_with_app(&app, 44, 16);
+        menu.navigate_list(&app, "end");
         let frame = app.render().text();
         assert!(frame.contains("Full runs without a sandbox."));
         assert!(frame.contains("changes, or this session closes."));

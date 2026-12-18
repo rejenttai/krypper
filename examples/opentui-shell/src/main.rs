@@ -192,7 +192,9 @@ impl Shell {
         #[cfg(feature = "runtime-host")]
         {
             let focus_shell = shell.clone();
-            shell.draft.on_focus(move |_, _| focus_shell.layout_work_mode());
+            shell
+                .draft
+                .on_focus(move |_, _| focus_shell.layout_work_mode());
         }
         shell.draft.focus();
         shell
@@ -280,7 +282,9 @@ impl Shell {
                     TuiWorkspacePermission::ReadOnly => ("Read", border_color),
                     TuiWorkspacePermission::Ask => ("Ask", RejenttDark::ASK_PERMISSION_LABEL),
                     TuiWorkspacePermission::Auto => ("Auto", RejenttDark::AUTO_PERMISSION_LABEL),
-                    TuiWorkspacePermission::FullAccess => ("Full", RejenttDark::FULL_PERMISSION_LABEL),
+                    TuiWorkspacePermission::FullAccess => {
+                        ("Full", RejenttDark::FULL_PERMISSION_LABEL)
+                    }
                 };
                 (
                     format!(" {label} • {mode} "),
@@ -532,7 +536,7 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         shell.resize(cols, rows);
         #[cfg(feature = "runtime-host")]
         if let Some(chat) = resize_chat.as_ref() {
-            chat.borrow().resize_menu(cols, rows);
+            chat.borrow().resize_menu(_cx.app(), cols, rows);
         }
     });
     let result = app.run();
