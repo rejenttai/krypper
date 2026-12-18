@@ -3,6 +3,7 @@ use serde_json::{json, Map, Value};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum WorkspaceOperation {
+    GitStatus,
     OfflineCargoTest,
     OfflineReadOnlyExec,
     IsolatedLoopbackReadOnlyExec,
@@ -22,6 +23,7 @@ enum WorkspaceOperation {
 impl WorkspaceOperation {
     const fn name(self) -> &'static str {
         match self {
+            Self::GitStatus => "git_status",
             Self::OfflineCargoTest => "offline_cargo_test",
             Self::OfflineReadOnlyExec => "offline_read_only_exec",
             Self::IsolatedLoopbackReadOnlyExec => "isolated_loopback_read_only_exec",
@@ -304,7 +306,14 @@ const fn bounded_positive_integer(name: &'static str, maximum: usize) -> Argumen
     }
 }
 
-const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
+const WORKSPACE_OPERATIONS: [OperationDefinition; 15] = [
+    OperationDefinition {
+        operation: WorkspaceOperation::GitStatus,
+        description: "Inspect the current repository branch and staged, unstaged, unmerged, and untracked paths using the fixed read-only Git status operation.",
+        effect_class: EffectClass::ReadOnlyWorkspaceAccess,
+        authorization_prerequisite: AuthorizationPrerequisite::ExistingTaskAuthorization,
+        arguments: &[],
+    },
     OperationDefinition {
         operation: WorkspaceOperation::ReadFile,
         description: "Read one safe UTF-8 workspace file.",
@@ -489,6 +498,11 @@ mod tests {
         assert_eq!(
             actual,
             vec![
+                (
+                    "git_status",
+                    EffectClass::ReadOnlyWorkspaceAccess,
+                    AuthorizationPrerequisite::ExistingTaskAuthorization,
+                ),
                 (
                     "read_file",
                     EffectClass::ReadOnlyWorkspaceAccess,

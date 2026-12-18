@@ -32,7 +32,7 @@ pub use self::policy::{OfflineCargoPolicy, OfflineCargoPolicyError};
 pub use self::result::ProcessResult;
 #[allow(dead_code, unused_imports)]
 pub(crate) use self::supervisor::{
-    run, run_observed, run_sandbox_direct_exec, run_sandbox_direct_exec_observed,
+    run, run_git_status, run_observed, run_sandbox_direct_exec, run_sandbox_direct_exec_observed,
 };
 pub use rejentt_sandbox::{
     OfflineBoundedWorkspaceExecRequest, OfflineReadOnlyExecRequest, SandboxExecutable,

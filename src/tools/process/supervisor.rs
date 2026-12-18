@@ -75,6 +75,108 @@ pub(crate) fn run_sandbox_direct_exec(
     )
 }
 
+/// Run the one fixed Git status action under the shared read-only sandbox.
+pub(crate) fn run_git_status(
+    root: &WorkspaceRoot,
+    cancellation: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+) -> ProcessResult {
+    let profile = ProcessExecutionProfile::GitStatusV1;
+    let denied = |outcome| ProcessResult::empty_for_profile(outcome, profile);
+    #[cfg(target_os = "linux")]
+    {
+        if super::effective_uid() == 0 {
+            return denied(ProcessOutcome::SandboxUnavailable);
+        }
+        if cancellation.load(Ordering::SeqCst) {
+            return denied(ProcessOutcome::Cancelled);
+        }
+        let requirements = ValidatedExecutionRequirements::git_status_v1();
+        let workspace = match root.process_descriptor() {
+            Ok(workspace) => workspace,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let toolchain = match workspace.try_clone() {
+            Ok(toolchain) => toolchain,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let registry = match workspace.try_clone() {
+            Ok(registry) => registry,
+            Err(_) => return denied(ProcessOutcome::SandboxSetupFailed),
+        };
+        let directories = DirectoryDescriptors::new(workspace, toolchain, registry);
+        let limits = match requirements.profile_limits().to_run_limits() {
+            Ok(limits) => limits,
+            Err(_) => return denied(ProcessOutcome::Denied),
+        };
+        let request = SandboxRunRequest::new_with_requirements(
+            Uuid::new_v4(),
+            Some(directories),
+            None,
+            limits,
+            cancellation,
+            requirements,
+        )
+        .with_landlock_requirement(LandlockRequirement::Required)
+        .with_spawn_gate(spawn_gate);
+        let raw = run_process_with_output_observer(request, &mut super::discard_process_output);
+        let parsed = if raw.outcome == SandboxOutcome::Exited(0)
+            && !raw.truncated
+            && raw.cleanup_confirmed
+        {
+            crate::tools::git_status::parse_porcelain_v2(&raw.stdout).ok()
+        } else {
+            None
+        };
+        let mut result = from_runner(raw, None, profile);
+        if !result.succeeded() {
+            if result.outcome == ProcessOutcome::Exited(0) {
+                result.outcome = ProcessOutcome::OutcomeUnknown;
+            }
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status could not be completed safely.".into());
+            return result;
+        }
+        let Some(snapshot) = parsed else {
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status returned invalid or incomplete data.".into());
+            return result;
+        };
+        let Ok(stdout) = serde_json::to_string(&snapshot) else {
+            result.outcome = ProcessOutcome::OutcomeUnknown;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status returned invalid or incomplete data.".into());
+            return result;
+        };
+        if stdout.len() > result.output_limit {
+            result.outcome = ProcessOutcome::OutputLimitExceeded;
+            result.stdout.clear();
+            result.stderr.clear();
+            result.truncated = true;
+            result.output_bytes = 0;
+            result.diagnostic = Some("Git status output exceeded its fixed size limit.".into());
+            return result;
+        }
+        result.output_bytes = stdout.len();
+        result.stdout = stdout;
+        result.stderr.clear();
+        result.diagnostic = None;
+        result
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (root, cancellation, spawn_gate);
+        denied(ProcessOutcome::SandboxUnavailable)
+    }
+}
+
 pub(crate) fn run_sandbox_direct_exec_observed(
     root: &WorkspaceRoot,
     policy: &OfflineCargoPolicy,

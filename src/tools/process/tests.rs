@@ -134,6 +134,110 @@ fn fixture() -> TempDir {
 
 #[test]
 #[cfg(target_os = "linux")]
+fn git_status_uses_the_fixed_profile_and_contains_repository_filter_side_effects() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
+
+    let workspace = TempDir::with_prefix("rejentt-git-status-");
+    let run_git = |arguments: &[&str]| {
+        let output = std::process::Command::new("/usr/bin/git")
+            .env_clear()
+            .env("HOME", workspace.path())
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(arguments)
+            .current_dir(workspace.path())
+            .output()
+            .expect("run fixture Git command");
+        assert!(
+            output.status.success(),
+            "fixture Git command failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.name", "Rejentt test"]);
+    run_git(&["config", "user.email", "rejentt-test@example.invalid"]);
+    fs::write(workspace.path().join("staged.txt"), "base\n").unwrap();
+    fs::write(workspace.path().join("unstaged.txt"), "base\n").unwrap();
+    fs::write(workspace.path().join("filter.txt"), "base\n").unwrap();
+    fs::write(
+        workspace.path().join(".gitattributes"),
+        "filter.txt filter=marker\n",
+    )
+    .unwrap();
+    run_git(&[
+        "add",
+        "staged.txt",
+        "unstaged.txt",
+        "filter.txt",
+        ".gitattributes",
+    ]);
+    run_git(&["commit", "-qm", "fixture"]);
+    fs::write(workspace.path().join("staged.txt"), "staged change\n").unwrap();
+    fs::write(workspace.path().join("unstaged.txt"), "unstaged change\n").unwrap();
+    run_git(&["add", "staged.txt"]);
+    fs::write(workspace.path().join("new.txt"), "untracked\n").unwrap();
+
+    let root = capture_workspace_root_at(workspace.path()).expect("capture fixture workspace");
+    let result = run_git_status(
+        &root,
+        Arc::new(AtomicBool::new(false)),
+        allow_spawn_for_test(),
+    );
+
+    assert_eq!(result.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    if result.succeeded() {
+        let status: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
+        let entries = status["entries"].as_array().unwrap();
+        assert!(entries.iter().any(|entry| {
+            entry["path"] == "staged.txt"
+                && entry["index_status"] == "M"
+                && entry["worktree_status"] == "."
+        }));
+        assert!(entries.iter().any(|entry| {
+            entry["path"] == "unstaged.txt"
+                && entry["index_status"] == "."
+                && entry["worktree_status"] == "M"
+        }));
+        assert!(entries
+            .iter()
+            .any(|entry| { entry["path"] == "new.txt" && entry["index_status"] == "?" }));
+    } else {
+        assert!(matches!(
+            result.outcome,
+            crate::ProcessOutcome::SandboxUnavailable | crate::ProcessOutcome::SandboxSetupFailed
+        ));
+        assert!(result.stdout.is_empty());
+        assert!(result.stderr.is_empty());
+        return;
+    }
+
+    run_git(&[
+        "config",
+        "filter.marker.clean",
+        "touch /workspace/filter-ran; cat",
+    ]);
+    run_git(&["config", "filter.marker.required", "true"]);
+    fs::write(workspace.path().join("filter.txt"), "filtered change\n").unwrap();
+    let filtered = run_git_status(
+        &root,
+        Arc::new(AtomicBool::new(false)),
+        allow_spawn_for_test(),
+    );
+    assert!(
+        !workspace.path().join("filter-ran").exists(),
+        "repository-configured filter executed inside the Git status profile"
+    );
+    assert!(!filtered.succeeded());
+    assert_ne!(filtered.outcome, crate::ProcessOutcome::Exited(0));
+    assert!(filtered.stdout.is_empty());
+    assert!(filtered.stderr.is_empty());
+}
+
+#[test]
+#[cfg(target_os = "linux")]
 fn offline_cargo_policy_reports_typed_toolchain_binary_failures() {
     let root = TempDir::with_prefix("rejentt-process-policy-error-");
     let toolchain = root.join("toolchain");

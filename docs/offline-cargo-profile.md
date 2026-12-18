@@ -2,11 +2,27 @@
 
 ## Registered operation effects
 
-The current workspace registry exposes nine filesystem Tools and four process
-Tools: `offline_cargo_test`, `offline_read_only_exec`,
+The current workspace registry exposes nine filesystem Tools, one Git status
+Tool, and four process Tools: `offline_cargo_test`, `offline_read_only_exec`,
 `isolated_loopback_read_only_exec`, and `managed_connect_read_only_exec`. The five read-only filesystem Tools are
 `read_file`, `read_range`, `list_directory`, `search_text`, and
-`search_tree_text`; each has the `read-only workspace access` effect. The four
+`search_tree_text`; each has the `read-only workspace access` effect. The
+`git_status` Tool has the same effect and returns the current branch plus
+staged, unstaged, unmerged, and untracked paths. It accepts no arguments and
+uses only the host-fixed Git status command in the read-only Linux sandbox.
+Landlock restricts executable access to the pinned Git binary and its ELF
+interpreter. Direct execution of other helper paths is denied. A repository
+that configures a native clean filter may still cause Git to execute code
+through the allowed interpreter; that code remains inside the same read-only,
+network-isolated sandbox with writes limited to private scratch space. Treat
+status inspection as processing untrusted repository metadata, not as proof
+that repository-controlled code never runs.
+Paths are returned as JSON strings only when they can be represented exactly as
+UTF-8. A non-UTF-8 path produces a typed non-success outcome and no status
+snapshot. The operation does not return diffs, history, ignored paths, or
+submodule changes. Repositories whose Git metadata is outside
+the selected workspace may not be inspectable under the fixed sandbox.
+The four
 filesystem Tools that mutate the workspace are `create_directory`,
 `create_file`, `replace_text`, and `apply_patch`; each has the
 `workspace mutation` effect. `offline_cargo_test` has the
@@ -17,11 +33,13 @@ has the `sandboxed isolated-loopback read-only execution` effect.
 `sandboxed exact-destination HTTP CONNECT read-only execution` effect.
 
 These provider-facing descriptions are informational. Every workspace
-operation still requires its existing task authorization. Each process operation
-also requires host-owned authorization and verified Linux confinement. Direct-argv
-operations additionally require host approval for the exact request and a
-one-shot TaskSession grant. Runtime authorization checks remain authoritative
-and fail closed; descriptive metadata and model output do not grant access.
+operation still requires its existing task authorization. Git status also
+requires verified Linux confinement and fails closed when it is unavailable.
+The Cargo and direct-argv process operations require host-owned authorization
+and verified Linux confinement. Direct-argv operations additionally require
+host approval for the exact request and a one-shot TaskSession grant. Runtime
+authorization checks remain authoritative and fail closed; descriptive
+metadata and model output do not grant access.
 
 ## Fixed profile
 

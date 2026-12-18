@@ -136,6 +136,8 @@ impl DecisionFailureCode {
 /// One action a task-owned turn can request from its workspace.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorkspaceAction {
+    /// Read the current repository status through the fixed read-only Git profile.
+    GitStatus,
     /// Request the fixed, explicitly authorized offline Cargo profile.
     OfflineCargoTest { test_filter: Option<String> },
     /// Request bounded direct argv for one pinned Cargo or Rustc executable.
@@ -203,6 +205,7 @@ impl WorkspaceAction {
 
 pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
     match action {
+        WorkspaceAction::GitStatus => "git_status",
         WorkspaceAction::OfflineCargoTest { .. } => "offline_cargo_test",
         WorkspaceAction::OfflineReadOnlyExec { request }
             if request.network() == rejentt_sandbox::NetworkRequirement::IsolatedLoopback =>
@@ -645,7 +648,9 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 || result.profile
                     == crate::contracts::process_execution::ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
                 || result.profile
-                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1 =>
+                    == crate::contracts::process_execution::ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
+                || result.profile
+                    == crate::contracts::process_execution::ProcessExecutionProfile::GitStatusV1 =>
         {
             TurnActivitySummary::OfflineReadOnlyExecFinished {
                 succeeded: result.succeeded(),
@@ -721,6 +726,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
         WorkspaceObservation::ExtensionCompleted { .. } => TurnActivitySummary::Completed,
         WorkspaceObservation::ActionFailed { action, .. } => {
             let action = match action {
+                WorkspaceAction::GitStatus => TurnActivityAction::GitStatus,
                 WorkspaceAction::OfflineCargoTest { .. } => TurnActivityAction::OfflineCargoTest,
                 WorkspaceAction::OfflineReadOnlyExec { .. } => {
                     TurnActivityAction::OfflineReadOnlyExec

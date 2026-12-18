@@ -32,6 +32,34 @@ fn running_turn(session: &mut TaskSession, task_id: Uuid) -> Uuid {
 }
 
 #[test]
+fn git_status_fails_closed_without_task_permission_state_and_observes_cancellation() {
+    let workspace = TempDir::with_prefix("git-status-task-authorization-");
+    let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
+    let task_id = session.create_task("inspect repository status").id();
+    let turn_id = running_turn(&mut session, task_id);
+
+    let denied = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(denied.profile, crate::ProcessExecutionProfile::GitStatusV1);
+    assert_eq!(denied.outcome, crate::ProcessOutcome::Denied);
+    assert!(denied.stdout.is_empty());
+
+    session
+        .set_task_permission_mode(
+            task_id,
+            crate::tools::permission_policy::PermissionMode::Ask,
+            false,
+        )
+        .unwrap();
+    session
+        .task_cancellation_flag(task_id)
+        .expect("task permission state provides cancellation")
+        .store(true, Ordering::SeqCst);
+    let cancelled = session.run_git_status(task_id, turn_id).unwrap();
+    assert_eq!(cancelled.outcome, crate::ProcessOutcome::Cancelled);
+    assert!(cancelled.stdout.is_empty());
+}
+
+#[test]
 fn output_observer_entry_points_preserve_grant_authority_and_session_history() {
     let workspace = TempDir::with_prefix("process-observer-authority-workspace-");
     let mut session = TaskSession::new_in_workspace(workspace.path()).unwrap();
