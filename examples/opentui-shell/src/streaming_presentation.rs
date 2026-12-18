@@ -174,7 +174,8 @@ mod tests {
         assert!(message.paint_tick().unwrap());
         assert!(message.committed_blocks() >= stable);
         app.render();
-        let canonical = "# Analysis\n\nภาษาไทย **bold**\n\n| Name | Value |\n| --- | --- |\n| A | 1 |\n\nDone.";
+        let canonical =
+            "# Analysis\n\nภาษาไทย **bold**\n\n| Name | Value |\n| --- | --- |\n| A | 1 |\n\nDone.";
         message.complete(canonical).unwrap();
         app.render();
         assert_eq!(message.document.markdown(), canonical);
@@ -196,7 +197,10 @@ mod tests {
         app.render();
         message.interrupt().unwrap();
         app.render();
-        assert_eq!(message.document.markdown(), "Partial answer\n\n```rust\nfn main() {}");
+        assert_eq!(
+            message.document.markdown(),
+            "Partial answer\n\n```rust\nfn main() {}"
+        );
         assert_eq!(shell.draft.text(), "unsent draft");
         assert!(shell.draft.is_focused());
         assert_eq!(message.append("late"), Err(PresentationError::Closed));
@@ -209,9 +213,18 @@ mod tests {
         let mut message = AssistantMessage::mount(&app, &shell.transcript, 8);
         message.append("safe").unwrap();
         assert!(message.paint_tick().unwrap());
-        assert_eq!(message.append("12345"), Err(PresentationError::LimitExceeded));
-        assert_eq!(message.append("\x1b[0m"), Err(PresentationError::UnsafeText));
-        assert_eq!(message.complete("oversized"), Err(PresentationError::LimitExceeded));
+        assert_eq!(
+            message.append("12345"),
+            Err(PresentationError::LimitExceeded)
+        );
+        assert_eq!(
+            message.append("\x1b[0m"),
+            Err(PresentationError::UnsafeText)
+        );
+        assert_eq!(
+            message.complete("oversized"),
+            Err(PresentationError::LimitExceeded)
+        );
         assert_eq!(message.document.markdown(), "safe");
         message.append("!").unwrap();
         message.complete("final").unwrap();

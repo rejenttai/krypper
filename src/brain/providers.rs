@@ -210,6 +210,15 @@ pub(crate) trait ProviderDecisionSource: BoundedDecisionSource {
         ))
     }
 
+    fn summarize_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+        _cancellation: Option<&AtomicBool>,
+    ) -> Result<String, ModelError> {
+        self.prepare_metadata(prompt, kind)?()
+    }
+
     fn supports_text_deltas(&self) -> bool {
         false
     }
@@ -265,6 +274,15 @@ impl ProviderDecisionSource for OllamaDecisionSource {
         kind: super::thread_title::MetadataKind,
     ) -> Result<super::PreparedTitleRequest, ModelError> {
         self.prepare_metadata_request(prompt, kind)
+    }
+
+    fn summarize_metadata(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+        cancellation: Option<&AtomicBool>,
+    ) -> Result<String, ModelError> {
+        self.summarize_chat_cancellable(prompt, kind, cancellation)
     }
 
     fn supports_final_token_usage(&self) -> bool {
@@ -592,12 +610,13 @@ impl ModelDecisionSource {
         &self,
         prompt: &str,
         max_bytes: usize,
+        cancellation: Option<&AtomicBool>,
     ) -> Result<String, ModelError> {
-        let request = self.source.prepare_metadata(
+        self.source.summarize_metadata(
             prompt,
             super::thread_title::MetadataKind::Compaction { max_bytes },
-        )?;
-        request()
+            cancellation,
+        )
     }
 
     pub(crate) fn nvidia_setup_probe(

@@ -33,6 +33,28 @@ fn selected_session_dispatch_fixture() {
     );
 }
 
+#[test]
+fn known_incompatible_saved_model_is_rejected_before_dispatch() {
+    use rejentt::frontend::session_model::{SessionModelDefault, SessionModelRoute};
+
+    let workspace = LocalReadWorkspace::capture(&std::env::current_dir().unwrap()).unwrap();
+    let task = LocalTask::SessionChat(
+        workspace,
+        SessionModelSelection::new(SessionModelDefault::Manual(SessionModelRoute {
+            provider: "gemini".into(),
+            model: "gemini-3.1-flash-tts-preview".into(),
+            connection_binding: None,
+        })),
+    );
+    let error = task
+        .start("fixture draft")
+        .err()
+        .expect("must fail before worker spawn");
+    assert!(error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<IncompatibleSessionModel>()));
+}
+
 pub(super) const BLOCKED_CHILD: &str = "REJENTT_TEST_LOCAL_READ_BLOCKED_CHILD";
 pub(super) const PENDING_PATH: &str = "pending.txt";
 const WARMUP_PATHS: [&str; 2] = ["first.txt", "second.txt"];

@@ -55,14 +55,12 @@ impl ActiveContext {
             if task_cancellation_requested(cancellation) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            let summary = source
-                .summarize_chat(prompt, max_bytes)
-                .map_err(|_| compaction_failed())?;
+            let summary = source.summarize_chat(prompt, max_bytes, cancellation);
             if task_cancellation_requested(cancellation) {
                 return Err(io::ErrorKind::Interrupted.into());
             }
             generated = true;
-            Ok(summary)
+            summary.map_err(|_| compaction_failed())
         })?;
         Ok((projection, generated))
     }

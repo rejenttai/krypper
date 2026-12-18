@@ -144,23 +144,38 @@ pub(super) fn run_task_turns(
     // request is dispatched until the runtime has crossed it successfully.
     let mut active_context = None;
     let mut semantic_compacted = false;
+    let mut pre_turn_cancelled = false;
     let conversation_goal = if let Some(mut pending) = pending_chat_context {
         let Some(TaskDecisionSource::Single { source, .. }) = task_decision_source.as_mut() else {
             return Err(io::Error::other(
                 "retained chat requires its pinned model connection",
             ));
         };
-        let (projected, compacted) =
-            pending
-                .context
-                .compact(&pending.path, goal, source, pending.cancelled)?;
-        semantic_compacted = compacted;
-        active_context = Some(ActiveContext::new(pending.context.budget));
-        if source.supports_final_token_usage() {
-            source.enable_final_token_usage();
+        match pending.context.compact(
+            &pending.path,
+            goal,
+            source,
+            pending.cancelled,
+            task_cancellation,
+        ) {
+            Ok((projected, compacted)) => {
+                semantic_compacted = compacted;
+                active_context = Some(ActiveContext::new(pending.context.budget));
+                if source.supports_final_token_usage() {
+                    source.enable_final_token_usage();
+                }
+                pending.report.replace(Some(pending.context.report));
+                Some(projected)
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {
+                // Admission succeeded; use the existing Harness cancellation
+                // action so the recorded outcome and terminal event agree.
+                pre_turn_cancelled = true;
+                pending.report.replace(Some(pending.context.report));
+                None
+            }
+            Err(error) => return Err(error),
         }
-        pending.report.replace(Some(pending.context.report));
-        Some(projected)
     } else {
         None
     };
@@ -246,7 +261,7 @@ pub(super) fn run_task_turns(
                             });
                         }
 
-                        if task_cancellation_requested(cancellation) {
+                        if pre_turn_cancelled || task_cancellation_requested(cancellation) {
                             return selection_without_id(WorkspaceAction::Cancel);
                         }
 

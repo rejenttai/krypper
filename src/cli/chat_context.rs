@@ -120,11 +120,14 @@ impl ChatContext {
         current: &str,
         source: &crate::brain::ModelDecisionSource,
         cancelled: impl Fn() -> bool,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
     ) -> io::Result<(String, bool)> {
-        self.compact_with(path, current, cancelled, |prompt, max_bytes| {
-            source
-                .summarize_chat(prompt, max_bytes)
-                .map_err(|_| compaction_failed())
+        self.compact_with(path, current, &cancelled, |prompt, max_bytes| {
+            let result = source.summarize_chat(prompt, max_bytes, cancellation);
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            result.map_err(|_| compaction_failed())
         })
     }
 

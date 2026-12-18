@@ -5,7 +5,7 @@ use ratatui::text::{Line, Text};
 #[cfg(not(test))]
 use rejentt::cli::run_tui_session_turn;
 use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
-use rejentt::frontend::session_model::SessionModelSelection;
+use rejentt::frontend::session_model::{SessionConnectionChanged, SessionModelSelection};
 use rejentt::streaming::{
     JsonlEventReader, StreamEvent, TaskInvocationOutcome, TaskLifecycleTransition,
 };
@@ -149,6 +149,18 @@ pub(super) struct ReadResult {
     pub(super) state: Option<TaskState>,
 }
 
+/// An exact catalog mismatch found before taking the draft or starting work.
+#[derive(Debug)]
+pub(super) struct IncompatibleSessionModel;
+
+impl std::fmt::Display for IncompatibleSessionModel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Selected model cannot run a text-and-tool session.")
+    }
+}
+
+impl std::error::Error for IncompatibleSessionModel {}
+
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
     SessionChat(LocalReadWorkspace, SessionModelSelection),
@@ -164,6 +176,14 @@ impl LocalTask {
                 let route = selection.active_route().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
                 })?;
+                if !rejentt::frontend::configured_models::builtin_session_model_allowed(
+                    &route.provider,
+                    &route.model,
+                )
+                .map_err(io::Error::other)?
+                {
+                    return Err(io::Error::other(IncompatibleSessionModel));
+                }
                 let workspace = workspace.clone();
                 let goal = draft.to_owned();
                 RunningRead::spawn(move |progress, cancellation| {
@@ -176,7 +196,7 @@ impl LocalTask {
                         cancellation,
                     ) {
                         Ok(code) => code,
-                        Err(_) => return unknown(),
+                        Err(error) => return session_admission_failure(&error),
                     };
                     if turn.exit_code == 2 && frames.bytes.is_empty() {
                         return ReadResult {
@@ -428,6 +448,19 @@ fn present_with_empty_result(frames: &[u8], code: i32, allow_empty: bool) -> Opt
     })
 }
 
+fn session_admission_failure(error: &io::Error) -> ReadResult {
+    if let Some(changed) = error
+        .get_ref()
+        .and_then(|error| error.downcast_ref::<SessionConnectionChanged>())
+    {
+        return ReadResult {
+            text: changed.to_string(),
+            state: None,
+        };
+    }
+    unknown()
+}
+
 fn unknown() -> ReadResult {
     ReadResult {
         text: "No task outcome available.".into(),
@@ -507,6 +540,25 @@ mod tests {
         assert!(!pulse.update(later + PULSE_INTERVAL, false));
         assert!(pulse.update(later + PULSE_INTERVAL, true));
         assert_eq!(pulse.bright(), Some(true));
+    }
+
+    #[test]
+    fn worker_keeps_typed_reselection_hint_without_showing_unrelated_errors() {
+        for (error, expected) in [
+            (
+                io::Error::new(io::ErrorKind::InvalidInput, SessionConnectionChanged),
+                "Provider connection changed; reselect the model in /model.",
+            ),
+            (
+                io::Error::new(io::ErrorKind::InvalidInput, "unrelated internal detail"),
+                "No task outcome available.",
+            ),
+        ] {
+            let worker = RunningRead::spawn(move |_, _| session_admission_failure(&error)).unwrap();
+            let result = worker.result.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(result.state, None);
+            assert_eq!(result.text, expected);
+        }
     }
 
     #[test]

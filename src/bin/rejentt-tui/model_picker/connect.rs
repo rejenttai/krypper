@@ -79,11 +79,7 @@ impl Review {
 }
 
 impl ModelMenu {
-    pub(super) fn connect_select(
-        &mut self,
-        provider: &'static str,
-        model: &'static str,
-    ) -> MenuEffect {
+    pub(super) fn connect_select(&mut self, provider: &str, model: &'static str) -> MenuEffect {
         match self.connection.as_ref() {
             Some(Step::Provider(_)) if provider == "ollama" => {
                 self.entries.clear();
@@ -95,9 +91,11 @@ impl ModelMenu {
                 let Some(choice) = choices.iter().find(|c| c.provider_id == provider) else {
                     return MenuEffect::Close;
                 };
-                self.entries = rows(&[ConfiguredModelGroup {
-                    provider_id: provider,
-                    label: choice.label,
+                self.entries = rows(&[SessionModelGroup {
+                    provider_id: provider.into(),
+                    label: choice.label.into(),
+                    catalog_provider_id: None,
+                    connection_binding: None,
                     models: choice.models.clone(),
                 }]);
                 self.search = Editor::default();

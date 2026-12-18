@@ -138,7 +138,21 @@ pub fn builtin_text_tool_session_supported(
     selector: &str,
     model: &str,
 ) -> Result<bool, serde_json::Error> {
-    Ok(lookup(selector, model)?.is_none_or(|spec| model_supports_text_tool_session(&spec)))
+    let Some(descriptor) = crate::brain::provider_descriptor_by_selector(selector) else {
+        return Ok(true);
+    };
+    let index = embedded_model_index()?;
+    // Use the picker’s first exact match within the ordered descriptor.
+    // Do not fall through to another record after a known mismatch.
+    Ok(descriptor
+        .catalog_provider_ids
+        .iter()
+        .find_map(|catalog| index.get(catalog, model))
+        .is_none_or(model_is_session_selectable))
+}
+
+pub(crate) fn model_is_session_selectable(spec: &ModelSpec) -> bool {
+    spec.status.as_deref() != Some("deprecated") && model_supports_text_tool_session(spec)
 }
 
 /// Use the same interpretation for a host-resolved exact catalog model.

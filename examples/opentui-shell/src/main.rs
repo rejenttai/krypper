@@ -6,19 +6,28 @@
 mod streaming_presentation;
 // Mounted but inactive until the authoritative runtime adapter starts a turn.
 #[cfg(feature = "runtime-host")]
+mod provider_menu;
+#[cfg(feature = "runtime-host")]
 mod runtime_chat;
 #[allow(dead_code)]
 mod working_status;
 
 use opentui::prelude::*;
+#[cfg(feature = "runtime-host")]
+use std::cell::Cell;
 use std::io::{self, IsTerminal};
 use std::path::{Component, Path, PathBuf};
+#[cfg(feature = "runtime-host")]
+use std::rc::Rc;
 
 const COMPACT_MAX_ROWS: u16 = 20;
 const OUTER_HORIZONTAL: u16 = 2;
 const OUTER_VERTICAL: u16 = 1;
 const MAX_DRAFT_ROWS: u16 = 6;
 const DRAFT_PLACEHOLDER: &str = "Write a draft...";
+
+#[cfg(feature = "runtime-host")]
+type SlashGeometry = (u16, u16, u16, u16);
 
 #[derive(Clone)]
 struct Shell {
@@ -30,6 +39,12 @@ struct Shell {
     prompt: Text,
     draft: Textarea,
     composer: View,
+    #[cfg(feature = "runtime-host")]
+    slash_slot: View,
+    #[cfg(feature = "runtime-host")]
+    slash_rows: Rc<Cell<u16>>,
+    #[cfg(feature = "runtime-host")]
+    slash_geometry: Rc<Cell<Option<SlashGeometry>>>,
     footer: Text,
 }
 
@@ -53,6 +68,15 @@ impl Shell {
             .truncate(true)
             .visible(false);
         let (composer, prompt, draft) = mount_composer(app);
+        #[cfg(feature = "runtime-host")]
+        let slash_slot = View::new(app)
+            .column()
+            .absolute()
+            .z_index(2000)
+            .bg(app.theme().surface)
+            .min_height(0)
+            .shrink(0.0)
+            .visible(false);
         let footer = Text::new(app, "Draft only (not connected) · Ctrl+C exit")
             .fg(app.theme().muted)
             .truncate(true)
@@ -64,9 +88,10 @@ impl Shell {
             .child(&workspace)
             .child(&transcript)
             .child(status.widget())
-            .child(&follow_up)
-            .child(&composer)
-            .child(&footer);
+            .child(&follow_up);
+        #[cfg(feature = "runtime-host")]
+        root.child(&slash_slot);
+        root.child(&composer).child(&footer);
 
         let shell = Self {
             root,
@@ -77,12 +102,57 @@ impl Shell {
             prompt,
             draft,
             composer,
+            #[cfg(feature = "runtime-host")]
+            slash_slot,
+            #[cfg(feature = "runtime-host")]
+            slash_rows: Rc::new(Cell::new(0)),
+            #[cfg(feature = "runtime-host")]
+            slash_geometry: Rc::new(Cell::new(None)),
             footer,
         };
         let (cols, rows) = app.size();
         shell.resize(cols, rows);
         shell.draft.focus();
         shell
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn set_slash_rows(&self, app: &App, rows: u16) {
+        self.slash_rows.set(rows);
+        self.layout_slash(app.size().1);
+        if rows > 0 {
+            let shell = self.clone();
+            app.defer(move |cx| shell.layout_slash(cx.app().size().1));
+        }
+    }
+
+    #[cfg(feature = "runtime-host")]
+    fn layout_slash(&self, terminal_rows: u16) {
+        let anchor = self.composer.rect();
+        let parent = self.root.rect();
+        let left = (anchor.screen_x - parent.screen_x).max(0.0) as u16;
+        let bottom = (anchor.screen_y - parent.screen_y).max(0.0) as u16;
+        let width = anchor.width.max(0.0) as u16;
+        let height = self.slash_rows.get().min(10).min(bottom);
+        let geometry = (height > 0 && width > 0 && bottom < terminal_rows).then_some((
+            left,
+            bottom.saturating_sub(height),
+            width,
+            height,
+        ));
+        if self.slash_geometry.replace(geometry) == geometry {
+            return;
+        }
+        if let Some((left, top, width, height)) = geometry {
+            self.slash_slot
+                .position(Edge::Left, left)
+                .position(Edge::Top, top)
+                .width(width)
+                .height(height)
+                .visible(true);
+        } else {
+            self.slash_slot.visible(false);
+        }
     }
 
     fn resize(&self, cols: u16, rows: u16) {
@@ -275,7 +345,15 @@ fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let shell = Shell::mount(&app, &workspace, home.as_deref());
     #[cfg(feature = "runtime-host")]
     let chat = host.map(|host| runtime_chat::Chat::install(&app, shell.clone(), host));
-    app.on_resize(move |_cx, cols, rows| shell.resize(cols, rows));
+    #[cfg(feature = "runtime-host")]
+    let resize_chat = chat.clone();
+    app.on_resize(move |_cx, cols, rows| {
+        shell.resize(cols, rows);
+        #[cfg(feature = "runtime-host")]
+        if let Some(chat) = resize_chat.as_ref() {
+            chat.borrow().resize_menu(cols, rows);
+        }
+    });
     let result = app.run();
     #[cfg(feature = "runtime-host")]
     if let Some(chat) = chat {

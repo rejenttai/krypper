@@ -127,6 +127,25 @@ impl OllamaDecisionSource {
         }))
     }
 
+    pub(super) fn summarize_chat_cancellable(
+        &self,
+        prompt: &str,
+        kind: super::thread_title::MetadataKind,
+        cancellation: Option<&std::sync::atomic::AtomicBool>,
+    ) -> Result<String, ModelError> {
+        use super::thread_title::{parse, request, Protocol};
+
+        if self.profile_endpoint.is_some() {
+            return self.prepare_metadata_request(prompt, kind)?();
+        }
+        let body = request(Protocol::Ollama, &self.model, prompt, kind)?;
+        let response =
+            with_local_decision_agent(&self.agent, self.address, cancellation, |agent| {
+                post_chat(agent, self.address, &body)
+            })?;
+        parse(Protocol::Ollama, &response, kind)
+    }
+
     /// Creates an opt-in decision source for a locally served Ollama model.
     ///
     /// Model names are validated before requests are sent, and each returned tool call and its

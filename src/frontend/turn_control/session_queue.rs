@@ -156,6 +156,7 @@ mod tests {
         SessionModelRoute {
             provider: "ollama".into(),
             model: model.into(),
+            connection_binding: None,
         }
     }
 
@@ -184,10 +185,15 @@ mod tests {
     #[test]
     fn cancellation_failure_or_route_change_never_dispatch() {
         let selected = route("fixture");
+        let mut changed_binding = selected.clone();
+        changed_binding.connection_binding = Some(
+            crate::frontend::session_model::SessionConnectionBinding([0; 32], None),
+        );
         for (withdraw, succeeded, current) in [
             (true, true, selected.clone()),
             (false, false, selected.clone()),
             (false, true, route("changed")),
+            (false, true, changed_binding),
         ] {
             let mut queue = SessionFollowUpQueue::default();
             queue.enqueue(&selected, "retain this").unwrap();
