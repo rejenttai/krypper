@@ -1,8 +1,8 @@
 //! Read-only presentation of one explicitly selected, recorded event stream.
 
-use crate::streaming::TaskInvocationOutcome;
 #[cfg(any(test, target_os = "linux", target_os = "macos"))]
 use crate::streaming::JsonlEventReader;
+use crate::streaming::TaskInvocationOutcome;
 use crate::streaming::{StreamEnvelope, StreamEvent, TaskLifecycleTransition};
 use crate::task_lifecycle::{TaskActivityKind, TaskState};
 use std::io;
