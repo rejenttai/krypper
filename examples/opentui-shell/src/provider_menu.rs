@@ -311,7 +311,15 @@ impl Browser {
                 .min_width(0)
                 .grow(1.0)
                 .truncate(true);
-            let detail = Text::new(app, row.description.clone())
+            // Keep aliases in the row for filtering, not as visible menu shortcuts.
+            let detail_text = if matches!(&row.target, Target::Command(_))
+                && row.description.starts_with('/')
+            {
+                ""
+            } else {
+                row.description.as_str()
+            };
+            let detail = Text::new(app, detail_text.to_owned())
                 .fg(theme.muted)
                 .max_width(Length::percent(45.0))
                 .margin_edge(Edge::Right, if browser.slash_popup { 2 } else { 0 })
@@ -1431,6 +1439,35 @@ mod tests {
         menu.close(&app);
         assert_eq!(shell.draft.text(), "retained draft");
         assert!(shell.draft.is_focused());
+    }
+
+    #[test]
+    fn centered_palette_searches_slash_aliases_without_showing_them() {
+        let app = TestApp::new(80, 24);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.open_commands(
+            &app,
+            FollowUpBehavior::Queue,
+            FollowUpCapabilities::default(),
+            false,
+        );
+        let frame = app.render();
+        assert!(frame.text().contains("Connect provider"));
+        assert!(!frame.text().contains("/connect"));
+        Browser::filter(&menu.browser, &app, "/models", &menu.list, &menu.content);
+        assert_eq!(
+            menu.browser.borrow().selected_target,
+            Some(Target::Command(Command::Models))
+        );
+        assert!(!app.render().text().contains("/models"));
+        menu.close(&app);
+
+        let mut slash = SlashMenu::mount(&app, &shell);
+        shell.draft.set_text("/");
+        app.render();
+        slash.refresh(&app, "/", false);
+        assert!(app.render().text().contains("/connect"));
     }
 
     #[test]
