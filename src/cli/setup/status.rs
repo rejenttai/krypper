@@ -77,7 +77,7 @@ fn show_status_with_readiness(
             writeln!(output, "Permission mode: ask (default)")?;
             writeln!(
                 output,
-                "danger-full-access: Linux/macOS only; each task requires terminal confirmation"
+                "danger-full-access: supported on Linux, macOS, and Windows; each task requires trusted confirmation"
             )?;
             return Ok(0);
         }
@@ -199,7 +199,7 @@ fn show_status_with_readiness(
                 "roots_must_be_disjoint_from_private_settings_directory": true,
                 "settings_file_must_be_outside_task_workspace": true,
             },
-            "full_access_available": cfg!(any(target_os = "linux", target_os = "macos")),
+            "full_access_available": cfg!(any(target_os = "linux", target_os = "macos", target_os = "windows")),
             "full_access_task_confirmation_required": true,
             "config_override": has_config_override(),
         });
@@ -264,7 +264,7 @@ fn show_status_with_readiness(
     )?;
     writeln!(
         output,
-        "danger-full-access: Linux/macOS direct-argv host process; per-task terminal confirmation required"
+        "danger-full-access: direct-argv and shell host process; per-task trusted confirmation required"
     )?;
     match readiness {
         Some(readiness) => writeln!(

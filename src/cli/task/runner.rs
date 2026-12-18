@@ -95,25 +95,25 @@ where
     let full_access_confirmed = if resolved.execution_policy.sandbox
         == SandboxMode::DangerFullAccess
     {
-        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
             return usage_error(
                 error,
                 Some("task"),
-                "danger-full-access host execution is currently available only on Linux and macOS; no task was started",
+                "danger-full-access host execution is unavailable on this platform; no task was started",
             );
         }
         if host.pinned_session.is_some() {
             if !host.frontend_full_access_confirmed
                 || host.workspace_reads_only
                 || host.auto_workspace_build
-                || !matches!(
-                    resolved.arguments.provider,
-                    Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
-                )
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "danger-full-access requires a trusted confirmation for the pinned local turn",
+                    "danger-full-access requires a trusted confirmation for the pinned turn",
                 ));
             }
             true

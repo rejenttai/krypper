@@ -111,6 +111,10 @@ jobs:
         if: runner.os == 'Windows'
         timeout-minutes: 5
         run: cargo test --locked --lib tools::process::host::windows::tests -- --show-output
+      - name: Require a Windows console confirmation for Full Access
+        if: runner.os == 'Windows'
+        timeout-minutes: 2
+        run: cargo test --locked --test full_access_windows_cli -- --show-output
       - name: Verify that TUI dependencies remain opt-in
         run: ${{ runner.os == 'Windows' && 'python' || 'python3' }} scripts/check-tui-dependency-boundary.py
       - name: Preserve the default Linux CLI before enabling the TUI

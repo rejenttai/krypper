@@ -24,8 +24,8 @@ use std::rc::{Rc, Weak};
 const DIALOG_WIDTHS: [u16; 3] = [60, 88, 116];
 const DIALOG_WIDTH: u16 = DIALOG_WIDTHS[0];
 const DIALOG_INSET: u16 = 3;
-const FULL_NOTICE_ROWS: u16 = 5;
-const FULL_NOTICE: &str = "Danger Full Access: no sandbox.\nHost files, env and network.\nOutput may reach the model.\nEnds when permission or model\nchanges, or this session closes.";
+const FULL_NOTICE_ROWS: u16 = 6;
+const FULL_NOTICE: &str = "Danger Full Access: no sandbox.\nHost files, env and network.\nOutput may reach the active provider.\nEnds when permission or model\nchanges, or this session closes.";
 
 fn menu_hints_fit(cols: u16, rows: u16) -> bool {
     cols >= 25 && rows >= 10

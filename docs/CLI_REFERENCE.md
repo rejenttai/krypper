@@ -167,13 +167,12 @@ Cargo still requires its exact per-action prompt, and offline direct argv still
 requires its configured profile and exact host approval.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
-continues to report the selected permission mode and Unix host-process path.
+continues to report the selected approval preset and the available host-process path.
 
-The `danger-full-access` direct-argv and `exec_command` shell paths are
-implemented and Linux-supported for the CLI. The macOS code path is implemented,
-but native macOS process execution has not yet been verified. The TUI additionally
-requires its built-in local Ollama route. Before provider startup, the CLI displays the risk and requires
-the user to type `yes` in the controlling terminal for that task. Selecting
+The `danger-full-access` direct-argv and `exec_command` shell paths are available
+on Linux, macOS, and Windows; Windows process-tree cleanup uses a Job Object.
+Before provider startup, the CLI displays the risk and requires the user to type
+`yes` in the controlling terminal for that task. Selecting
 `--sandbox-mode danger-full-access` alone is not authorization. If
 the terminal is unavailable or the user declines, the task stops before the
 provider starts. These host actions run as the current OS user with inherited
@@ -193,7 +192,8 @@ provider or over the process's unrestricted network access.
 
 `exec_command` accepts Codex's `cmd`, optional `shell`, `login`, and `workdir`
 fields and uses the TaskSession workspace when `workdir` is omitted. Its current
-implementation is a synchronous Unix host process: PTY, `write_stdin`,
+implementation is a synchronous host process on Linux, macOS, and Windows;
+Windows process-tree cleanup uses a Job Object. PTY, `write_stdin`,
 background-session resume, and sandboxed general shell execution remain
 unimplemented. In `read-only` and `workspace-write`, general shell dispatch
 returns a typed sandbox-unavailable result until the native backend is

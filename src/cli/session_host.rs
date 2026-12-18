@@ -643,9 +643,11 @@ impl TuiFullAccessSession {
 pub fn tui_full_access_supported(
     route: &crate::frontend::session_model::SessionModelRoute,
 ) -> bool {
-    cfg!(any(target_os = "linux", target_os = "macos"))
-        && route.provider == "ollama"
-        && crate::brain::validate_model_name(&route.model).is_ok()
+    cfg!(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "windows"
+    )) && crate::brain::validate_model_name(&route.model).is_ok()
 }
 
 /// Confirm only after the user deliberately acknowledges the host-process
@@ -678,7 +680,7 @@ fn validate_full_access_consent(
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "danger-full-access requires Linux or macOS and the built-in local Ollama route",
+            "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
     if access.effective_sandbox() != TuiSandboxScope::DangerFullAccess || confirmation != "yes" {
@@ -717,7 +719,7 @@ fn check_full_access_confirmation(
     if !tui_full_access_supported(route) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "danger-full-access requires Linux or macOS and the built-in local Ollama route",
+            "danger-full-access host execution is unavailable on this platform or model route",
         ));
     }
     if !confirmation.is_some_and(|proof| {
@@ -1435,8 +1437,8 @@ mod tests {
     }
 
     #[test]
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    fn native_full_access_confirmation_is_local_exact_and_expires() {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    fn native_full_access_confirmation_is_route_bound_and_expires() {
         use crate::frontend::session_model::SessionModelRoute;
         let dir = crate::test_support::TempDir::with_prefix("rejentt-full-access-proof-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();
@@ -1461,7 +1463,7 @@ mod tests {
         let goal = "print a harmless line";
         let cancel = LocalReadCancellation::default();
         assert!(tui_full_access_supported(&route));
-        assert!(!tui_full_access_supported(&hosted));
+        assert!(tui_full_access_supported(&hosted));
         mode.select_build_sandbox(TuiSandboxScope::DangerFullAccess);
         let plan = mode.snapshot();
         assert!(
@@ -1473,7 +1475,7 @@ mod tests {
             prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "Yes").is_err()
         );
         assert!(
-            prepare_tui_full_access_confirmation(&workspace, &hosted, goal, full, "yes").is_err()
+            prepare_tui_full_access_confirmation(&workspace, &hosted, goal, full, "yes").is_ok()
         );
         let proof =
             || prepare_tui_full_access_confirmation(&workspace, &route, goal, full, "yes").unwrap();
@@ -1559,7 +1561,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(all(feature = "tui", target_os = "linux"))]
+    #[cfg(all(
+        feature = "tui",
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
     fn full_access_without_token_stops_before_provider_and_task() {
         let dir = crate::test_support::TempDir::with_prefix("rejentt-no-full-proof-");
         let workspace = LocalReadWorkspace::capture(dir.path()).unwrap();

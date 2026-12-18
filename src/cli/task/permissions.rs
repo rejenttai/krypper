@@ -64,8 +64,52 @@ fn confirm_full_access_with_terminal(terminal: Option<&mut dyn ReadWrite>) -> io
 }
 
 pub(super) fn confirm_full_access_for_task() -> io::Result<bool> {
-    let mut terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-    confirm_full_access_with_terminal(Some(&mut terminal))
+    #[cfg(unix)]
+    {
+        let mut terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+        confirm_full_access_with_terminal(Some(&mut terminal))
+    }
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        let input = io::stdin();
+        let output = io::stderr();
+        if !input.is_terminal() || !output.is_terminal() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "no controlling terminal is available",
+            ));
+        }
+        let mut terminal = TerminalPair {
+            input: input.lock(),
+            output: output.lock(),
+        };
+        confirm_full_access_with_terminal(Some(&mut terminal))
+    }
+}
+
+#[cfg(windows)]
+struct TerminalPair<R, W> {
+    input: R,
+    output: W,
+}
+
+#[cfg(windows)]
+impl<R: Read, W> Read for TerminalPair<R, W> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.input.read(buffer)
+    }
+}
+
+#[cfg(windows)]
+impl<R, W: Write> Write for TerminalPair<R, W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        self.output.write(buffer)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.output.flush()
+    }
 }
 
 fn write_direct_argv_intent(

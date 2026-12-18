@@ -292,25 +292,27 @@ one shared approval, cancellation, output and lifecycle contract. CLI selection
 of `danger-full-access` still requires trusted per-task confirmation before
 provider startup; selecting `never` or approving a command cannot grant that
 sandbox mode. The command then runs as the current OS user with host filesystem
-and network access, without Rejentt confinement. The CLI and current local-Ollama
-TUI route reach the shared action and TaskSession authority. The App Server
-remains initialization-only.
+and network access, without Rejentt confinement. CLI and the opt-in TUI route
+reach the shared action and TaskSession authority. CLI confirmation is terminal
+bound, while TUI confirmation is bound to the exact
+task, workspace, route, and session. The App Server remains initialization-only.
 
 The Unix supervisor uses a dedicated process group, a five-minute wall limit, a
-one-MiB combined output cap, and bounded cleanup polling. Cancellation, timeout,
-output overflow, or unconfirmed process-group/pipe cleanup cannot be reported as
-successful. The cleanup flag covers only the launched process group and captured
-pipe EOF; a child that calls `setsid` or otherwise escapes the group can survive
-undetected, so the flag is not a tree-wide cleanup guarantee. Mode snapshots and
-confirmation are task-local and absent after checkpoint restore. Linux host tests
-remain the only executed evidence so far; the macOS supervision path has a native
-test but has not yet been run on macOS.
+one-MiB combined output cap, and bounded cleanup polling. Windows uses a Job
+Object to terminate the process tree and applies bounded output and wall limits.
+Cancellation, timeout, output overflow, or unconfirmed cleanup cannot be
+reported as successful. On Unix, the cleanup flag covers only the launched
+process group and captured pipe EOF; a child that calls `setsid` or otherwise
+escapes the group can survive undetected, so the flag is not a tree-wide cleanup
+guarantee. Mode snapshots and confirmation are task-local and absent after
+checkpoint restore. Native CLI/TUI and process-lifecycle verification is tracked
+by the exact-head platform workflows; it does not establish sandbox boundary
+parity.
 
 This adaptation is not yet Codex unified-exec parity: sandboxed general shell
 execution, rules/scoped grants, PTY, `write_stdin`, yield/resume, background
-process sessions, Windows process execution, and the matching macOS/Windows
-security-boundary evidence remain open. No automatic unconfined fallback is
-provided when a sandboxed request is unavailable.
+process sessions, and matching OS sandbox boundary evidence remain open. No
+automatic unconfined fallback is provided when a sandboxed request is unavailable.
 
 ## Disposable bounded-workspace update
 
