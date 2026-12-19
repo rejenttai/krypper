@@ -333,9 +333,6 @@ fn drain_pipe(
             output.observer_panicked = delivery.observer_panicked();
             return Ok(PipeDrainOutcome::ObserverStopped);
         }
-        if output.limit_exceeded {
-            return Ok(PipeDrainOutcome::Pending);
-        }
     }
 }
 
@@ -566,10 +563,6 @@ pub(super) fn run_with_limits_and_observer(
             terminal_outcome = Some(outcome);
             break;
         }
-        if output.limit_exceeded {
-            terminal_outcome = Some(ProcessOutcome::OutputLimitExceeded);
-            break;
-        }
         if cancelled.load(Ordering::SeqCst) {
             terminal_outcome = Some(ProcessOutcome::Cancelled);
             break;
@@ -648,9 +641,7 @@ pub(super) fn run_with_limits_and_observer(
         }
     }
     let cleanup_confirmed = cleanup_confirmed && stdout_eof && stderr_eof;
-    if output.limit_exceeded && terminal_outcome.is_none() {
-        terminal_outcome = Some(ProcessOutcome::OutputLimitExceeded);
-    } else if output.observer_stopped && terminal_outcome.is_none() {
+    if output.observer_stopped && terminal_outcome.is_none() {
         terminal_outcome = Some(if output.observer_panicked {
             ProcessOutcome::OutcomeUnknown
         } else {
@@ -917,7 +908,7 @@ mod tests {
     }
 
     #[test]
-    fn windows_output_limit_stops_and_cleans_the_assigned_job() {
+    fn windows_output_limit_truncates_capture_without_stopping_the_process() {
         let request = cmd_request(vec![
             "/d".into(),
             "/c".into(),
@@ -931,11 +922,7 @@ mod tests {
             1024,
         );
 
-        assert_eq!(
-            result.outcome,
-            ProcessOutcome::OutputLimitExceeded,
-            "{result:?}"
-        );
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
         assert!(result.truncated, "{result:?}");
         assert!(result.output_bytes <= 1024, "{result:?}");
         assert!(result.cleanup_confirmed, "{result:?}");

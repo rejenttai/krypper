@@ -304,9 +304,6 @@ fn drain_pipe(
                         return Ok(PipeDrainOutcome::ObserverStopped);
                     }
                 }
-                if output.limit_exceeded {
-                    return Ok(PipeDrainOutcome::Pending);
-                }
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -1594,10 +1591,6 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         }
         if let Some(outcome) = watchdog.outcome() {
             terminal_outcome = Some(outcome);
-            break;
-        }
-        if output.limit_exceeded {
-            terminal_outcome = Some(ProcessOutcome::OutputLimitExceeded);
             break;
         }
         if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
@@ -3188,10 +3181,11 @@ mod tests {
             Duration::from_secs(2),
             10,
         );
-        assert_eq!(output_limited.outcome, ProcessOutcome::OutputLimitExceeded);
+        assert_eq!(output_limited.outcome, ProcessOutcome::Exited(0));
         assert!(output_limited.truncated);
+        assert_eq!(output_limited.output_bytes, 10);
         assert!(output_limited.cleanup_confirmed, "{output_limited:?}");
-        assert!(!output_limited.succeeded());
+        assert!(output_limited.succeeded());
     }
 
     #[test]
@@ -3600,7 +3594,7 @@ mod tests {
             &mut observer,
         );
 
-        assert_eq!(result.outcome, ProcessOutcome::OutputLimitExceeded);
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0));
         assert!(result.truncated);
         assert_eq!(result.output_bytes, 5);
         assert_eq!(
@@ -3613,6 +3607,45 @@ mod tests {
             observed.iter().map(|event| event.0).collect::<Vec<_>>(),
             [1, 2]
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn output_truncation_keeps_draining_until_the_command_finishes() {
+        use super::{run_with_limits, HostProcessRequest};
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let temporary = TempDir::with_prefix("rejentt-output-truncation-");
+        let marker = temporary.join("finished");
+        let request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "head -c 2097152 /dev/zero; printf done > \"$1\"".into(),
+                "sh".into(),
+                marker.display().to_string(),
+            ],
+            temporary.path().display().to_string(),
+        )
+        .expect("valid output truncation request");
+
+        let result = run_with_limits(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+            Duration::from_secs(5),
+            10,
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert!(result.truncated, "{result:?}");
+        assert_eq!(result.output_bytes, 10, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert_eq!(fs::read(marker).unwrap(), b"done");
     }
 
     #[cfg(target_os = "linux")]
