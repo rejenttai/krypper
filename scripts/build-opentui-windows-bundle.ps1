@@ -53,7 +53,11 @@ try {
     if ($evidence) {
         if (Test-Path -LiteralPath $evidence) { throw 'Choose a new linkage evidence file.' }
         $map = Join-Path $stage 'renderer.map'
-        Invoke-Cargo rustc --locked --target $target --manifest-path $shell --features runtime-host @release --bin rejentt-opentui-shell -- -C "link-arg=/MAP:$map"
+        # Pass Cargo's separator as data, not as PowerShell wrapper-call syntax.
+        $mapArgs = @('rustc', '--locked', '--target', $target, '--manifest-path', $shell, '--features', 'runtime-host') +
+            $release + @('--bin', 'rejentt-opentui-shell', '--', '-C', "link-arg=/MAP:$map")
+        & cargo.exe $toolchain @mapArgs
+        if ($LASTEXITCODE -ne 0) { throw "Cargo exited with $LASTEXITCODE" }
     } else {
         Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host @release
     }
