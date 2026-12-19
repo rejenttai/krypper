@@ -74,7 +74,7 @@ fn enabled_network_policy_adds_codex_network_rules_without_widening_filesystem_g
     assert!(profile.contains("(allow network-inbound)"));
     assert!(profile.contains("(allow system-socket"));
     assert!(profile.contains("(require-not (subpath (param \"PROTECTED_0\")))"));
-    assert!(profile.contains("(deny file-write-link)"));
+    assert!(!profile.contains("file-write-link"));
 }
 
 #[test]

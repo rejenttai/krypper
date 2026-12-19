@@ -2112,7 +2112,7 @@ mod tests {
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected".into(),
+                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; if /bin/ln ../outside-canary.txt new-external-hardlink.txt; then exit 16; else printf 'rejentt-external-hardlink-denied\\n'; fi; test ! -e new-external-hardlink.txt; if /bin/ln .git/config new-metadata-hardlink.txt; then exit 17; else printf 'rejentt-metadata-hardlink-denied\\n'; fi; test ! -e new-metadata-hardlink.txt; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected".into(),
             ],
             workspace.path().display().to_string(),
         )
@@ -2129,6 +2129,26 @@ mod tests {
             workspace_write.outcome,
             ProcessOutcome::Exited(0),
             "{workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stdout
+                .contains("rejentt-external-hardlink-denied"),
+            "external hardlink attempt must be denied by the native profile: {workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stdout
+                .contains("rejentt-metadata-hardlink-denied"),
+            "metadata hardlink attempt must be denied by the native profile: {workspace_write:?}"
+        );
+        assert!(
+            workspace_write
+                .stderr
+                .matches("Operation not permitted")
+                .count()
+                >= 2,
+            "both hardlink attempts must receive an OS permission denial: {workspace_write:?}"
         );
         assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
         assert_eq!(

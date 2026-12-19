@@ -191,7 +191,6 @@ fn seatbelt_profile(
         sections.push(format!(
             "(allow file-write* (require-all (subpath (param \"WORKSPACE\")) {exclusions}))"
         ));
-        sections.push("(deny file-write-link)".to_owned());
         sections.push(
             "(deny file-write-unlink (require-all \
              (literal (param \"WORKSPACE\")) (vnode-type DIRECTORY)))"
