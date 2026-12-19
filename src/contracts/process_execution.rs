@@ -217,12 +217,50 @@ impl ProcessResult {
     }
 
     /// Reports whether the direct process completed successfully and profile-specific cleanup
-    /// was verified. Full Access cannot establish that a process did not escape its process group.
+    /// was verified. Truncated captured output is nonfatal for `exec_command`, matching the
+    /// command contract; other process profiles must produce complete output. Full Access cannot
+    /// establish that a process did not escape its process group.
     pub fn succeeded(&self) -> bool {
         self.outcome == ProcessOutcome::Exited(0)
-            && !self.truncated
+            && (!self.truncated
+                || matches!(
+                    self.profile,
+                    ProcessExecutionProfile::DangerFullAccessExecCommandV1
+                        | ProcessExecutionProfile::SandboxedExecCommandV1
+                ))
             && self.cleanup_confirmed
             && !self.recovery_hold
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
+
+    #[test]
+    fn exec_command_output_capture_truncation_does_not_change_successful_exit() {
+        for profile in [
+            ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            ProcessExecutionProfile::SandboxedExecCommandV1,
+        ] {
+            let mut result = ProcessResult::empty_for_profile(ProcessOutcome::Exited(0), profile);
+            result.truncated = true;
+
+            assert!(
+                result.succeeded(),
+                "{profile:?} must treat truncation as capture-only"
+            );
+        }
+
+        let mut offline_process = ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(0),
+            ProcessExecutionProfile::OfflineCargoTest,
+        );
+        offline_process.truncated = true;
+        assert!(
+            !offline_process.succeeded(),
+            "offline test evidence remains incomplete when its output is truncated"
+        );
     }
 }
 
