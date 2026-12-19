@@ -280,8 +280,10 @@ Revisit this note before implementation if the supported OS set changes, a new c
 `exec_command` is the single provider operation for general command execution and
 carries Codex-compatible `cmd`, `shell`, `login`, `workdir`, and `timeout_ms`
 fields through the existing Brain → Harness → TaskSession path. An explicit
-`timeout_ms` is enforced by the process supervisor; omitted timeouts use the
-current 300-second synchronous-runner default. It selects a supported shell kind
+`timeout_ms` is enforced by the process supervisor; an omitted timeout adds no
+Rejentt wall-clock limit, matching the interactive command model's lack of a
+default process timeout. The current call remains synchronous until process
+session management is integrated. It selects a supported shell kind
 from model input, then resolves the executable from the user shell or host paths;
 shell input is not executed as a path. Login shell behavior defaults to enabled.
 An omitted or empty `workdir` uses the captured task workspace; a relative path

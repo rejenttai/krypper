@@ -42,7 +42,6 @@ pub(crate) const MAX_HOST_EXEC_ARGUMENT_BYTES: usize = 1_024;
 pub(crate) const MAX_HOST_EXEC_TOTAL_ARGUMENT_BYTES: usize = 4_096;
 pub(crate) const MAX_HOST_EXEC_TEXT_BYTES: usize = 4_096;
 
-const HOST_EXEC_WALL_LIMIT: Duration = Duration::from_secs(300);
 const HOST_EXEC_OUTPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(unix)]
 const MAX_PIPE_DRAIN_READS_PER_POLL: usize = 8;
@@ -161,10 +160,8 @@ impl HostProcessRequest {
         self.timeout_ms
     }
 
-    fn wall_limit(&self, default: Duration) -> Duration {
-        self.timeout_ms
-            .map(Duration::from_millis)
-            .unwrap_or(default)
+    fn wall_limit(&self) -> Option<Duration> {
+        self.timeout_ms.map(Duration::from_millis)
     }
 
     /// Return the complete command intent for a local approval surface.
@@ -345,7 +342,7 @@ impl ProcessGroupWatchdog {
         process_group: u32,
         cancelled: Arc<AtomicBool>,
         started: Instant,
-        wall_limit: Duration,
+        wall_limit: Option<Duration>,
         nested_process_group: Option<NestedProcessGroup>,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
@@ -360,7 +357,7 @@ impl ProcessGroupWatchdog {
                 }
                 let exit_code = if cancelled.load(Ordering::SeqCst) {
                     WATCHDOG_CANCELLED
-                } else if started.elapsed() >= wall_limit {
+                } else if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
                     WATCHDOG_TIMED_OUT
                 } else {
                     0
@@ -517,7 +514,7 @@ pub(crate) fn run_observed(
         request,
         cancelled,
         spawn_gate,
-        request.wall_limit(HOST_EXEC_WALL_LIMIT),
+        request.wall_limit(),
         HOST_EXEC_OUTPUT_LIMIT,
         observer,
     )
@@ -675,7 +672,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: request.wall_limit(HOST_EXEC_WALL_LIMIT),
+        wall_limit: request.wall_limit(),
         output_limit: HOST_EXEC_OUTPUT_LIMIT,
         observer,
         started,
@@ -1063,7 +1060,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: request.wall_limit(HOST_EXEC_WALL_LIMIT),
+        wall_limit: request.wall_limit(),
         output_limit: HOST_EXEC_OUTPUT_LIMIT,
         observer,
         started,
@@ -1333,14 +1330,14 @@ fn run_with_limits(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
 ) -> ProcessResult {
     run_with_limits_and_observer(
         request,
         cancelled,
         spawn_gate,
-        wall_limit,
+        wall_limit.into(),
         output_limit,
         &mut super::discard_process_output,
     )
@@ -1351,7 +1348,7 @@ fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
@@ -1402,7 +1399,7 @@ fn run_with_limits_and_observer(
         command,
         cancelled,
         spawn_gate,
-        wall_limit,
+        wall_limit: wall_limit.into(),
         output_limit,
         observer,
         started,
@@ -1417,7 +1414,7 @@ struct PreparedHostProcess<'a> {
     command: Command,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: Option<Duration>,
     output_limit: usize,
     observer: &'a mut dyn ProcessOutputObserver,
     started: Instant,
@@ -1603,7 +1600,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
             terminal_outcome = Some(ProcessOutcome::OutputLimitExceeded);
             break;
         }
-        if started.elapsed() >= wall_limit {
+        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
             terminal_outcome = Some(ProcessOutcome::TimedOut);
             break;
         }
@@ -1753,7 +1750,7 @@ fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: impl Into<Option<Duration>>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
@@ -1761,7 +1758,7 @@ fn run_with_limits_and_observer(
         request,
         cancelled,
         spawn_gate,
-        wall_limit,
+        wall_limit.into(),
         output_limit,
         observer,
     )
@@ -1772,7 +1769,7 @@ fn run_with_limits_and_observer(
     _request: &HostProcessRequest,
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
-    _wall_limit: Duration,
+    _wall_limit: Option<Duration>,
     output_limit: usize,
     _observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
@@ -2308,6 +2305,34 @@ mod tests {
         assert_eq!(result.outcome, ProcessOutcome::TimedOut, "{result:?}");
         assert!(result.cleanup_confirmed, "{result:?}");
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn omitted_exec_timeout_runs_without_an_implicit_wall_limit() {
+        use super::{run, HostProcessRequest};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let request = HostProcessRequest::new_shell(
+            "sleep 0.1".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert_eq!(request.wall_limit(), None);
+
+        let result = run(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::Exited(0), "{result:?}");
+        assert!(result.elapsed_ms >= Duration::from_millis(50).as_millis() as u64);
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 
     #[cfg(target_os = "macos")]

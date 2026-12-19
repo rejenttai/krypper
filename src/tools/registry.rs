@@ -452,7 +452,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run one shell command using the selected or default user shell. An optional timeout_ms sets its wall timeout; otherwise the current runner uses a 300-second default. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
+        description: "Run one shell command using the selected or default user shell. An optional timeout_ms sets its wall timeout; omitted timeout means no additional Rejentt wall-clock limit. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[

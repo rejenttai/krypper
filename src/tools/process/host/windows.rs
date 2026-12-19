@@ -187,7 +187,7 @@ impl JobObjectWatchdog {
         job: Arc<JobObject>,
         cancelled: Arc<AtomicBool>,
         started: Instant,
-        wall_limit: Duration,
+        wall_limit: Option<Duration>,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(AtomicU8::new(0));
@@ -201,7 +201,7 @@ impl JobObjectWatchdog {
                 }
                 let code = if cancelled.load(Ordering::SeqCst) {
                     WATCHDOG_CANCELLED
-                } else if started.elapsed() >= wall_limit {
+                } else if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
                     WATCHDOG_TIMED_OUT
                 } else {
                     0
@@ -344,7 +344,7 @@ pub(super) fn run_with_limits_and_observer(
     request: &HostProcessRequest,
     cancelled: Arc<AtomicBool>,
     spawn_gate: SpawnAuthorizationGate,
-    wall_limit: Duration,
+    wall_limit: Option<Duration>,
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
@@ -523,7 +523,7 @@ pub(super) fn run_with_limits_and_observer(
             terminal_outcome = Some(ProcessOutcome::Cancelled);
             break;
         }
-        if started.elapsed() >= wall_limit {
+        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
             terminal_outcome = Some(ProcessOutcome::TimedOut);
             break;
         }
@@ -574,7 +574,7 @@ pub(super) fn run_with_limits_and_observer(
             terminal_outcome = Some(ProcessOutcome::Cancelled);
             break;
         }
-        if started.elapsed() >= wall_limit {
+        if wall_limit.is_some_and(|limit| started.elapsed() >= limit) {
             terminal_outcome = Some(ProcessOutcome::TimedOut);
             break;
         }
@@ -826,7 +826,7 @@ mod tests {
                 &request,
                 worker_cancelled,
                 allow_spawn(),
-                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
                 1024,
                 &mut observer,
             );
@@ -886,7 +886,7 @@ mod tests {
                 &request,
                 Arc::new(AtomicBool::new(false)),
                 allow_spawn(),
-                Duration::from_millis(200),
+                Some(Duration::from_millis(200)),
                 1024,
                 &mut observer,
             );
