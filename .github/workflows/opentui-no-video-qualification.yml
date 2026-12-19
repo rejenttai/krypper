@@ -6,6 +6,7 @@ on:
     paths:
       - '.github/workflows/opentui-no-video-qualification.yml'
       - 'scripts/qualify-opentui-no-video.py'
+      - 'scripts/smoke-opentui-entrypoint.py'
       - 'scripts/tests/test_qualify_opentui_no_video.py'
       - 'scripts/tests/test_stage_native_candidate.py'
       - 'scripts/stage_native_candidate.py'

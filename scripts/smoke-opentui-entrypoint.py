@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import re
 import select
 import subprocess
 import sys
@@ -47,6 +48,59 @@ os.execve(sys.argv[1], sys.argv[1:], os.environ)
 """
 
 
+def sample_mac_exit(child):
+    if sys.platform != "darwin":
+        return
+    try:
+        result = subprocess.run(
+            ["/usr/bin/sample", str(child.pid), "1", "10"],
+            capture_output=True, timeout=4, check=False, text=True, errors="replace",
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        print("PTY: macOS exit sample unavailable", flush=True)
+        return
+    # Only emit bounded stack symbol names, not runner paths or arguments.
+    in_graph = False
+    count = 0
+    for line in result.stdout.splitlines():
+        if line.strip() == "Call graph:":
+            in_graph = True
+            continue
+        if in_graph and line and not line[0].isspace():
+            break
+        if not in_graph:
+            continue
+        frame = re.search(r"\b([A-Za-z_][A-Za-z0-9_.:$]{0,159}) \(in [^)]+\)", line)
+        if frame and count < 40:
+            count += 1
+            print(f"PTY: exit stack {frame[1]}", flush=True)
+    if not count:
+        print(f"PTY: macOS exit sample had no frames (status {result.returncode})", flush=True)
+
+
+def wait_terminal_exit(child, fd, timeout=5):
+    deadline = time.monotonic() + timeout
+    remaining_bytes = 2 * 1024 * 1024
+    while child.poll() is None:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            sample_mac_exit(child)
+            raise AssertionError("OpenTUI restored the screen but did not exit")
+        if not select.select([fd], [], [], min(0.05, remaining))[0]:
+            continue
+        try:
+            output = os.read(fd, 65536)
+        except OSError as exc:
+            if exc.errno != errno.EIO:
+                raise
+            output = b""
+        if not output:
+            time.sleep(min(0.02, remaining))
+        remaining_bytes -= len(output)
+        assert remaining_bytes >= 0, "unexpected PTY output while exiting"
+    assert child.returncode == 0, "OpenTUI did not exit successfully"
+
+
 @contextmanager
 def native_terminal(binary, args, workspace, env, inherited=()):
     mode = args[1] if args[:1] == ["--take-terminal"] and len(args) > 1 else "(default)"
@@ -63,16 +117,21 @@ def native_terminal(binary, args, workspace, env, inherited=()):
         )
         print("PTY: child started; waiting for the terminal transcript", flush=True)
         yield fd
-        assert child.wait(timeout=5) == 0, "OpenTUI did not exit successfully"
+        wait_terminal_exit(child, fd)
         assert termios.tcgetattr(slave) == original_mode, "OpenTUI did not restore terminal mode"
     finally:
+        running = child is not None and child.poll() is None
         try:
-            if child is not None and child.poll() is None:
+            if running:
                 child.kill()
-                child.wait(timeout=5)
         finally:
             os.close(slave)
             os.close(fd)
+        if running:
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                print("PTY: child did not reap after kill and PTY close", flush=True)
 
 
 def smoke_viewers(binary, workspace, env):
@@ -257,6 +316,7 @@ def main():
             read_until(fd, data, b"OpenTUI draft")
             os.write(fd, b"\x03")
             read_until(fd, data, b"\x1b[?1049l")
+            print("PTY: bare rejentt restored the alternate screen", flush=True)
         smoke_viewers(binary, workspace, env)
         smoke_local_read(binary, workspace, env)
         smoke_companion(binary, workspace, env)
