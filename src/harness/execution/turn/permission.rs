@@ -638,8 +638,11 @@ mod work_mode_tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn ask_mode_authorizes_exec_command_for_confined_dispatch_without_full_access() {
+    fn on_request_authorizes_confined_exec_without_a_per_command_prompt() {
         use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode,
+        };
 
         let workspace = tempfile::tempdir().expect("workspace fixture");
         let mut session =
@@ -653,9 +656,15 @@ mod work_mode_tests {
                 .expect("running turn");
             turn_id
         };
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
         session
-            .set_task_permission_mode(task_id, PermissionMode::Ask, false)
-            .expect("Ask mode");
+            .set_task_execution_policy(task_id, policy, false)
+            .expect("on-request policy");
         let action = WorkspaceAction::ExecCommand {
             request: crate::tools::process::HostProcessRequest::new_shell(
                 "true".into(),
@@ -670,12 +679,13 @@ mod work_mode_tests {
             prompt_calls.set(prompt_calls.get() + 1);
             Ok(true)
         };
-        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, Some(&mut prompt));
+        let mut gate =
+            ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
 
         let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
 
         assert!(matches!(result, Ok(None)));
-        assert_eq!(prompt_calls.get(), 1);
+        assert_eq!(prompt_calls.get(), 0);
         assert!(session
             .sandboxed_exec_command_cancellation(task_id)
             .is_some());

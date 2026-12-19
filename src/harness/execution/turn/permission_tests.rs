@@ -461,11 +461,21 @@ fn shell_command_requires_full_access_confirmation_and_runs_through_task_session
 }
 
 #[test]
-fn shell_command_requires_approval_in_ask_mode_and_never_uses_a_host_bypass() {
+fn untrusted_shell_command_requires_approval_and_never_uses_a_host_bypass() {
+    use crate::tools::permission_policy::{
+        ApprovalPolicy, NetworkPolicy, ProcessResourcePolicy, SandboxMode, TaskExecutionPolicy,
+    };
+
     let (mut session, workspace, task_id, turn_id) = running_turn();
+    let policy = TaskExecutionPolicy {
+        approval: ApprovalPolicy::UnlessTrusted,
+        sandbox: SandboxMode::WorkspaceWrite,
+        network: NetworkPolicy::Restricted,
+        resources: ProcessResourcePolicy::ReferenceDefaults,
+    };
     session
-        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
-        .expect("Ask mode");
+        .set_task_execution_policy(task_id, policy, false)
+        .expect("untrusted policy");
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "touch must-not-exist".into(),
         None,
@@ -480,7 +490,7 @@ fn shell_command_requires_approval_in_ask_mode_and_never_uses_a_host_bypass() {
         prompt_calls.set(prompt_calls.get() + 1);
         Ok(false)
     };
-    let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, Some(&mut prompt));
+    let mut gate = ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
 
     let result = run_goal_turn_with_budget_and_permission_gate(
         &mut session,
