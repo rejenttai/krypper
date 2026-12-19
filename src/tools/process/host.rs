@@ -1610,9 +1610,15 @@ fn terminate_process_group(
         // Codex uses the same macOS member fallback for process-group checks as for signals.
         // Treat inspection errors as present so uncertainty keeps cleanup held.
         let exists = signal_process_group(process_group, 0).unwrap_or(true);
-        if !exists {
-            let waited = status.is_some();
-            return (status, waited);
+        if !exists && status.is_some() {
+            return (status, true);
+        }
+        if !exists && status.is_none() {
+            // Group disappearance can race with wait-status publication on macOS. The Child
+            // handle still names the exact unreaped leader, so terminate it directly and keep
+            // waiting for its status instead of treating an empty group as confirmed cleanup.
+            // This also catches a leader that escaped its process group before the group died.
+            let _ = child.kill();
         }
         if Instant::now() >= deadline {
             return (status, false);
