@@ -408,14 +408,6 @@ impl TuiApprovalMode {
         policy.setting_value()
     }
 
-    const fn allows_sandbox_approval(self) -> bool {
-        match self {
-            Self::GranularCategories(settings) => settings.sandbox_approval,
-            Self::Granular | Self::Untrusted | Self::OnRequest => true,
-            Self::Never => false,
-        }
-    }
-
     const fn needs_approval_channel(self) -> bool {
         match self {
             Self::Never => false,
@@ -892,8 +884,8 @@ fn run_tui_access_message_events_internal(
     let approval = match (access.effective_approval(), approval) {
         (TuiApprovalMode::Never, _) => None,
         (TuiApprovalMode::OnRequest, approval) => approval,
-        (mode, Some(approval)) if mode.allows_sandbox_approval() => Some(approval),
-        (mode, None) if mode.allows_sandbox_approval() => {
+        (mode, Some(approval)) if mode.needs_approval_channel() => Some(approval),
+        (mode, None) if mode.needs_approval_channel() => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the selected approval policy requires approval-channel support",
@@ -1719,6 +1711,39 @@ mod tests {
             .position(|argument| argument == "--approval-policy")
             .unwrap();
         assert_eq!(args[index + 1], "granular:request_permissions,rules");
+    }
+
+    #[test]
+    fn enabled_granular_categories_keep_an_approval_channel_available() {
+        for approvals in [
+            TuiGranularApprovals {
+                sandbox_approval: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                rules: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                skill_approval: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                request_permissions: true,
+                ..TuiGranularApprovals::default()
+            },
+            TuiGranularApprovals {
+                mcp_elicitations: true,
+                ..TuiGranularApprovals::default()
+            },
+        ] {
+            assert!(TuiApprovalMode::GranularCategories(approvals).needs_approval_channel());
+        }
+        assert!(
+            !TuiApprovalMode::GranularCategories(TuiGranularApprovals::default())
+                .needs_approval_channel()
+        );
+        assert!(!TuiApprovalMode::Never.needs_approval_channel());
     }
 
     #[test]

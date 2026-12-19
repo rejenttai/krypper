@@ -1039,9 +1039,9 @@ backward-compatible config changes.
 Use `rejentt setup --status` to show provider readiness, the selected route and
 reason, and catalog provenance without printing credentials. Add `--json` for
 a machine-readable status object. JSON includes the canonical `approval_policy`
-and retains the deprecated `permission_mode` alias as `ask` or `risk-based`
-only when an exact legacy mapping exists; it is `null` for policies the old
-two-value contract could not represent.
+and retains the deprecated `permission_mode` alias only where the old value is
+exact; currently `ask` maps to `on-request`, while Codex granular policies and
+the other modes are `null`.
 
 Automatic model choice is per-user and opt-in:
 

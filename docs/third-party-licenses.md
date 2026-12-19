@@ -14,8 +14,8 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 
 The isolated [`examples/opentui-shell`](../examples/opentui-shell/Cargo.toml)
-qualification executable has a separate lockfile and is not included in the
-Rejentt package. Its CI check uses OpenTUI 0.9.18's Linux native archive; the
+qualification executable has a separately locked and audited dependency graph
+and is not included in the Rejentt package. Its CI check uses OpenTUI 0.9.18's Linux native archive; the
 upstream release publishes that archive with its own license and notice files,
 which CI extracts outside the checkout. Those crates and native notices remain
 under their respective upstream terms. Before distributing this optional

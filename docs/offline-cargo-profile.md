@@ -36,8 +36,9 @@ Requests cannot supply an executable, other arguments, cwd, environment,
 sandbox options, or higher limits. The CLI exposes this operation only after
 the user selects `--sandbox-profile offline` and configures private per-user
 toolchain and registry roots. `on-request` and `untrusted` prompt for each
-exact filter; granular approval requires its `sandbox_approval` category, and
-`never` suppresses the prompt while retaining the fixed sandbox and grants.
+exact filter; granular approval requires its `sandbox_approval` category.
+`never` denies these Rejentt-specific offline process actions without prompting,
+so no process or one-shot grant is created by that path.
 
 The host profile carries a version 2 validated requirements contract. It records
 the fixed Cargo executable and argv prefix, workspace-relative cwd, read-only

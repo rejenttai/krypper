@@ -473,13 +473,14 @@ impl<'a> ActionPermissionGate<'a> {
             _ => classify_registered_operation(action_name),
         };
 
-        if (effect == EffectClass::FixedOfflineProcess
-            || matches!(
-                action,
-                WorkspaceAction::OfflineReadOnlyExec { .. }
-                    | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
-            ))
-            && !self.offline_process_available
+        if (matches!(
+            effect,
+            EffectClass::FixedOfflineProcess | EffectClass::SandboxedOfflineProcess
+        ) || matches!(
+            action,
+            WorkspaceAction::OfflineReadOnlyExec { .. }
+                | WorkspaceAction::OfflineBoundedWorkspaceExec { .. }
+        )) && !self.offline_process_available
         {
             return Err(GoalTurnError::PermissionUnavailable {
                 action: action_name,
@@ -520,6 +521,7 @@ impl<'a> ActionPermissionGate<'a> {
             }
             return match effect {
                 EffectClass::ProcessExecution
+                | EffectClass::SandboxedOfflineProcess
                 | EffectClass::SandboxEscalation
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript

@@ -122,15 +122,6 @@ impl ApprovalPolicy {
     pub(crate) const fn legacy_permission_mode(self) -> Option<&'static str> {
         match self {
             Self::OnRequest => Some("ask"),
-            Self::Granular(settings)
-                if settings.sandbox_approval
-                    && settings.rules
-                    && settings.skill_approval
-                    && settings.request_permissions
-                    && settings.mcp_elicitations =>
-            {
-                Some("risk-based")
-            }
             _ => None,
         }
     }
@@ -314,13 +305,8 @@ impl TaskExecutionPolicy {
 
     #[cfg(test)]
     pub(crate) fn from_legacy_mode(mode: PermissionMode) -> Self {
-        let (approval, sandbox) = match mode {
-            PermissionMode::Ask => (ApprovalPolicy::OnRequest, SandboxMode::WorkspaceWrite),
-            PermissionMode::RiskBased => (
-                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                SandboxMode::WorkspaceWrite,
-            ),
-        };
+        let approval = mode.approval_policy();
+        let sandbox = SandboxMode::WorkspaceWrite;
         Self {
             approval,
             sandbox,
@@ -367,7 +353,7 @@ pub(crate) fn decide_with_execution_policy(
         }
         EffectClass::WorkspaceMutation => sandboxed_effect_decision(policy.approval),
         EffectClass::ProcessExecution => process_execution_decision(policy),
-        EffectClass::FixedOfflineProcess => {
+        EffectClass::FixedOfflineProcess | EffectClass::SandboxedOfflineProcess => {
             granular_decision(policy.approval, |p| p.sandbox_approval)
         }
         EffectClass::SandboxEscalation => {
@@ -379,9 +365,7 @@ pub(crate) fn decide_with_execution_policy(
             granular_decision(policy.approval, |p| p.request_permissions)
         }
         EffectClass::McpElicitation => granular_decision(policy.approval, |p| p.mcp_elicitations),
-        EffectClass::ExternalOrUnclassified => {
-            granular_decision(policy.approval, |p| p.sandbox_approval || p.rules)
-        }
+        EffectClass::ExternalOrUnclassified => unclassified_decision(policy.approval),
         EffectClass::Unsupported => PermissionDecision::Deny,
     }
 }
@@ -431,6 +415,16 @@ fn granular_decision(
     }
 }
 
+/// Unknown or extension-defined effects have no Codex approval category that
+/// can safely authorize them. On-request modes retain the host prompt; granular
+/// and never policies reject them until a registered effect contract exists.
+fn unclassified_decision(approval: ApprovalPolicy) -> PermissionDecision {
+    match approval {
+        ApprovalPolicy::UnlessTrusted | ApprovalPolicy::OnRequest => PermissionDecision::Ask,
+        ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => PermissionDecision::Deny,
+    }
+}
+
 /// Risk class from the host-owned action vocabulary, never model descriptions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)] // Pinned Codex categories enter as affected Runtime contracts are integrated.
@@ -438,6 +432,7 @@ pub(crate) enum EffectClass {
     Workspace,
     WorkspaceMutation,
     FixedOfflineProcess,
+    SandboxedOfflineProcess,
     ProcessExecution,
     ExternalOrUnclassified,
     SandboxEscalation,
@@ -469,7 +464,7 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
             RegisteredEffect::SandboxedOfflineReadOnlyExec
             | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec
             | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
-        ) => EffectClass::ExternalOrUnclassified,
+        ) => EffectClass::SandboxedOfflineProcess,
         Some(RegisteredEffect::ExecCommand) => EffectClass::ProcessExecution,
         None => EffectClass::ExternalOrUnclassified,
     }
@@ -486,9 +481,9 @@ pub(crate) fn decide(mode: PermissionMode, effect: EffectClass) -> PermissionDec
         EffectClass::FixedOfflineProcess if mode == PermissionMode::RiskBased => {
             PermissionDecision::Allow
         }
-        EffectClass::FixedOfflineProcess | EffectClass::ExternalOrUnclassified => {
-            PermissionDecision::Ask
-        }
+        EffectClass::FixedOfflineProcess
+        | EffectClass::SandboxedOfflineProcess
+        | EffectClass::ExternalOrUnclassified => PermissionDecision::Ask,
         EffectClass::SandboxEscalation
         | EffectClass::RulePrompt
         | EffectClass::SkillScript
@@ -884,24 +879,79 @@ mod tests {
     }
 
     #[test]
-    fn model_selected_read_only_exec_still_prompts_under_risk_based_mode() {
-        let effect = classify_registered_operation("offline_read_only_exec");
+    fn registered_offline_process_tools_require_sandbox_approval_only() {
+        for name in [
+            "offline_read_only_exec",
+            "isolated_loopback_read_only_exec",
+            "managed_connect_read_only_exec",
+        ] {
+            let effect = classify_registered_operation(name);
+            assert_eq!(effect, EffectClass::SandboxedOfflineProcess, "{name}");
 
-        assert_eq!(effect, EffectClass::ExternalOrUnclassified);
-        assert_eq!(decide(PermissionMode::Ask, effect), PermissionDecision::Ask);
-        assert_eq!(
-            decide(PermissionMode::RiskBased, effect),
-            PermissionDecision::Ask
-        );
+            let workspace_write = TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest);
+            assert_eq!(
+                super::decide_with_execution_policy(workspace_write, effect),
+                PermissionDecision::Ask,
+                "on-request prompts for the Rejentt offline process path ({name})"
+            );
+
+            let granular_with_sandbox_approval = TaskExecutionPolicy::for_approval(
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+            );
+            assert_eq!(
+                super::decide_with_execution_policy(granular_with_sandbox_approval, effect),
+                PermissionDecision::Ask,
+                "only sandbox_approval controls the Rejentt offline process path ({name})"
+            );
+
+            let granular_without_sandbox_approval = TaskExecutionPolicy::for_approval(
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    rules: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+            );
+            assert_eq!(
+                super::decide_with_execution_policy(granular_without_sandbox_approval, effect),
+                PermissionDecision::Deny,
+                "rules cannot authorize the Rejentt offline process path ({name})"
+            );
+        }
     }
 
     #[test]
-    fn managed_connect_is_never_auto_approved_by_risk_based_mode() {
-        let effect = classify_registered_operation("managed_connect_read_only_exec");
-        assert_eq!(effect, EffectClass::ExternalOrUnclassified);
-        assert_eq!(decide(PermissionMode::Ask, effect), PermissionDecision::Ask);
+    fn unclassified_effects_fail_closed_in_granular_and_never_modes() {
+        let effect = EffectClass::ExternalOrUnclassified;
+        let granular_rules_only = ApprovalPolicy::Granular(GranularApprovalPolicy {
+            rules: true,
+            ..GranularApprovalPolicy::default()
+        });
+        let policy = TaskExecutionPolicy::for_approval(granular_rules_only);
         assert_eq!(
-            decide(PermissionMode::RiskBased, effect),
+            super::decide_with_execution_policy(policy, effect),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::ALL[2]),
+                effect
+            ),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::Never),
+                effect
+            ),
+            PermissionDecision::Deny
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+                effect
+            ),
             PermissionDecision::Ask
         );
     }
@@ -959,10 +1009,7 @@ mod tests {
             ApprovalPolicy::OnRequest.legacy_permission_mode(),
             Some("ask")
         );
-        assert_eq!(
-            ApprovalPolicy::ALL[2].legacy_permission_mode(),
-            Some("risk-based")
-        );
+        assert_eq!(ApprovalPolicy::ALL[2].legacy_permission_mode(), None);
         assert_eq!(ApprovalPolicy::UnlessTrusted.legacy_permission_mode(), None);
         assert_eq!(ApprovalPolicy::Never.legacy_permission_mode(), None);
         assert_eq!(
@@ -1021,7 +1068,7 @@ mod tests {
         );
         assert_eq!(
             classify_registered_operation("offline_read_only_exec"),
-            EffectClass::ExternalOrUnclassified
+            EffectClass::SandboxedOfflineProcess
         );
         assert_eq!(
             super::decide_with_execution_policy(

@@ -246,7 +246,10 @@ fn spawn_full_access_cli(
     goal: &str,
     slave: &fs::File,
 ) -> Child {
-    let mut command = configured_full_access_cli(fixture, goal);
+    spawn_full_access_command(configured_full_access_cli(fixture, goal), slave)
+}
+
+fn spawn_full_access_command(mut command: Command, slave: &fs::File) -> Child {
     command
         .stdin(Stdio::from(
             slave.try_clone().expect("clone PTY slave for stdin"),
@@ -441,6 +444,132 @@ fn declining_full_access_does_not_start_model_or_host_process() {
         )
         .is_none(),
         "declining must not connect to the controlled host listener"
+    );
+}
+
+#[test]
+fn full_access_untrusted_still_requires_process_approval() {
+    let task_fixture = FullAccessCliWorkspaceFixture::new(b"rejentt-full-access-untrusted-canary");
+    let root = &task_fixture.root;
+    let workspace = &task_fixture.workspace;
+    let outside_file = &task_fixture.outside_file;
+    let config_home = &task_fixture.config_home;
+
+    let confirmation_submitted = Arc::new(AtomicBool::new(false));
+    let network_fixture = FullAccessCliNetworkFixture::new(
+        config_home,
+        workspace,
+        Arc::clone(&confirmation_submitted),
+    );
+    let host_access_address = network_fixture.host_access_address;
+
+    let (master, slave) = open_pty();
+    let leader_pid_path = workspace.join("leader.pid");
+    let descendant_pid_path = workspace.join("descendant.pid");
+    let cli_fixture = FullAccessCliFixture {
+        root,
+        workspace,
+        config_home,
+        leader_pid_path: &leader_pid_path,
+        descendant_pid_path: &descendant_pid_path,
+        outside_file,
+        host_access_address,
+    };
+    let mut command = configured_full_access_cli(
+        &cli_fixture,
+        "Check that untrusted approval still gates each Full Access command",
+    );
+    command.args(["--approval-policy", "untrusted"]);
+    let child = spawn_full_access_command(command, &slave);
+    drop(slave);
+    let mut child = CliChildGuard::new(child, leader_pid_path.clone());
+    let output_receiver = start_terminal_reader(&master);
+
+    let mut terminal_output = Vec::new();
+    receive_until(
+        &output_receiver,
+        &mut terminal_output,
+        "Confirm danger-full-access for this task only?",
+        PTY_READ_TIMEOUT,
+    );
+    assert_no_host_process_side_effects(
+        &network_fixture.host_access_listener,
+        &leader_pid_path,
+        &descendant_pid_path,
+        Duration::from_millis(150),
+    );
+
+    let mut terminal = master.try_clone().expect("clone PTY master for input");
+    terminal
+        .write_all(b"yes\n")
+        .expect("confirm task-scoped Full Access");
+    terminal.flush().expect("flush Full Access confirmation");
+    confirmation_submitted.store(true, Ordering::SeqCst);
+    receive_until(
+        &output_receiver,
+        &mut terminal_output,
+        "Type yes to approve this action only:",
+        PTY_READ_TIMEOUT,
+    );
+    let pending = String::from_utf8_lossy(&terminal_output);
+    assert!(
+        pending.contains("Type yes to approve this action only:"),
+        "untrusted policy must ask again for this exact host command: {pending}"
+    );
+    assert!(
+        pending.contains("full_access_process_group_child_fixture"),
+        "the process approval must show the exact command: {pending}"
+    );
+    assert_no_host_process_side_effects(
+        &network_fixture.host_access_listener,
+        &leader_pid_path,
+        &descendant_pid_path,
+        Duration::from_millis(150),
+    );
+
+    terminal
+        .write_all(b"no\n")
+        .expect("decline this Full Access process action");
+    terminal.flush().expect("flush process-action denial");
+    let status = wait_for_exit(
+        &mut child.child,
+        &output_receiver,
+        &mut terminal_output,
+        PTY_READ_TIMEOUT,
+    );
+    drop(terminal);
+    drop(master);
+    terminal_output.extend(output_receiver.into_iter().flatten());
+
+    network_fixture
+        .provider
+        .control
+        .send(ProviderCommand::Stop)
+        .expect("stop provider request monitor");
+    let requests = network_fixture
+        .provider
+        .server
+        .join()
+        .expect("join local provider request monitor");
+    assert!(!status.success(), "a denied command must fail its task");
+    assert_eq!(requests.len(), 1, "only the command proposal is needed");
+    assert!(
+        String::from_utf8_lossy(&requests[0]).contains("exec_command"),
+        "the denied action must be the proposed process command"
+    );
+    assert_eq!(
+        network_fixture
+            .provider
+            .premature_requests
+            .load(Ordering::SeqCst),
+        0,
+        "the provider request must follow trusted task confirmation"
+    );
+    assert_no_host_process_side_effects(
+        &network_fixture.host_access_listener,
+        &leader_pid_path,
+        &descendant_pid_path,
+        Duration::from_millis(150),
     );
 }
 
