@@ -7,6 +7,9 @@ on:
       - '.github/workflows/opentui-no-video-qualification.yml'
       - 'scripts/qualify-opentui-no-video.py'
       - 'scripts/tests/test_qualify_opentui_no_video.py'
+      - 'scripts/tests/test_stage_native_candidate.py'
+      - 'scripts/stage_native_candidate.py'
+      - 'scripts/opentui-rust-candidate/**'
 
 permissions:
   contents: read
@@ -24,7 +27,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-15' && 20 || 30 }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -33,7 +36,23 @@ jobs:
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
-      - name: Test the qualification helper
-        run: python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
-      - name: Build the pinned native library and exercise video-unavailable behavior
-        run: python -u scripts/qualify-opentui-no-video.py
+      - name: Install the Product MSRV
+        run: rustup toolchain install 1.89.0 --profile minimal
+      - name: Test the qualification helpers
+        shell: bash
+        run: |
+          set -e
+          python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
+          python -m unittest discover -s scripts/tests -p test_stage_native_candidate.py
+      - name: Add Windows LLVM inspection tools
+        if: runner.os == 'Windows'
+        run: |
+          $llvm = Join-Path $env:ProgramFiles 'LLVM/bin'
+          foreach ($tool in @('llvm-nm.exe', 'llvm-objdump.exe')) {
+            if (-not (Test-Path (Join-Path $llvm $tool))) { throw "Missing LLVM host tool: $tool" }
+          }
+          $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Build, statically link and exercise the no-video Rust candidate
+        env:
+          REJENTT_QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha }}
+        run: python -u scripts/qualify-opentui-no-video.py --rust

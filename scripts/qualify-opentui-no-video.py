@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Produce native no-video evidence only; never install, distribute or approve a digest."""
+"""Qualify pinned no-video native and Rust builds; never distribute a digest or binary."""
+import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
 import re
+import shutil
+import sys
 import subprocess
 import tarfile
 import tempfile
 import zipfile
+
 
 SOURCE = "56d37916b2f37f72271c2b557e18b9221ef5dabd"
 SOURCE_SHA256 = "6adee6f3303ed61a967eef9e1774d6227c91fcbe9fe994c85f0236d4b5e16162"
@@ -52,9 +56,11 @@ int main(void) {
 """
 
 
-def run(args, *, cwd=None, capture=False):
+def run(args, *, cwd=None, capture=False, env=None, label=None):
+    if label:
+        print(f"Inspecting {label}", flush=True)
     return subprocess.run(
-        [str(a) for a in args], cwd=cwd, check=True, text=True,
+        [str(a) for a in args], cwd=cwd, check=True, text=True, env=env,
         stdout=subprocess.PIPE if capture else None,
         timeout=780,
     ).stdout
@@ -107,7 +113,133 @@ def prepare_shell(host):
     return git_bash
 
 
+RUST_TARGETS = {
+    "Linux": "x86_64-unknown-linux-gnu",
+    "Darwin": "aarch64-apple-darwin",
+    "Windows": "x86_64-pc-windows-msvc",
+}
+FFMPEG_SYMBOL = re.compile(r"\b_?(?:avcodec_|avformat_|av_frame_|av_packet_|avfilter_|sws_|swr_)\w+")
+FFMPEG_LIBRARY = re.compile(r"\b(?:lib)?(?:avcodec|avformat|avutil|avfilter|avdevice|swscale|swresample)(?:[-.0-9]|\b)", re.I)
+
+
+def check_linkage(path, host, *, symbols=False):
+    if symbols:
+        command = ["llvm-objdump", "--syms", path] if host == "Windows" else ["nm", path]
+        if FFMPEG_SYMBOL.search(run(command, capture=True, label="symbol inventory")):
+            raise ValueError(f"unexpected FFmpeg symbol in {path.name}")
+    if host == "Windows":
+        command = ["llvm-objdump", "-p", path]
+    elif host == "Darwin":
+        command = ["otool", "-L", path]
+    else:
+        command = ["readelf", "-d", path]
+    report = run(command, capture=True, label="dynamic dependency inventory")
+    if FFMPEG_LIBRARY.search(report) or re.search(r"\b(?:lib)?opentui[.-](?:so|dylib|dll)", report, re.I):
+        raise ValueError(f"unexpected dynamically linked library in {path.name}")
+    print(report.strip())
+
+
+def prepare_rust_checkout(root, work, upstream):
+    # Build a disposable copy. Normal Verify/Audit inputs remain unchanged.
+    candidate = work / "rust-checkout"
+    candidate.mkdir()
+    snapshot = work / "product-source.tar"
+    revision = run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture=True).strip()
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("expected a full Product revision")
+    expected = os.environ.get("REJENTT_QUALIFICATION_SHA", revision)
+    if expected != revision:
+        raise ValueError("Product checkout does not match the qualification revision")
+    print(f"Qualifying Product revision {revision}", flush=True)
+    run(["git", "archive", "--format=tar", "-o", snapshot, revision], cwd=root)
+    with tarfile.open(snapshot) as source:
+        source.extractall(candidate, filter="data")
+    templates = root / "scripts" / "opentui-rust-candidate"
+    vendor = candidate / "vendor" / "opentui-no-video-0.9.19"
+    shutil.copytree(templates / "vendor", vendor)
+    for name in ("opentui", "opentui-sys"):
+        original = upstream / "packages" / "rust" / "crates" / name
+        copied = vendor / "crates" / name
+        shutil.copytree(original / "src", copied / "src")
+        shutil.copyfile(original / "LICENSE", copied / "LICENSE")
+    shell = candidate / "examples" / "opentui-shell"
+    manifest = shell / "Cargo.toml"
+    old = 'opentui = "=0.9.18"'
+    new = ('opentui = { package = "rejentt-opentui-no-video", '
+           'path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }')
+    contents = manifest.read_text(encoding="utf-8")
+    if contents.count(old) != 1:
+        raise ValueError("baseline OpenTUI dependency changed; regenerate the qualification overlay")
+    manifest.write_text(contents.replace(old, new), encoding="utf-8", newline="\n")
+    shutil.copyfile(templates / "Cargo.lock", shell / "Cargo.lock")
+    return candidate
+
+
+def qualify_rust(root, work, upstream, output, archive_sha, host):
+    root = prepare_rust_checkout(root, work, upstream)
+    from stage_native_candidate import stage_qualified_outputs
+    target = RUST_TARGETS[host]
+    stage, run_manifest = stage_qualified_outputs(output, work, target, verified_archive_sha=archive_sha)
+    vendor = root / "vendor" / "opentui-no-video-0.9.19" / "crates"
+    for name in ("opentui", "opentui-sys"):
+        original = upstream / "packages" / "rust" / "crates" / name
+        source_files = {p.relative_to(original) for p in (original / "src").rglob("*") if p.is_file()}
+        copied = vendor / name
+        if {p.relative_to(copied) for p in (copied / "src").rglob("*") if p.is_file()} != source_files:
+            raise ValueError(f"{name}: vendored source inventory differs from upstream")
+        for rel in source_files | {Path("LICENSE")}:
+            verify(copied / rel, digest(original / rel))
+    # The manifest is bound to this run's source-built archive and must not exist
+    # before qualification. Do not reuse it or use an externally supplied archive.
+    pin = vendor / "opentui-sys" / "approved-artifacts.tsv"
+    manifest = root / "examples" / "opentui-shell" / "Cargo.toml"
+    target_dir = work / "cargo-target"
+    env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
+               REJENTT_OPENTUI_NO_VIDEO_DIR=str(stage), CARGO_BUILD_JOBS="4")
+    cargo = ["cargo", "+1.89.0"]
+    args = ["--locked", "--target", target]
+    renderer = [*args, "--manifest-path", manifest, "--features", "runtime-host"]
+    with pin.open("xb") as f:
+        f.write(run_manifest.read_bytes())
+    try:
+        run([*cargo, "test", *renderer], cwd=root, env=env)
+        run([*cargo, "build", *renderer], cwd=root, env=env)
+        run([*cargo, "build", *args, "--no-default-features", "--features",
+             "opentui-launcher", "--bin", "rejentt", "--bin", "rejentt-sandbox-runner"], cwd=root, env=env)
+        built = target_dir / target / "debug"
+        pair = work / "paired"
+        pair.mkdir()
+        ext = ".exe" if host == "Windows" else ""
+        cli, tui = pair / f"rejentt{ext}", pair / f"rejentt-tui{ext}"
+        shutil.copy2(built / f"rejentt{ext}", cli)
+        shutil.copy2(built / f"rejentt-opentui-shell{ext}", tui)
+        if host != "Windows":
+            run(["strip", "-S" if host == "Darwin" else "--strip-debug", tui])
+            if host == "Darwin":
+                run(["codesign", "--force", "--sign", "-", tui])
+                run(["codesign", "--verify", tui])
+        check_linkage(tui, host, symbols=host != "Windows")
+        print(json.dumps({"target": target, "cli_bytes": cli.stat().st_size, "tui_bytes": tui.stat().st_size,
+                          "scope": "stripped debug when supported; private binary pair, not a release bundle"}))
+        run([cli, "--help"], cwd=pair)
+        run([tui, "--help"], cwd=pair)
+        if host == "Windows":
+            run([*cargo, "build", *renderer, "--example", "tui_windows_key_probe"], cwd=root, env=env)
+            run([sys.executable, "-u", root / "scripts/smoke-tui-conpty.py", tui,
+                 "--opentui-preview", "--keyboard-probe",
+                 built / "examples/tui_windows_key_probe.exe"], cwd=pair)
+        else:
+            run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair)
+            env["REJENTT_TEST_PAIRED_CLI"] = str(cli)
+            run([*cargo, "test", *renderer, "--test", "checkpoint", "--", "--ignored"], cwd=root, env=env)
+    finally:
+        pin.unlink()
+
+
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rust", action="store_true", help="also build and test the Rust companion in this job")
+    options = parser.parse_args()
     host = platform.system()
     arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
     zig_host, target, archive_name, zig_sha = TARGETS[host, arch]
@@ -160,8 +292,13 @@ def main():
         archive = output / archive_name
         header = output / "opentui.h"
         verify(header, HEADER)
+        archive_sha = digest(archive)
         archiver = [zig, "ar"] if host == "Windows" else ["ar"]
         check_members(run([*archiver, "t", archive], capture=True))
+        if options.rust:
+            symbols = ["llvm-nm"] if host == "Windows" else ["nm"]
+            if FFMPEG_SYMBOL.search(run([*symbols, archive], capture=True, label="native archive symbols")):
+                raise ValueError("unexpected FFmpeg symbol in the static archive")
         probe_c = work / "video-unavailable.c"
         probe_c.write_text(PROBE, encoding="utf-8")
         probe = work / ("video-unavailable.exe" if host == "Windows" else "video-unavailable")
@@ -177,12 +314,16 @@ def main():
         run([*compiler, "-I", native / "src", probe_c, archive, *system_libs, "-o", probe])
         if run([probe], capture=True).strip() != "video decoding is unavailable on this target":
             raise ValueError("no-video probe did not return the expected diagnostic")
+        verify(archive, archive_sha)
         print(json.dumps({
             "kind": "native-no-video-candidate", "source": SOURCE, "zig": ZIG_VERSION,
             "target": target, "archive_sha256": digest(archive), "header_sha256": digest(header),
             "archive_bytes": archive.stat().st_size, "video_unavailable_probe": "pass",
             "scope": "native probe only; no Rust, PTY, package, or distribution acceptance",
         }, sort_keys=True))
+        if options.rust:
+            qualify_rust(Path(__file__).resolve().parents[1], work, upstream, output, archive_sha, host)
+
 
 
 if __name__ == "__main__":
