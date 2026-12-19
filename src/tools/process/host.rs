@@ -1934,6 +1934,7 @@ mod tests {
     #[test]
     fn cancelled_sandbox_exec_uses_its_own_result_contract() {
         use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
         use crate::tools::process::discard_process_output;
         use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
         use std::fs;
