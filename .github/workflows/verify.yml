@@ -184,6 +184,24 @@ jobs:
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked
+      - name: Verify native Bubblewrap filesystem boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: >-
+          cargo test --locked --lib
+          tools::process::host::tests::real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata
+          -- --ignored --exact --show-output
+      - name: Verify native Bubblewrap network boundaries
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: >-
+          cargo test --locked --lib
+          tools::process::host::tests::real_sandboxed_exec_enforces_restricted_network
+          -- --ignored --exact --show-output
       - name: Test Rust documentation examples
         if: runner.os != 'Windows'
         run: cargo test --doc --locked
