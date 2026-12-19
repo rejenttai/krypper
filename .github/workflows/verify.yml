@@ -82,7 +82,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             target
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock') }}
+            examples/opentui-shell/target
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-verify-stable-${{ hashFiles('Cargo.toml', 'Cargo.lock', 'examples/opentui-shell/Cargo.toml', 'examples/opentui-shell/Cargo.lock') }}
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
       - name: Check Rust targets
@@ -138,6 +139,28 @@ jobs:
         env:
           REJENTT_TEST_HEADLESS_CLI: ${{ runner.os == 'Linux' && format('{0}/rejentt-headless', runner.temp) || '' }}
         run: cargo test --features tui --bin rejentt-tui --test tui_checkpoint --locked -- --show-output
+      - name: Test the shared runtime in the isolated OpenTUI frontend
+        if: runner.os == 'Linux'
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64.zip"
+          native="$RUNNER_TEMP/opentui-native-v0.9.18-linux-x64"
+          curl --fail --location --retry 3 --silent --show-error \
+            https://github.com/anomalyco/opentui/releases/download/v0.9.18/opentui-native-v0.9.18-linux-x64.zip \
+            --output "$archive"
+          printf '%s  %s\n' \
+            'ccebd8979fd7c8eb1c24f106eb95265f2dfbab39e60dbcd4276f136d82c81e83' \
+            "$archive" | sha256sum --check --status
+          mkdir -p "$native"
+          unzip -q "$archive" -d "$native"
+          OPENTUI_LIB_DIR="$native" cargo test \
+            --manifest-path examples/opentui-shell/Cargo.toml \
+            --locked --features runtime-host
+          OPENTUI_LIB_DIR="$native" cargo clippy \
+            --manifest-path examples/opentui-shell/Cargo.toml \
+            --locked --all-targets --features runtime-host -- -D warnings
       - name: Exercise the isolated model composer in a native Linux PTY
         if: runner.os == 'Linux'
         timeout-minutes: 2

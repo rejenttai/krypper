@@ -976,9 +976,9 @@ impl Chat {
                     .prepare_turn(&workspace, &route, &goal, access)
                 else {
                     chat.notice(
-                    app,
-                    "Select Danger Full Access in Sandbox for this session · draft retained",
-                );
+                        app,
+                        "Select Danger Full Access in Sandbox for this session · draft retained",
+                    );
                     return false;
                 };
                 Some(proof)
@@ -994,7 +994,7 @@ impl Chat {
         let worker = thread::Builder::new()
             .name("opentui-host".into())
             .spawn(move || {
-                let approve: &mut rejentt::cli::TuiBuildApproval<'_> =
+                let approve: &mut rejentt::cli::TuiActionApproval<'_> =
                     &mut |task_id, turn_id, action| {
                         let Some(preview) = workspace_approval_preview(action) else {
                             return Ok(false);
@@ -1340,7 +1340,7 @@ impl Chat {
         let rejected_before_start = joined
             && result.is_some()
             && !delivery_incomplete
-            && !reported_turn.is_some_and(|turn| turn.final_message.is_some())
+            && reported_turn.is_none_or(|turn| turn.final_message.is_none())
             && projection.task.is_none()
             && !was_bound;
         let mut label = "Task result unavailable";
@@ -1532,9 +1532,7 @@ fn terminal_outcome(
     if let Some((_, outcome)) = &projection.terminal {
         return Some(*outcome);
     }
-    if result.event_delivery_error.is_none() {
-        return None;
-    }
+    result.event_delivery_error.as_ref()?;
     match result.exit_code {
         0 if result.final_message.is_some() => Some(TaskInvocationOutcome::Succeeded),
         130 => Some(TaskInvocationOutcome::Cancelled),

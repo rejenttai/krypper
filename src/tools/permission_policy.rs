@@ -116,6 +116,25 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Preserve the old status field only where the previous setting has an
+    /// exact migration alias. New policies return `None` instead of being
+    /// misrepresented by a legacy approval preset.
+    pub(crate) const fn legacy_permission_mode(self) -> Option<&'static str> {
+        match self {
+            Self::OnRequest => Some("ask"),
+            Self::Granular(settings)
+                if settings.sandbox_approval
+                    && settings.rules
+                    && settings.skill_approval
+                    && settings.request_permissions
+                    && settings.mcp_elicitations =>
+            {
+                Some("risk-based")
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "untrusted" => Ok(Self::UnlessTrusted),
@@ -931,6 +950,28 @@ mod tests {
         assert_eq!(
             PermissionMode::parse("risk-based"),
             Ok(PermissionMode::RiskBased)
+        );
+    }
+
+    #[test]
+    fn legacy_status_alias_is_emitted_only_for_exact_policy_mappings() {
+        assert_eq!(
+            ApprovalPolicy::OnRequest.legacy_permission_mode(),
+            Some("ask")
+        );
+        assert_eq!(
+            ApprovalPolicy::ALL[2].legacy_permission_mode(),
+            Some("risk-based")
+        );
+        assert_eq!(ApprovalPolicy::UnlessTrusted.legacy_permission_mode(), None);
+        assert_eq!(ApprovalPolicy::Never.legacy_permission_mode(), None);
+        assert_eq!(
+            ApprovalPolicy::Granular(GranularApprovalPolicy {
+                rules: true,
+                ..GranularApprovalPolicy::default()
+            })
+            .legacy_permission_mode(),
+            None
         );
     }
 

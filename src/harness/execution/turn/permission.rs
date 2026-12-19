@@ -98,7 +98,7 @@ impl<'a> ActionPermissionGate<'a> {
 
     /// Build the CLI gate around a captured host policy. It forks that immutable template into a
     /// new one-shot grant only after each process action passes this gate.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub(crate) fn with_offline_policy(
         mode: PermissionMode,
         offline_policy: &'a crate::OfflineCargoPolicy,

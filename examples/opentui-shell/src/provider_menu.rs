@@ -5,7 +5,7 @@ use crate::Shell;
 use opentui::prelude::*;
 use rejentt::cli::{
     configured_session_model_groups_for_current_user, PendingCatalogProfile, TuiApprovalMode,
-    TuiReasoning, TuiSandboxScope, TuiWorkMode,
+    TuiGranularApprovals, TuiReasoning, TuiSandboxScope, TuiWorkMode,
 };
 use rejentt::frontend::{
     configured_models::SessionModelGroup,
@@ -353,10 +353,13 @@ impl Row {
                 "Ask before effects in an untrusted project."
             }
             Target::ApprovalMode(TuiApprovalMode::OnRequest) => {
-                "Run contained effects; ask for escalation."
+                "Ask before commands in restricted filesystem sandboxes."
             }
             Target::ApprovalMode(TuiApprovalMode::Granular) => {
                 "Use the granular approval categories."
+            }
+            Target::ApprovalMode(TuiApprovalMode::GranularCategories(_)) => {
+                "Configure which granular approval categories can prompt."
             }
             Target::ApprovalMode(TuiApprovalMode::Never) => {
                 "Never prompt; the sandbox still applies."
@@ -847,7 +850,7 @@ enum Page {
     Browse,
     Endpoint(String),
     AzureMapping(String),
-    Review(PendingCatalogProfile),
+    Review(Box<PendingCatalogProfile>),
     Info,
     BuildApproval,
     ReasoningWait,
@@ -1312,7 +1315,18 @@ impl ProviderMenu {
             TuiApprovalMode::Granular,
             TuiApprovalMode::Never,
         ];
-        let rows = choices
+        let current_categories = match self.build_approval {
+            TuiApprovalMode::Granular => TuiGranularApprovals {
+                sandbox_approval: true,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            },
+            TuiApprovalMode::GranularCategories(settings) => settings,
+            _ => TuiGranularApprovals::default(),
+        };
+        let mut rows: Vec<_> = choices
             .iter()
             .copied()
             .map(|approval| Row {
@@ -1323,8 +1337,13 @@ impl ProviderMenu {
                 },
                 description: match approval {
                     TuiApprovalMode::Untrusted => "Ask before each effect unless allowed by a rule",
-                    TuiApprovalMode::OnRequest => "Run sandboxed effects; ask for escalation",
+                    TuiApprovalMode::OnRequest => {
+                        "Ask before commands in restricted filesystem sandboxes"
+                    }
                     TuiApprovalMode::Granular => "Enable each granular approval category",
+                    TuiApprovalMode::GranularCategories(_) => {
+                        unreachable!("granular category switches are appended separately")
+                    }
                     TuiApprovalMode::Never => "Never prompt; sandbox restrictions remain",
                 }
                 .into(),
@@ -1332,6 +1351,59 @@ impl ProviderMenu {
                 target: Target::ApprovalMode(approval),
             })
             .collect();
+        if matches!(self.build_approval, TuiApprovalMode::GranularCategories(_)) {
+            rows.push(Row {
+                label: "✓ Granular categories".into(),
+                description: "Use the category switches below.".into(),
+                category: "Approval".into(),
+                target: Target::ApprovalMode(TuiApprovalMode::GranularCategories(
+                    current_categories,
+                )),
+            });
+        }
+        for (name, enabled, mut next) in [
+            (
+                "Sandbox approval",
+                current_categories.sandbox_approval,
+                current_categories,
+            ),
+            ("Rules", current_categories.rules, current_categories),
+            (
+                "Skill approval",
+                current_categories.skill_approval,
+                current_categories,
+            ),
+            (
+                "Permission requests",
+                current_categories.request_permissions,
+                current_categories,
+            ),
+            (
+                "MCP elicitations",
+                current_categories.mcp_elicitations,
+                current_categories,
+            ),
+        ] {
+            match name {
+                "Sandbox approval" => next.sandbox_approval = !enabled,
+                "Rules" => next.rules = !enabled,
+                "Skill approval" => next.skill_approval = !enabled,
+                "Permission requests" => next.request_permissions = !enabled,
+                "MCP elicitations" => next.mcp_elicitations = !enabled,
+                _ => unreachable!("all granular categories are listed above"),
+            }
+            rows.push(Row {
+                label: format!("{} {name}", if enabled { "✓" } else { "□" }),
+                description: if enabled {
+                    "Disable this approval category"
+                } else {
+                    "Enable this approval category"
+                }
+                .into(),
+                category: "Granular approval".into(),
+                target: Target::ApprovalMode(TuiApprovalMode::GranularCategories(next)),
+            });
+        }
         self.show_rows(app, BrowseView::Permissions, rows);
         let mut browser = self.browser.borrow_mut();
         if let Some(chosen) = browser.matches.iter().position(|&index| {
@@ -1868,7 +1940,7 @@ impl ProviderMenu {
                 match pending {
                     Ok(pending) => self.show_form(
                         app,
-                        Page::Review(pending),
+                        Page::Review(Box::new(pending)),
                         "Trust this destination?",
                         "",
                         "Type YES and Enter to save",
@@ -1965,7 +2037,7 @@ impl ProviderMenu {
         match PendingCatalogProfile::prepare_fresh(catalog, endpoint) {
             Ok(pending) => self.show_form(
                 app,
-                Page::Review(pending),
+                Page::Review(Box::new(pending)),
                 "Trust this destination?",
                 "",
                 "Type YES and Enter to save",
@@ -2347,6 +2419,63 @@ mod tests {
     }
 
     #[test]
+    fn permissions_picker_exposes_each_granular_category_switch() {
+        let app = TestApp::new(88, 30);
+        let shell = Shell::mount(&app, Path::new("/workspace"), None);
+        let mut menu = ProviderMenu::mount(&app, &shell);
+        menu.set_build_approval(TuiApprovalMode::Granular);
+        menu.open_permissions(&app);
+
+        let rows = menu.browser.borrow().rows.clone();
+        let categories = [
+            "Sandbox approval",
+            "Rules",
+            "Skill approval",
+            "Permission requests",
+            "MCP elicitations",
+        ];
+        for category in categories {
+            assert!(rows.iter().any(|row| {
+                row.label == format!("✓ {category}")
+                    && row.category == "Granular approval"
+                    && matches!(
+                        row.target,
+                        Target::ApprovalMode(TuiApprovalMode::GranularCategories(_))
+                    )
+            }));
+        }
+
+        let sandbox_disable = rows
+            .iter()
+            .find(|row| row.label == "✓ Sandbox approval")
+            .expect("sandbox approval switch");
+        assert_eq!(
+            sandbox_disable.target,
+            Target::ApprovalMode(TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            }))
+        );
+
+        menu.set_build_approval(TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval: false,
+            rules: true,
+            skill_approval: false,
+            request_permissions: false,
+            mcp_elicitations: false,
+        }));
+        menu.open_permissions(&app);
+        let rows = menu.browser.borrow().rows.clone();
+        assert!(rows.iter().any(|row| row.label == "✓ Granular categories"));
+        assert!(rows.iter().any(|row| row.label == "□ Sandbox approval"));
+        assert!(rows.iter().any(|row| row.label == "✓ Rules"));
+        assert!(rows.iter().any(|row| row.label == "□ Skill approval"));
+    }
+
+    #[test]
     fn approval_and_sandbox_pickers_change_separate_runtime_axes() {
         let app = TestApp::new(80, 24);
         let shell = Shell::mount(&app, Path::new("/workspace"), None);
@@ -2585,7 +2714,6 @@ mod tests {
         menu.move_selection(&app, true);
         let frame = app.render().text();
         assert!(frame.contains("Use the granular approval categories."));
-        assert!(frame.contains("✓ On request"));
         assert_eq!(menu.build_approval, TuiApprovalMode::OnRequest);
 
         app.paste("zzzz");

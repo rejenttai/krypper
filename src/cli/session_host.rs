@@ -546,9 +546,16 @@ impl Default for TuiWorkModeState {
     }
 }
 
-/// Decision for one exact registered workspace mutation. Errors deny the
-/// action and surface an unavailable frontend. No process requests are routed.
-pub type TuiBuildApproval<'a> = crate::harness::execution::PermissionPrompt<'a>;
+/// Decision for one exact task action requiring approval under the immutable
+/// runtime policy. This includes process execution requests; a frontend must
+/// present the full bounded command and its working directory before returning
+/// approval. Errors and unavailable prompts deny the action. The Runtime owns
+/// policy evaluation and the one-shot grant.
+pub type TuiActionApproval<'a> = crate::harness::execution::PermissionPrompt<'a>;
+
+/// Compatibility alias for the action approval callback. Despite its legacy
+/// name, the callback can receive process execution requests as well as edits.
+pub type TuiBuildApproval<'a> = TuiActionApproval<'a>;
 
 pub fn run_tui_work_mode_message_events(
     workspace: &LocalReadWorkspace,
@@ -556,7 +563,7 @@ pub fn run_tui_work_mode_message_events(
     goal: &str,
     mode: TuiWorkMode,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_internal(
@@ -586,7 +593,7 @@ pub fn run_tui_work_mode_message_events_with_reasoning(
     mode: TuiWorkMode,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events(
@@ -794,7 +801,7 @@ pub fn run_tui_access_message_events(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
     run_tui_access_message_events_with_full_access(
@@ -819,7 +826,7 @@ pub fn run_tui_access_message_events_with_full_access(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     confirmation: Option<TuiFullAccessConfirmation>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
@@ -848,7 +855,7 @@ pub fn run_tui_access_streaming_message_events(
     access: TuiTurnAccess,
     reasoning: super::TuiReasoningTurn,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     confirmation: Option<TuiFullAccessConfirmation>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
 ) -> io::Result<TuiMessageTurn> {
@@ -874,7 +881,7 @@ fn run_tui_access_message_events_internal(
     access: TuiTurnAccess,
     reasoning: Option<bool>,
     cancellation: &LocalReadCancellation,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
     confirmation: Option<TuiFullAccessConfirmation>,
     deliver: &mut dyn FnMut(crate::streaming::StreamEnvelope) -> io::Result<()>,
     delivery: SessionDelivery,
@@ -1200,7 +1207,7 @@ fn run_session_message_turn_with_mode(
     reasoning: Option<bool>,
     approval_mode: TuiApprovalMode,
     sandbox_scope: TuiSandboxScope,
-    approval: Option<&mut TuiBuildApproval<'_>>,
+    approval: Option<&mut TuiActionApproval<'_>>,
 ) -> io::Result<MessageTurn> {
     #[cfg(not(feature = "tui"))]
     let _ = reasoning;

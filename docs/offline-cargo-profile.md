@@ -35,8 +35,9 @@ Without a filter it runs exactly `cargo test --offline --locked --all-targets`.
 Requests cannot supply an executable, other arguments, cwd, environment,
 sandbox options, or higher limits. The CLI exposes this operation only after
 the user selects `--sandbox-profile offline` and configures private per-user
-toolchain and registry roots. Ask prompts for each exact filter; Risk-based
-continues to permit only the fixed profile when those trusted roots are ready.
+toolchain and registry roots. `on-request` and `untrusted` prompt for each
+exact filter; granular approval requires its `sandbox_approval` category, and
+`never` suppresses the prompt while retaining the fixed sandbox and grants.
 
 The host profile carries a version 2 validated requirements contract. It records
 the fixed Cargo executable and argv prefix, workspace-relative cwd, read-only
@@ -158,7 +159,8 @@ the hard limit allows one extra second for supervisor cleanup when the inherited
 host limit permits it. Stricter inherited CPU limits remain in force.
 
 The permission gate asks the trusted host for approval for each exact
-direct-argv action in both Ask and Risk-based modes. For the loopback profile,
+direct-argv action under `on-request` and `untrusted`; granular approval asks
+only when `sandbox_approval` is enabled. For the loopback profile,
 the prompt names the IPv4/IPv6 loopback-only scope and states that external
 network access is unavailable and host loopback is isolated. Only after a
 positive host answer does it ask TaskSession to derive a one-shot exact-intent
@@ -188,7 +190,8 @@ workspace rooted at the user's home
 directory is rejected when it contains that settings file. `rejentt setup
 --status` reports profile configuration and describes the settings-directory
 and workspace checks. The CLI asks on the controlling terminal
-for each exact direct-argv intent in Ask and Risk-based modes, then
+for each exact direct-argv intent under `on-request` and `untrusted`, or when
+the granular `sandbox_approval` category is enabled, then
 installs a fresh one-shot TaskSession grant. Missing TTY, decline, invalid
 settings or unsupported Linux controls fail closed. Checkpoint resume needs the
 explicit profile flag again and starts with no restored grants. `danger-full-access`

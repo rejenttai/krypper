@@ -192,6 +192,7 @@ fn show_status_with_readiness(
                 item
             }).collect::<Vec<_>>(),
             "approval_policy": approval_policy.setting_value(),
+            "permission_mode": approval_policy.legacy_permission_mode(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
                 "available": cfg!(target_os = "linux"),
