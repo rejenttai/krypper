@@ -416,14 +416,17 @@ struct NestedProcessGroup {
 impl NestedProcessGroup {
     const STATUS_PENDING: i32 = 0;
     const STATUS_NO_CHILD: i32 = -1;
+    #[cfg(target_os = "linux")]
     const STATUS_UNKNOWN: i32 = -2;
 
+    #[cfg(target_os = "linux")]
     fn new() -> Self {
         Self {
             host_pid: Arc::new(AtomicI32::new(Self::STATUS_PENDING)),
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn publish_host_pid(&self, host_pid: i32) -> bool {
         if host_pid <= 0 {
             return false;
@@ -439,6 +442,7 @@ impl NestedProcessGroup {
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn finish_status(&self, complete: bool) {
         let terminal = if complete {
             Self::STATUS_NO_CHILD
