@@ -130,8 +130,11 @@ pub(crate) fn action_from_call(
             Ok(WorkspaceAction::OfflineReadOnlyExec { request })
         }
         "exec_command" => {
-            let arguments =
-                checked_arguments(arguments, &["cmd", "shell", "login", "workdir"], &["cmd"])?;
+            let arguments = checked_arguments(
+                arguments,
+                &["cmd", "shell", "login", "workdir", "timeout_ms"],
+                &["cmd"],
+            )?;
             let shell = arguments
                 .get("shell")
                 .map(|_| string_argument(arguments, "shell").map(str::to_owned))
@@ -148,13 +151,29 @@ pub(crate) fn action_from_call(
                 .get("workdir")
                 .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
                 .transpose()?;
+            let timeout_ms = arguments
+                .get("timeout_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|timeout_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*timeout_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "timeout_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?;
             let request = crate::tools::process::HostProcessRequest::new_shell(
                 string_argument(arguments, "cmd")?.to_owned(),
                 workdir,
                 shell,
                 login,
             )
-            .map_err(ModelError::InvalidArguments)?;
+            .map_err(ModelError::InvalidArguments)?
+            .with_timeout_ms(timeout_ms);
             Ok(WorkspaceAction::ExecCommand { request })
         }
         "read_file" => {

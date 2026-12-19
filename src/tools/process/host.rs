@@ -54,6 +54,7 @@ const CLEANUP_WAIT: Duration = Duration::from_millis(500);
 pub struct HostProcessRequest {
     invocation: HostProcessInvocation,
     working_directory: Option<PathBuf>,
+    timeout_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -109,6 +110,7 @@ impl HostProcessRequest {
                 arguments,
             },
             working_directory: Some(PathBuf::from(working_directory)),
+            timeout_ms: None,
         })
     }
 
@@ -141,7 +143,26 @@ impl HostProcessRequest {
                 login,
             },
             working_directory: working_directory.map(PathBuf::from),
+            timeout_ms: None,
         })
+    }
+
+    /// Select a Codex-compatible per-command wall timeout. `None` leaves the caller's
+    /// execution-lifetime default in force.
+    pub(crate) fn with_timeout_ms(mut self, timeout_ms: Option<u64>) -> Self {
+        self.timeout_ms = timeout_ms;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn timeout_ms(&self) -> Option<u64> {
+        self.timeout_ms
+    }
+
+    fn wall_limit(&self, default: Duration) -> Duration {
+        self.timeout_ms
+            .map(Duration::from_millis)
+            .unwrap_or(default)
     }
 
     /// Return the complete command intent for a local approval surface.
@@ -406,7 +427,7 @@ pub(crate) fn run_observed(
         request,
         cancelled,
         spawn_gate,
-        HOST_EXEC_WALL_LIMIT,
+        request.wall_limit(HOST_EXEC_WALL_LIMIT),
         HOST_EXEC_OUTPUT_LIMIT,
         observer,
     )
@@ -559,7 +580,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: HOST_EXEC_WALL_LIMIT,
+        wall_limit: request.wall_limit(HOST_EXEC_WALL_LIMIT),
         output_limit: HOST_EXEC_OUTPUT_LIMIT,
         observer,
         started,
@@ -878,7 +899,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         command,
         cancelled,
         spawn_gate,
-        wall_limit: HOST_EXEC_WALL_LIMIT,
+        wall_limit: request.wall_limit(HOST_EXEC_WALL_LIMIT),
         output_limit: HOST_EXEC_OUTPUT_LIMIT,
         observer,
         started,
@@ -2034,6 +2055,34 @@ mod tests {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn exec_command_timeout_ms_terminates_the_spawned_process_group() {
+        use super::{run, HostProcessRequest};
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let request = HostProcessRequest::new_shell(
+            "sleep 30".into(),
+            Some(std::env::temp_dir().display().to_string()),
+            Some("/bin/sh".into()),
+            Some(false),
+        )
+        .expect("valid timeout request")
+        .with_timeout_ms(Some(50));
+        let started = std::time::Instant::now();
+        let result = run(
+            &request,
+            Arc::new(AtomicBool::new(false)),
+            unrestricted_test_gate(),
+        );
+
+        assert_eq!(result.outcome, ProcessOutcome::TimedOut, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
     #[cfg(target_os = "macos")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
@@ -2198,6 +2247,33 @@ mod tests {
         assert_eq!(
             fs::read_to_string(&outside_canary).unwrap(),
             "outside remains private"
+        );
+
+        let timeout_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 30".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(50));
+        let timed_out = run_sandboxed_exec_command_observed(
+            &timeout_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(
+            timed_out.sandbox_evidence.as_ref().is_some_and(|evidence| {
+                evidence.backend() == Some(rejentt_sandbox::SandboxBackend::Seatbelt)
+                    && evidence.controls().iter().all(|record| {
+                        record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied
+                    })
+            }),
+            "{timed_out:?}"
         );
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2647,6 +2723,25 @@ mod tests {
         );
         assert_eq!(hardlink_creation.outcome, ProcessOutcome::Exited(0));
         assert!(!workspace_path.join("new-hardlink.txt").exists());
+
+        let timeout_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "sleep 30".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap()
+        .with_timeout_ms(Some(50));
+        let timed_out = run_sandboxed_exec_command_observed(
+            &timeout_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(timed_out.outcome, ProcessOutcome::TimedOut, "{timed_out:?}");
+        assert!(timed_out.cleanup_confirmed, "{timed_out:?}");
+        assert!(timed_out.sandbox_evidence.is_some(), "{timed_out:?}");
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         listener.set_nonblocking(true).unwrap();

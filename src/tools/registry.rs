@@ -107,6 +107,7 @@ enum ArgumentSchema {
         max_item_length: usize,
     },
     PositiveInteger,
+    NonNegativeInteger,
     BoundedPositiveInteger {
         maximum: usize,
     },
@@ -142,6 +143,7 @@ impl ArgumentSchema {
                 })
             }
             Self::PositiveInteger => json!({"type":"integer","minimum":1}),
+            Self::NonNegativeInteger => json!({"type":"integer","minimum":0}),
             Self::BoundedPositiveInteger { maximum } => {
                 json!({"type":"integer","minimum":1,"maximum":maximum})
             }
@@ -285,6 +287,14 @@ const fn positive_integer(name: &'static str) -> ArgumentDefinition {
         name,
         schema: ArgumentSchema::PositiveInteger,
         required: true,
+    }
+}
+
+const fn optional_nonnegative_integer(name: &'static str) -> ArgumentDefinition {
+    ArgumentDefinition {
+        name,
+        schema: ArgumentSchema::NonNegativeInteger,
+        required: false,
     }
 }
 
@@ -442,7 +452,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
     },
     OperationDefinition {
         operation: WorkspaceOperation::ExecCommand,
-        description: "Run one shell command using the selected or default user shell. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
+        description: "Run one shell command using the selected or default user shell. An optional timeout_ms sets its wall timeout; otherwise the current runner uses a 300-second default. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
         effect_class: EffectClass::ExecCommand,
         authorization_prerequisite: AuthorizationPrerequisite::TaskScoped,
         arguments: &[
@@ -450,6 +460,7 @@ const WORKSPACE_OPERATIONS: [OperationDefinition; 14] = [
             optional_string("shell"),
             optional_boolean("login"),
             optional_string("workdir"),
+            optional_nonnegative_integer("timeout_ms"),
         ],
     },
 ];
@@ -665,7 +676,8 @@ mod tests {
                     "cmd":{"type":"string"},
                     "shell":{"type":"string"},
                     "login":{"type":"boolean"},
-                    "workdir":{"type":"string"}
+                    "workdir":{"type":"string"},
+                    "timeout_ms":{"type":"integer","minimum":0}
                 },
                 "required":["cmd"],
                 "additionalProperties":false

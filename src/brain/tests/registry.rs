@@ -87,8 +87,8 @@ fn workspace_registry_contains_only_existing_operations_and_schemas() {
             },
             {
                 "name":"exec_command",
-                "description":"Run one shell command using the selected or default user shell. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
-                "parameters":{"type":"object","properties":{"cmd":{"type":"string"},"login":{"type":"boolean"},"shell":{"type":"string"},"workdir":{"type":"string"}},"required":["cmd"],"additionalProperties":false}
+                "description":"Run one shell command using the selected or default user shell. An optional timeout_ms sets its wall timeout; otherwise the current runner uses a 300-second default. Runtime applies the task's selected sandbox and network policy; read-only and workspace-write return a typed SandboxUnavailable result if no native backend is available, and danger-full-access requires trusted per-task confirmation.",
+                "parameters":{"type":"object","properties":{"cmd":{"type":"string"},"login":{"type":"boolean"},"shell":{"type":"string"},"timeout_ms":{"type":"integer","minimum":0},"workdir":{"type":"string"}},"required":["cmd"],"additionalProperties":false}
             }
         ])
     );

@@ -758,6 +758,23 @@ mod tests {
     }
 
     #[test]
+    fn windows_exec_command_timeout_ms_terminates_the_assigned_job() {
+        let request = cmd_request(vec![
+            "/d".into(),
+            "/c".into(),
+            "ping -n 60 127.0.0.1 >NUL".into(),
+        ])
+        .with_timeout_ms(Some(100));
+        let started = std::time::Instant::now();
+        let result = run(&request, Arc::new(AtomicBool::new(false)), allow_spawn());
+
+        assert_eq!(result.outcome, ProcessOutcome::TimedOut, "{result:?}");
+        assert!(result.cleanup_confirmed, "{result:?}");
+        assert!(!result.recovery_hold, "{result:?}");
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
     fn windows_task_cancellation_terminates_the_assigned_job_and_confirms_cleanup() {
         let request = cmd_request(vec![
             "/d".into(),

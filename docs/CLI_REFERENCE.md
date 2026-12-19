@@ -190,9 +190,12 @@ Captured host-process output may be sent to the selected AI provider in the
 next request, so commands that read local secrets can expose them to that
 provider or over the process's unrestricted network access.
 
-`exec_command` accepts Codex's `cmd`, optional `shell`, `login`, and `workdir`
-fields and uses the TaskSession workspace when `workdir` is omitted. Its current
-implementation is synchronous. Linux uses Bubblewrap and macOS uses Seatbelt
+`exec_command` accepts Codex's `cmd`, optional `shell`, `login`, `workdir`, and
+`timeout_ms` fields and uses the TaskSession workspace when `workdir` is omitted.
+An explicit `timeout_ms` terminates the supervised process group after that
+wall time. Its current implementation is synchronous and retains a five-minute
+default wall limit when `timeout_ms` is omitted; that default still differs from
+Codex's resumable execution contract. Linux uses Bubblewrap and macOS uses Seatbelt
 for sandboxed `read-only` and `workspace-write`; a missing or failed native
 backend returns a typed error and never falls back to the host. Windows
 filesystem/network sandboxing remains unavailable. PTY, `write_stdin`,

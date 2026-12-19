@@ -511,4 +511,47 @@ mod full_access_exec_command_contract_tests {
         )
         .is_err());
     }
+
+    #[test]
+    fn exec_command_accepts_codex_timeout_ms() {
+        let action = action_from_call(
+            "exec_command",
+            &json!({"cmd":"sleep 1", "timeout_ms":250}),
+            &AdvertisedToolNames::all_builtins(),
+        )
+        .expect("timeout_ms is part of the exec_command contract");
+        let WorkspaceAction::ExecCommand { request } = action else {
+            panic!("expected exec_command action");
+        };
+        assert_eq!(request.timeout_ms(), Some(250));
+    }
+
+    #[test]
+    fn exec_command_rejects_non_integer_timeout_ms() {
+        for timeout_ms in [json!(-1), json!(1.5), json!("250"), json!(null)] {
+            assert!(action_from_call(
+                "exec_command",
+                &json!({"cmd":"sleep 1", "timeout_ms":timeout_ms}),
+                &AdvertisedToolNames::all_builtins(),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn exec_command_timeout_range_matches_the_platform_instant_capacity() {
+        let timeout_ms = u64::MAX;
+        let platform_supports_timeout = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(timeout_ms))
+            .is_some();
+        assert_eq!(
+            action_from_call(
+                "exec_command",
+                &json!({"cmd":"sleep 1", "timeout_ms":timeout_ms}),
+                &AdvertisedToolNames::all_builtins(),
+            )
+            .is_ok(),
+            platform_supports_timeout
+        );
+    }
 }

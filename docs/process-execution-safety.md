@@ -278,8 +278,10 @@ Revisit this note before implementation if the supported OS set changes, a new c
 ## Danger Full Access command execution
 
 `exec_command` is the single provider operation for general command execution and
-carries Codex-compatible `cmd`, `shell`, `login`, and `workdir` fields through the
-existing Brain → Harness → TaskSession path. It selects a supported shell kind
+carries Codex-compatible `cmd`, `shell`, `login`, `workdir`, and `timeout_ms`
+fields through the existing Brain → Harness → TaskSession path. An explicit
+`timeout_ms` is enforced by the process supervisor; omitted timeouts use the
+current 300-second synchronous-runner default. It selects a supported shell kind
 from model input, then resolves the executable from the user shell or host paths;
 shell input is not executed as a path. Login shell behavior defaults to enabled.
 An omitted or empty `workdir` uses the captured task workspace; a relative path
@@ -297,9 +299,10 @@ reach the shared action and TaskSession authority. CLI confirmation is terminal
 bound, while TUI confirmation is bound to the exact
 task, workspace, route, and session. The App Server remains initialization-only.
 
-The Unix supervisor uses a dedicated process group, a five-minute wall limit, a
-one-MiB combined output cap, and bounded cleanup polling. Windows uses a Job
-Object to terminate the process tree and applies bounded output and wall limits.
+The Unix supervisor uses a dedicated process group, an overridable five-minute
+default wall limit, a one-MiB combined output cap, and bounded cleanup polling.
+Windows uses a Job Object to terminate the process tree and applies the same
+per-request wall timeout through its bounded-output supervisor.
 Cancellation, timeout, output overflow, or unconfirmed cleanup cannot be
 reported as successful. On Unix, the cleanup flag covers only the launched
 process group and captured pipe EOF; a child that calls `setsid` or otherwise
