@@ -501,13 +501,11 @@ impl<'a> ActionPermissionGate<'a> {
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript
                 | EffectClass::PermissionRequest
-                | EffectClass::McpElicitation => {
-                    decide_with_execution_policy(self.policy, effect, false)
-                }
+                | EffectClass::McpElicitation => decide_with_execution_policy(self.policy, effect),
                 _ => decide(mode, effect),
             }
         } else {
-            decide_with_execution_policy(self.policy, effect, false)
+            decide_with_execution_policy(self.policy, effect)
         }
     }
 }
@@ -642,6 +640,87 @@ mod work_mode_tests {
         assert!(session
             .sandboxed_exec_command_cancellation(task_id)
             .is_some());
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_approval_modes_control_sandboxed_exec_before_one_shot_grant() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
+            SandboxMode,
+        };
+
+        let cases = [
+            (ApprovalPolicy::UnlessTrusted, true, true),
+            (ApprovalPolicy::OnRequest, true, true),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+                true,
+                true,
+            ),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                false,
+                false,
+            ),
+            (ApprovalPolicy::Never, true, false),
+        ];
+
+        for (approval, expected_allow, expect_prompt) in cases {
+            let workspace = tempfile::tempdir().expect("workspace fixture");
+            let mut session =
+                TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+            let task_id = session.create_task("approval policy command").id();
+            let turn_id = {
+                let task = session.get_task_mut(task_id).expect("task");
+                task.transition(TaskState::Running).expect("running task");
+                let turn_id = task.create_turn().expect("turn");
+                task.transition_turn(turn_id, TurnState::Running)
+                    .expect("running turn");
+                turn_id
+            };
+            let policy = TaskExecutionPolicy {
+                approval,
+                sandbox: SandboxMode::WorkspaceWrite,
+                network: NetworkPolicy::Restricted,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            };
+            session
+                .set_task_execution_policy(task_id, policy, false)
+                .expect("install approval policy");
+            let action = WorkspaceAction::ExecCommand {
+                request: crate::tools::process::HostProcessRequest::new_shell(
+                    "true".into(),
+                    None,
+                    None,
+                    Some(false),
+                )
+                .expect("shell request"),
+            };
+            let prompt_calls = std::cell::Cell::new(0);
+            let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+                prompt_calls.set(prompt_calls.get() + 1);
+                Ok(true)
+            };
+            let mut gate =
+                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+            let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+
+            assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
+            assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
+            assert_eq!(
+                session
+                    .sandboxed_exec_command_cancellation(task_id)
+                    .is_some(),
+                expected_allow,
+                "only an allowed decision receives an exact sandbox grant: {approval:?}"
+            );
+        }
     }
 
     #[test]

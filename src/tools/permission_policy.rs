@@ -297,51 +297,38 @@ impl TaskExecutionPolicy {
 pub(crate) fn decide_with_execution_policy(
     policy: TaskExecutionPolicy,
     effect: EffectClass,
-    trusted_project: bool,
 ) -> PermissionDecision {
     match effect {
         EffectClass::Workspace | EffectClass::TaskControl => PermissionDecision::Allow,
         EffectClass::WorkspaceMutation if policy.sandbox == SandboxMode::ReadOnly => {
             PermissionDecision::Deny
         }
-        EffectClass::WorkspaceMutation => {
-            sandboxed_effect_decision(policy.approval, trusted_project)
-        }
-        EffectClass::SandboxedProcess => sandboxed_process_decision(policy, trusted_project),
+        EffectClass::WorkspaceMutation => sandboxed_effect_decision(policy.approval),
+        EffectClass::SandboxedProcess => sandboxed_process_decision(policy),
         EffectClass::FixedOfflineProcess => {
-            granular_decision(policy.approval, trusted_project, |p| p.sandbox_approval)
+            granular_decision(policy.approval, |p| p.sandbox_approval)
         }
         EffectClass::SandboxEscalation => {
-            granular_decision(policy.approval, trusted_project, |p| p.sandbox_approval)
+            granular_decision(policy.approval, |p| p.sandbox_approval)
         }
-        EffectClass::RulePrompt => granular_decision(policy.approval, trusted_project, |p| p.rules),
-        EffectClass::SkillScript => {
-            granular_decision(policy.approval, trusted_project, |p| p.skill_approval)
-        }
+        EffectClass::RulePrompt => granular_decision(policy.approval, |p| p.rules),
+        EffectClass::SkillScript => granular_decision(policy.approval, |p| p.skill_approval),
         EffectClass::PermissionRequest => {
-            granular_decision(policy.approval, trusted_project, |p| p.request_permissions)
+            granular_decision(policy.approval, |p| p.request_permissions)
         }
-        EffectClass::McpElicitation => {
-            granular_decision(policy.approval, trusted_project, |p| p.mcp_elicitations)
-        }
+        EffectClass::McpElicitation => granular_decision(policy.approval, |p| p.mcp_elicitations),
         EffectClass::ExternalOrUnclassified => {
-            granular_decision(policy.approval, trusted_project, |p| {
-                p.sandbox_approval || p.rules
-            })
+            granular_decision(policy.approval, |p| p.sandbox_approval || p.rules)
         }
         EffectClass::Unsupported => PermissionDecision::Deny,
     }
 }
 
 /// Codex runs ordinary operations inside the selected sandbox without asking
-/// under on-request, granular, or never. Untrusted projects ask for each effect
-/// unless an explicit host rule or trust grant applies.
-fn sandboxed_effect_decision(
-    approval: ApprovalPolicy,
-    trusted_project: bool,
-) -> PermissionDecision {
+/// under on-request, granular, or never. The pinned Codex `untrusted` policy
+/// always asks; trust metadata is not an implicit approval rule.
+fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
     match approval {
-        ApprovalPolicy::UnlessTrusted if trusted_project => PermissionDecision::Allow,
         ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
         ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
             PermissionDecision::Allow
@@ -354,15 +341,16 @@ fn sandboxed_effect_decision(
 /// rejects that prompt when sandbox approvals are disabled. Danger Full Access follows the
 /// unrestricted-profile approval result here, while TaskSession separately enforces Rejentt's
 /// required trusted per-task confirmation before any host process can start.
-fn sandboxed_process_decision(
-    policy: TaskExecutionPolicy,
-    trusted_project: bool,
-) -> PermissionDecision {
+fn sandboxed_process_decision(policy: TaskExecutionPolicy) -> PermissionDecision {
     if policy.sandbox == SandboxMode::DangerFullAccess {
-        return PermissionDecision::Allow;
+        return match policy.approval {
+            ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
+            ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
+                PermissionDecision::Allow
+            }
+        };
     }
     match policy.approval {
-        ApprovalPolicy::UnlessTrusted if trusted_project => PermissionDecision::Allow,
         ApprovalPolicy::UnlessTrusted | ApprovalPolicy::OnRequest => PermissionDecision::Ask,
         ApprovalPolicy::Granular(settings) if settings.sandbox_approval => PermissionDecision::Ask,
         ApprovalPolicy::Granular(_) => PermissionDecision::Deny,
@@ -372,11 +360,9 @@ fn sandboxed_process_decision(
 
 fn granular_decision(
     approval: ApprovalPolicy,
-    trusted_project: bool,
     category_enabled: impl FnOnce(GranularApprovalPolicy) -> bool,
 ) -> PermissionDecision {
     match approval {
-        ApprovalPolicy::UnlessTrusted if trusted_project => PermissionDecision::Allow,
         ApprovalPolicy::UnlessTrusted | ApprovalPolicy::OnRequest => PermissionDecision::Ask,
         ApprovalPolicy::Granular(policy) if category_enabled(policy) => PermissionDecision::Ask,
         ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => PermissionDecision::Deny,
@@ -465,7 +451,7 @@ mod tests {
         assert_eq!(defaults.network, NetworkPolicy::Restricted);
         assert_eq!(defaults.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(defaults, EffectClass::WorkspaceMutation, false,),
+            super::decide_with_execution_policy(defaults, EffectClass::WorkspaceMutation),
             PermissionDecision::Deny,
             "read-only policy must deny registered workspace mutations"
         );
@@ -475,8 +461,7 @@ mod tests {
                     sandbox: SandboxMode::WorkspaceWrite,
                     ..defaults
                 },
-                EffectClass::WorkspaceMutation,
-                false,
+                EffectClass::WorkspaceMutation
             ),
             PermissionDecision::Allow
         );
@@ -533,9 +518,17 @@ mod tests {
         assert_eq!(policy.network, NetworkPolicy::Enabled);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false,),
+            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
             PermissionDecision::Allow,
             "the task session still requires its separate trusted confirmation"
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted),
+                EffectClass::SandboxedProcess
+            ),
+            PermissionDecision::Ask,
+            "untrusted approval continues to prompt under full access"
         );
     }
 
@@ -548,11 +541,11 @@ mod tests {
         };
 
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
+            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
+            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
             PermissionDecision::Deny
         );
     }
@@ -573,12 +566,12 @@ mod tests {
                 ..sandbox
             };
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::WorkspaceMutation, false),
+                super::decide_with_execution_policy(policy, EffectClass::WorkspaceMutation),
                 PermissionDecision::Allow,
                 "contained writes are decided by the workspace sandbox"
             );
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
+                super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
                 if approval == ApprovalPolicy::Never {
                     PermissionDecision::Allow
                 } else {
@@ -592,13 +585,13 @@ mod tests {
             ..sandbox
         };
         assert_eq!(
-            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess, false),
+            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess),
             PermissionDecision::Ask
         );
         assert_eq!(
-            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess, true),
-            PermissionDecision::Allow,
-            "untrusted approval can skip a prompt only for a trusted project"
+            super::decide_with_execution_policy(untrusted, EffectClass::WorkspaceMutation),
+            PermissionDecision::Ask,
+            "the pinned untrusted policy prompts for workspace mutations too"
         );
         assert_eq!(
             super::decide_with_execution_policy(
@@ -606,14 +599,13 @@ mod tests {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                     ..sandbox
                 },
-                EffectClass::SandboxedProcess,
-                false
+                EffectClass::SandboxedProcess
             ),
             PermissionDecision::Deny,
             "granular mode rejects sandbox approval when that category is disabled"
         );
         assert_eq!(
-            super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation, false),
+            super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -622,8 +614,7 @@ mod tests {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                     ..sandbox
                 },
-                EffectClass::SandboxEscalation,
-                false
+                EffectClass::SandboxEscalation
             ),
             PermissionDecision::Deny
         );
@@ -633,8 +624,7 @@ mod tests {
                     approval: ApprovalPolicy::Never,
                     ..sandbox
                 },
-                EffectClass::SandboxEscalation,
-                false
+                EffectClass::SandboxEscalation
             ),
             PermissionDecision::Deny
         );
@@ -658,6 +648,95 @@ mod tests {
         );
         assert!(ApprovalPolicy::parse("granular:rules,rules").is_err());
         assert!(ApprovalPolicy::parse("granular:unknown").is_err());
+    }
+
+    #[test]
+    fn granular_approval_categories_gate_their_matching_effects() {
+        let sandbox = TaskExecutionPolicy {
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..TaskExecutionPolicy::default()
+        };
+        let categories = [
+            (
+                GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                },
+                EffectClass::SandboxEscalation,
+            ),
+            (
+                GranularApprovalPolicy {
+                    rules: true,
+                    ..GranularApprovalPolicy::default()
+                },
+                EffectClass::RulePrompt,
+            ),
+            (
+                GranularApprovalPolicy {
+                    skill_approval: true,
+                    ..GranularApprovalPolicy::default()
+                },
+                EffectClass::SkillScript,
+            ),
+            (
+                GranularApprovalPolicy {
+                    request_permissions: true,
+                    ..GranularApprovalPolicy::default()
+                },
+                EffectClass::PermissionRequest,
+            ),
+            (
+                GranularApprovalPolicy {
+                    mcp_elicitations: true,
+                    ..GranularApprovalPolicy::default()
+                },
+                EffectClass::McpElicitation,
+            ),
+        ];
+        let all_effects = [
+            EffectClass::SandboxEscalation,
+            EffectClass::RulePrompt,
+            EffectClass::SkillScript,
+            EffectClass::PermissionRequest,
+            EffectClass::McpElicitation,
+        ];
+
+        for (settings, allowed_effect) in categories {
+            let policy = TaskExecutionPolicy {
+                approval: ApprovalPolicy::Granular(settings),
+                ..sandbox
+            };
+            for effect in all_effects {
+                assert_eq!(
+                    super::decide_with_execution_policy(policy, effect),
+                    if effect == allowed_effect {
+                        PermissionDecision::Ask
+                    } else {
+                        PermissionDecision::Deny
+                    },
+                    "granular setting {settings:?} must gate {effect:?}"
+                );
+            }
+        }
+
+        for effect in all_effects {
+            assert_eq!(
+                super::decide_with_execution_policy(sandbox, effect),
+                PermissionDecision::Ask,
+                "on-request keeps the prompt available for {effect:?}"
+            );
+            assert_eq!(
+                super::decide_with_execution_policy(
+                    TaskExecutionPolicy {
+                        approval: ApprovalPolicy::Never,
+                        ..sandbox
+                    },
+                    effect
+                ),
+                PermissionDecision::Deny,
+                "never rejects escalation-style effects for {effect:?}"
+            );
+        }
     }
 
     #[test]
@@ -739,27 +818,27 @@ mod tests {
         let policy = TaskExecutionPolicy::danger_full_access(ApprovalPolicy::OnRequest);
 
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::Workspace, false),
+            super::decide_with_execution_policy(policy, EffectClass::Workspace),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::TaskControl, false),
+            super::decide_with_execution_policy(policy, EffectClass::TaskControl),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
+            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
+            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
             PermissionDecision::Ask
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::ExternalOrUnclassified, false),
+            super::decide_with_execution_policy(policy, EffectClass::ExternalOrUnclassified),
             PermissionDecision::Ask
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::Unsupported, false),
+            super::decide_with_execution_policy(policy, EffectClass::Unsupported),
             PermissionDecision::Deny
         );
         assert_eq!(
@@ -822,7 +901,7 @@ mod tests {
             EffectClass::FixedOfflineProcess
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess, false),
+            super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -832,8 +911,7 @@ mod tests {
         assert_eq!(
             super::decide_with_execution_policy(
                 policy,
-                classify_registered_operation("offline_read_only_exec"),
-                false
+                classify_registered_operation("offline_read_only_exec")
             ),
             PermissionDecision::Ask
         );
