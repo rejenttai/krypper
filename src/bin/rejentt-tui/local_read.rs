@@ -2,9 +2,8 @@
 
 use crate::{capture::EventCapture, view::PreviewHistory};
 use ratatui::text::{Line, Text};
-#[cfg(not(test))]
-use rejentt::cli::run_tui_session_turn;
-use rejentt::cli::{LocalReadCancellation, LocalReadWorkspace};
+use rejentt::cli::run_chat_session_message_events;
+use rejentt::cli::{ChatSession, LocalReadCancellation, LocalReadWorkspace};
 use rejentt::frontend::session_model::{SessionConnectionChanged, SessionModelSelection};
 use rejentt::streaming::{
     JsonlEventReader, StreamEvent, TaskInvocationOutcome, TaskLifecycleTransition,
@@ -12,11 +11,9 @@ use rejentt::streaming::{
 use rejentt::task_lifecycle::{TaskActivityKind, TaskState};
 use std::io::{self, Write};
 use std::num::NonZeroUsize;
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
-#[cfg(test)]
-use terminal_tests::capture_session_turn as run_tui_session_turn;
 
 const OUTPUT_BUDGET: usize = 16 * 1024;
 const RECORD_BUDGET: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
@@ -163,7 +160,9 @@ impl std::error::Error for IncompatibleSessionModel {}
 
 pub(super) enum LocalTask {
     Read(LocalReadWorkspace),
-    SessionChat(LocalReadWorkspace, SessionModelSelection),
+    SessionChat(Arc<Mutex<ChatSession>>, SessionModelSelection),
+    #[cfg(test)]
+    SessionChatFixture(LocalReadWorkspace, SessionModelSelection),
     #[cfg(test)]
     ModelFixture(LocalReadWorkspace),
 }
@@ -172,7 +171,71 @@ impl LocalTask {
     pub(super) fn start(&self, draft: &str) -> io::Result<RunningRead> {
         match self {
             Self::Read(workspace) => RunningRead::start(workspace, draft),
-            Self::SessionChat(workspace, selection) => {
+            Self::SessionChat(chat, selection) => {
+                let route = selection.active_route().cloned().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
+                })?;
+                if !rejentt::frontend::configured_models::builtin_session_model_allowed(
+                    &route.provider,
+                    &route.model,
+                )
+                .map_err(io::Error::other)?
+                {
+                    return Err(io::Error::other(IncompatibleSessionModel));
+                }
+                let chat = Arc::clone(chat);
+                let goal = draft.to_owned();
+                RunningRead::spawn(move |progress, cancellation| {
+                    let mut frames = Frames::new(progress);
+                    let mut chat = match chat.lock() {
+                        Ok(chat) => chat,
+                        Err(_) => {
+                            return ReadResult {
+                                text:
+                                    "The chat session is unavailable and cannot be resumed safely."
+                                        .into(),
+                                state: None,
+                            };
+                        }
+                    };
+                    let turn = match run_chat_session_message_events(
+                        &mut chat,
+                        &route,
+                        &goal,
+                        cancellation,
+                        &mut |frame| {
+                            serde_json::to_writer(&mut frames, &frame).map_err(io::Error::other)?;
+                            frames.write_all(b"\n")?;
+                            frames.flush()
+                        },
+                    ) {
+                        Ok(turn) => turn,
+                        Err(error) => return session_admission_failure(&error),
+                    };
+                    let mut result =
+                        present_with_empty_result(&frames.bytes, turn.turn.exit_code, true)
+                            .unwrap_or_else(unknown);
+                    if result.state == Some(TaskState::Succeeded) {
+                        if let Some(answer) = turn
+                            .turn
+                            .final_message
+                            .map(|message| message.text)
+                            .filter(|answer| !answer.is_empty())
+                        {
+                            result.text = answer;
+                        }
+                    }
+                    if turn.save_error.is_some() {
+                        if !result.text.is_empty() {
+                            result.text.push('\n');
+                        }
+                        result.text.push_str("[Chat session could not be saved.] ");
+                    }
+                    result
+                })
+            }
+            #[cfg(test)]
+            Self::SessionChatFixture(workspace, selection) => {
                 let route = selection.active_route().cloned().ok_or_else(|| {
                     io::Error::new(io::ErrorKind::NotFound, "no manual model selected")
                 })?;
@@ -188,31 +251,17 @@ impl LocalTask {
                 let goal = draft.to_owned();
                 RunningRead::spawn(move |progress, cancellation| {
                     let mut frames = Frames::new(progress);
-                    let turn = match run_tui_session_turn(
+                    match terminal_tests::capture_session_turn(
                         &workspace,
                         &route,
                         &goal,
                         &mut frames,
                         cancellation,
                     ) {
-                        Ok(code) => code,
-                        Err(error) => return session_admission_failure(&error),
-                    };
-                    if turn.exit_code == 2 && frames.bytes.is_empty() {
-                        return ReadResult {
-                            text: "Could not use the selected model. Check its connection.".into(),
-                            state: None,
-                        };
+                        Ok(turn) => present_with_empty_result(&frames.bytes, turn.exit_code, true)
+                            .unwrap_or_else(unknown),
+                        Err(error) => session_admission_failure(&error),
                     }
-                    let mut result = present_with_empty_result(&frames.bytes, turn.exit_code, true)
-                        .unwrap_or_else(unknown);
-                    if result.state == Some(TaskState::Succeeded) {
-                        if let Some(answer) = turn.final_answer.filter(|answer| !answer.is_empty())
-                        {
-                            result.text = answer;
-                        }
-                    }
-                    result
                 })
             }
             #[cfg(test)]
@@ -256,11 +305,13 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
-            Self::SessionChat(_, selection) => super::view::ComposerMode::LocalModel(
-                selection
-                    .active_route()
-                    .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
-            ),
+            Self::SessionChat(_, selection) | Self::SessionChatFixture(_, selection) => {
+                super::view::ComposerMode::LocalModel(
+                    selection
+                        .active_route()
+                        .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
+                )
+            }
             #[cfg(test)]
             Self::ModelFixture(_) => super::view::ComposerMode::LocalModel(None),
         }
@@ -268,14 +319,14 @@ impl LocalTask {
 
     pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
         match self {
-            Self::SessionChat(_, model) => Some(model),
+            Self::SessionChat(_, model) | Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
     }
 
     pub(super) fn session_model_mut(&mut self) -> Option<&mut SessionModelSelection> {
         match self {
-            Self::SessionChat(_, model) => Some(model),
+            Self::SessionChat(_, model) | Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
     }
@@ -284,7 +335,7 @@ impl LocalTask {
         match self {
             Self::Read(_) | Self::SessionChat(..) => false,
             #[cfg(test)]
-            Self::ModelFixture(_) => true,
+            Self::SessionChatFixture(..) | Self::ModelFixture(_) => true,
         }
     }
 }

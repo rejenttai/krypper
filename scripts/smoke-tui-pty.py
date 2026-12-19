@@ -2708,6 +2708,76 @@ def smoke_chat_uses_saved_session_model(binary, *, bare=False):
         exercise_saved_session(binary, root, config, work, override=True, bare=bare)
 
 
+def smoke_chat_reuses_core_conversation(binary):
+    """The second TUI submission must receive the first exchange from Core."""
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        config = root / "config.toml"
+        config.write_text('provider = "ollama"\nmodel = "fixture-model"\n', encoding="utf-8")
+        work = root / "workspace"
+        work.mkdir()
+        first = "first synthetic conversation turn"
+        second = "second synthetic conversation turn"
+        with OllamaFixture(
+            [
+                ("complete_task", {"result": "first synthetic answer"}),
+                ("complete_task", {"result": "second synthetic answer"}),
+            ],
+            port=11434,
+            expected_messages=[
+                [first],
+                [first, "first synthetic answer", second],
+            ],
+        ) as provider:
+            master, slave = pty.openpty()
+            original = termios.tcgetattr(slave)
+            process = None
+            try:
+                fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+                process = subprocess.Popen(
+                    [str(binary), "--take-terminal", "--chat", str(work)],
+                    cwd=work,
+                    stdin=slave,
+                    stdout=slave,
+                    stderr=slave,
+                    start_new_session=True,
+                    env={
+                        "HOME": str(root),
+                        "XDG_CONFIG_HOME": str(root),
+                        "REJENTT_CONFIG": str(config),
+                        "PATH": os.defpath,
+                        "TERM": "xterm-256color",
+                    },
+                )
+                screen = StatusRow(80, rows=(2, 3, 4, 21, 22, 23))
+                screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                for index, (goal, answer) in enumerate(
+                    ((first, "first synthetic answer"), (second, "second synthetic answer")),
+                    start=1,
+                ):
+                    os.write(master, goal.encode())
+                    screen.wait_for(master, b"   " + goal.encode(), row=22)
+                    os.write(master, b"\r")
+                    provider.step(index)
+                    wait_for(master, (" Rejentt: " + answer).encode())
+                    screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
+                os.write(master, b"\x1b")
+                wait_for(master, b"\x1b[?1049l")
+                if process.wait(timeout=5) != 0 or termios.tcgetattr(slave) != original:
+                    raise RuntimeError("persistent TUI chat did not restore the terminal")
+            finally:
+                if process is not None and process.poll() is None:
+                    process.terminate()
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                        process.wait(timeout=5)
+                os.close(master)
+                os.close(slave)
+    print("Unix PTY: second TUI turn reuses the saved Core conversation history")
+
+
 def exercise_saved_session(binary, root, config, work, *, override, bare=False):
     """Exercise the production composer and task host against owned loopback."""
     goal = "Verify the native chat submission"
@@ -3046,6 +3116,7 @@ def main():
     if args.cli_binary:
         smoke_chat_uses_saved_session_model(binary)
         smoke_chat_uses_saved_session_model(args.cli_binary.resolve(strict=True), bare=True)
+        smoke_chat_reuses_core_conversation(binary)
         smoke_bare_nested_connect(args.cli_binary.resolve(strict=True))
         smoke_missing_chat_sibling(args.cli_binary.resolve(strict=True))
         smoke_chat_model_modal(binary)
