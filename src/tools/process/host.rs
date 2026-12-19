@@ -2011,7 +2011,6 @@ mod tests {
     #[ignore = "requires native macOS Seatbelt enforcement; unavailable hosts must fail when explicitly run"]
     fn real_macos_sandboxed_exec_enforces_filesystem_and_network_modes() {
         use super::run_sandboxed_exec_command_observed;
-        use crate::test_support::TempDir;
         use crate::tools::process::discard_process_output;
         use crate::tools::{capture_workspace_root_at, permission_policy::*};
         use std::fs;
