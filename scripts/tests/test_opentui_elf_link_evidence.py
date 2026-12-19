@@ -46,3 +46,23 @@ class LinkWitness(unittest.TestCase):
             (root / "live.map").write_text("not a GNU map\n")
             with self.assertRaisesRegex(ValueError, "GNU ld"):
                 witnesses("live")
+
+    @unittest.skipUnless(shutil.which("c++"), "requires a C++ compiler")
+    def test_yoga_suffix_witness_and_bounded_diagnostics(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            (root / "YGNode.cpp").write_text('extern "C" int YGNodeNewWithConfig() { return 7; }\n')
+            (root / "main.c").write_text("extern int YGNodeNewWithConfig(void); int main(void) { return YGNodeNewWithConfig() != 7; }\n")
+
+            def run(*args):
+                subprocess.run(args, cwd=root, check=True, capture_output=True)
+
+            run("c++", "-c", "YGNode.cpp", "-o", "YGNode.cpp.o")
+            run("ar", "rcs", "libopentui.a", "YGNode.cpp.o")
+            run("cc", "-fuse-ld=bfd", "main.c", "libopentui.a", "-Wl,-Map,live.map", "-o", "live")
+            report = inspect(root / "live.map", root / "libopentui.a", root / "live", link_cwd=root)
+            self.assertEqual([w["notice"] for w in report["witnesses"]], ["LICENSE-YOGA"])
+            metric = report["symbol_diagnostics"]["YGNodeNewWithConfig"]
+            self.assertEqual(metric["source_member_names"], ["YGNode.cpp.o"])
+            self.assertEqual(metric["matching_archive_members"], 1)
+            self.assertNotIn(str(root), str(report))

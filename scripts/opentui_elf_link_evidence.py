@@ -14,8 +14,10 @@ import platform
 SOURCE = "56d37916b2f37f72271c2b557e18b9221ef5dabd"
 # Pinned OpenTUI build.zig compiles these upstream C translation units.
 WITNESSES = {
-    "WebPGetInfo": ("LICENSE-LIBWEBP", "webp_dec.o", "libwebp/src/dec/webp_dec.c"),
-    "cmsOpenProfileFromMem": ("LICENSE-LCMS2", "cmsio0.o", "lcms2/src/cmsio0.c"),
+    "YGNodeNewWithConfig": ("LICENSE-YOGA", "YGNode.o", "zig-deps/yoga/yoga/YGNode.cpp"),
+    "YGNodeFree": ("LICENSE-YOGA", "YGNode.o", "zig-deps/yoga/yoga/YGNode.cpp"),
+    "WebPGetInfo": ("LICENSE-LIBWEBP", "webp_dec.o", "src/vendor/libwebp/src/dec/webp_dec.c"),
+    "cmsOpenProfileFromMem": ("LICENSE-LCMS2", "cmsio0.o", "src/vendor/lcms2/src/cmsio0.c"),
 }
 ROW = re.compile(r"^\s+(?:\.\S+\s+)?(0x[\da-f]+)\s+(0x[\da-f]+)(?:\s+(.+))?\s*$")
 LABEL = re.compile(r"^\s+(0x[\da-f]+)\s+(\w+)\s*$")
@@ -40,11 +42,17 @@ def inspect(link_map, archive, binary, *, link_cwd):
     if not match:
         raise ValueError("expected a GNU ld link map")
     result = []
+    diagnostics = {symbol: {"unique_final_text_definition": False, "map_labels": 0,
+                            "retained_ranges": 0, "source_member_names": [],
+                            "matching_archive_members": 0}
+                   for symbol in WITNESSES}
     symbols = {}
     for line in subprocess.check_output(["nm", "--defined-only", str(binary)], text=True).splitlines():
         fields = line.split()
         if len(fields) == 3 and fields[1] in ("T", "t"):
             symbols.setdefault(fields[2], []).append(int(fields[0], 16))
+    for symbol, record in diagnostics.items():
+        record["unique_final_text_definition"] = len(symbols.get(symbol, ())) == 1
     member = None
     for line in output.splitlines():
         row = ROW.fullmatch(line)
@@ -54,16 +62,28 @@ def inspect(link_map, archive, binary, *, link_cwd):
             member = re.fullmatch(r"(.+)\(([^()]+)\)", origin)
             continue
         label = LABEL.fullmatch(line)
-        if label and member:
+        if label:
             raw_address, symbol = label.groups()
             address = int(raw_address, 16)
-            if symbol not in WITNESSES or symbols.get(symbol) != [address] or not start <= address < start + size:
+            if symbol not in WITNESSES:
                 continue
+            metrics = diagnostics[symbol]
+            metrics["map_labels"] += 1
+            if not member or not start <= address < start + size:
+                continue
+            metrics["retained_ranges"] += 1
             notice, obj, upstream = WITNESSES[symbol]
             # Require an exact member and the actual archive used for linking.
             linked_archive = (link_cwd / member[1]).resolve()
-            if member[2] != obj:
+            # Allow only known compiler suffix variants for the exact reviewed
+            # translation unit; keep arbitrary runner paths out of diagnostics.
+            short = Path(upstream).name
+            allowed_members = {obj, short + ".o"}
+            if member[2] not in allowed_members:
                 continue
+            obj = member[2]
+            if obj not in metrics["source_member_names"]:
+                metrics["source_member_names"].append(obj)
             original_object = member_bytes(archive, obj)
             if not original_object:
                 continue
@@ -71,15 +91,19 @@ def inspect(link_map, archive, binary, *, link_cwd):
                 if not re.fullmatch(r"librejentt_opentui_sys_no_video-[0-9a-f]+\.rlib|libopentui_sys-[0-9a-f]+\.rlib",
                                     linked_archive.name) or member_bytes(linked_archive, obj) != original_object:
                     continue
+            metrics["matching_archive_members"] += 1
+            if symbols.get(symbol) != [address]:
+                continue
             result.append({"notice": notice, "defined_text_symbol": symbol, "address": raw_address,
                            "archive_member": obj, "linked_archive_sha256": digest(linked_archive),
-                           "member_sha256": hashlib.sha256(original_object).hexdigest(), "upstream": "packages/native/src/vendor/" + upstream})
+                           "member_sha256": hashlib.sha256(original_object).hexdigest(), "upstream": "packages/native/" + upstream})
         elif line.strip() and not line.startswith(" "):
             member = None
     return {"source_commit": SOURCE, "target": "x86_64-unknown-linux-gnu",
             "scope": "positive witnesses only; absent evidence does not mean absent linkage",
             "binary_sha256": digest(binary), "archive_sha256": digest(archive),
-            "link_map_sha256": digest(link_map), "witnesses": result}
+            "link_map_sha256": digest(link_map), "witnesses": result,
+            "symbol_diagnostics": diagnostics}
 
 
 if __name__ == "__main__":
@@ -115,3 +139,4 @@ if __name__ == "__main__":
         raise ValueError("unqualified native evidence host")
     report["packaged_binary_sha256"] = digest(args.packaged_binary)
     print(json.dumps(report, indent=2, sort_keys=True))
+
