@@ -233,6 +233,30 @@ impl ProcessResult {
     }
 }
 
+pub(crate) fn read_only_profile_for_network(
+    network: rejentt_sandbox::NetworkRequirement,
+) -> ProcessExecutionProfile {
+    match network {
+        rejentt_sandbox::NetworkRequirement::IsolatedLoopback => {
+            ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
+        }
+        rejentt_sandbox::NetworkRequirement::RestrictedEgress => {
+            ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
+        }
+        _ => ProcessExecutionProfile::OfflineReadOnlyExecV1,
+    }
+}
+
+pub(crate) fn direct_exec_profile(
+    requirements: &rejentt_sandbox::ValidatedExecutionRequirements,
+) -> ProcessExecutionProfile {
+    if requirements.workspace() == rejentt_sandbox::WorkspaceRequirement::BoundedCopyV1 {
+        ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
+    } else {
+        read_only_profile_for_network(requirements.network())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{ProcessExecutionProfile, ProcessOutcome, ProcessResult};
@@ -261,29 +285,5 @@ mod tests {
             !offline_process.succeeded(),
             "offline test evidence remains incomplete when its output is truncated"
         );
-    }
-}
-
-pub(crate) fn read_only_profile_for_network(
-    network: rejentt_sandbox::NetworkRequirement,
-) -> ProcessExecutionProfile {
-    match network {
-        rejentt_sandbox::NetworkRequirement::IsolatedLoopback => {
-            ProcessExecutionProfile::IsolatedLoopbackReadOnlyExecV1
-        }
-        rejentt_sandbox::NetworkRequirement::RestrictedEgress => {
-            ProcessExecutionProfile::RestrictedEgressReadOnlyExecV1
-        }
-        _ => ProcessExecutionProfile::OfflineReadOnlyExecV1,
-    }
-}
-
-pub(crate) fn direct_exec_profile(
-    requirements: &rejentt_sandbox::ValidatedExecutionRequirements,
-) -> ProcessExecutionProfile {
-    if requirements.workspace() == rejentt_sandbox::WorkspaceRequirement::BoundedCopyV1 {
-        ProcessExecutionProfile::OfflineBoundedWorkspaceExecV1
-    } else {
-        read_only_profile_for_network(requirements.network())
     }
 }
