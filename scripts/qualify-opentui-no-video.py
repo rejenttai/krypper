@@ -56,13 +56,13 @@ int main(void) {
 """
 
 
-def run(args, *, cwd=None, capture=False, env=None, label=None):
+def run(args, *, cwd=None, capture=False, env=None, label=None, timeout=780):
     if label:
         print(f"Inspecting {label}", flush=True)
     return subprocess.run(
         [str(a) for a in args], cwd=cwd, check=True, text=True, env=env,
         stdout=subprocess.PIPE if capture else None,
-        timeout=780,
+        timeout=timeout,
     ).stdout
 
 
@@ -229,7 +229,7 @@ def qualify_rust(root, work, upstream, output, archive_sha, host):
                  "--opentui-preview", "--keyboard-probe",
                  built / "examples/tui_windows_key_probe.exe"], cwd=pair)
         else:
-            run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair)
+            run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair, timeout=120)
             env["REJENTT_TEST_PAIRED_CLI"] = str(cli)
             run([*cargo, "test", *renderer, "--test", "checkpoint", "--", "--ignored"], cwd=root, env=env)
     finally:

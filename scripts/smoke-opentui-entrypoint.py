@@ -2,13 +2,11 @@
 """Exercise installed rejentt in a disposable native Unix PTY."""
 from contextlib import contextmanager
 import errno
-import fcntl
 import json
 import os
 from pathlib import Path
 import pty
 import select
-import signal
 import subprocess
 import sys
 import tempfile
@@ -36,48 +34,45 @@ def read_until(fd, data, marker, timeout=12):
     assert marker in data, f"missing {marker!r}: {bytes(data[-1000:])!r}"
 
 
+# Attach the controlling terminal after a fresh interpreter has exec'd, rather
+# than running Python runtime operations in the forked parent state on macOS.
+PTY_EXEC = """
+import fcntl
+import os
+import sys
+import termios
+
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+os.execve(sys.argv[1], sys.argv[1:], os.environ)
+"""
+
+
 @contextmanager
 def native_terminal(binary, args, workspace, env, inherited=()):
+    mode = args[1] if args[:1] == ["--take-terminal"] and len(args) > 1 else "(default)"
+    print(f"PTY: opening {Path(binary).name} {mode}", flush=True)
     fd, slave = pty.openpty()
-    original_mode = termios.tcgetattr(slave)
-    termios.tcsetwinsize(slave, (44, 140))
-    child = os.fork()
-    if child == 0:
-        try:
-            os.close(fd)
-            os.setsid()
-            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
-            for stdio in (0, 1, 2):
-                os.dup2(slave, stdio)
-            if slave > 2:
-                os.close(slave)
-            os.chdir(workspace)
-            for descriptor in inherited:
-                os.set_inheritable(descriptor, True)
-            os.execve(binary, [binary, *args], env)
-        finally:
-            os._exit(127)
+    child = None
     try:
+        original_mode = termios.tcgetattr(slave)
+        termios.tcsetwinsize(slave, (44, 140))
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", PTY_EXEC, binary, *args],
+            stdin=slave, stdout=slave, stderr=slave, pass_fds=tuple(inherited),
+            start_new_session=True, cwd=workspace, env=env,
+        )
+        print("PTY: child started; waiting for the terminal transcript", flush=True)
         yield fd
-        end = time.monotonic() + 5
-        while time.monotonic() < end:
-            pid, status = os.waitpid(child, os.WNOHANG)
-            if pid:
-                child = None
-                assert os.waitstatus_to_exitcode(status) == 0
-                assert termios.tcgetattr(slave) == original_mode, "OpenTUI did not restore terminal mode"
-                return
-            time.sleep(0.05)
-        raise AssertionError("OpenTUI did not exit")
+        assert child.wait(timeout=5) == 0, "OpenTUI did not exit successfully"
+        assert termios.tcgetattr(slave) == original_mode, "OpenTUI did not restore terminal mode"
     finally:
-        if child is not None:
-            try:
-                os.kill(child, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            os.waitpid(child, 0)
-        os.close(slave)
-        os.close(fd)
+        try:
+            if child is not None and child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+        finally:
+            os.close(slave)
+            os.close(fd)
 
 
 def smoke_viewers(binary, workspace, env):
@@ -253,6 +248,7 @@ def main():
             [binary, "--help"], cwd=workspace, env=env, capture_output=True, timeout=10
         )
         assert result.returncode == 0 and b"usage:" in result.stdout.lower()
+        print("PASS: headless CLI help", flush=True)
         with native_terminal(binary, [], workspace, env) as fd:
             data = bytearray()
             read_until(fd, data, b"\x1b[?1049h")
