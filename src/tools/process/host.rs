@@ -2146,7 +2146,7 @@ mod tests {
                 "--silent".into(),
                 "--output".into(),
                 "/dev/null".into(),
-                format!("http://127.0.0.1:{port}/").into(),
+                format!("http://127.0.0.1:{port}/"),
             ],
             workspace.path().display().to_string(),
         )
@@ -2212,7 +2212,7 @@ mod tests {
                 "/dev/null".into(),
                 "--noproxy".into(),
                 "*".into(),
-                format!("http://127.0.0.1:{port}/").into(),
+                format!("http://127.0.0.1:{port}/"),
             ],
             workspace.path().display().to_string(),
         )
