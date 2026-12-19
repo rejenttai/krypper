@@ -2,8 +2,8 @@ use super::super::{workspace_action_name, GoalTurnError, WorkspaceAction};
 use super::TurnExtensions;
 use crate::task_lifecycle::TaskSession;
 use crate::tools::permission_policy::{
-    classify_registered_operation, decide_with_execution_policy, EffectClass, PermissionDecision,
-    TaskExecutionPolicy,
+    classify_registered_operation, decide_exec_command_with_execution_policy,
+    decide_with_execution_policy, EffectClass, PermissionDecision, TaskExecutionPolicy,
 };
 #[cfg(test)]
 use crate::tools::permission_policy::{decide, PermissionMode};
@@ -487,7 +487,7 @@ impl<'a> ActionPermissionGate<'a> {
             });
         }
 
-        match self.decide(effect) {
+        match self.decide_action(action, effect) {
             PermissionDecision::Allow => Ok(false),
             PermissionDecision::Deny => Err(GoalTurnError::PermissionDenied {
                 action: action_name,
@@ -520,8 +520,8 @@ impl<'a> ActionPermissionGate<'a> {
                 return PermissionDecision::Deny;
             }
             return match effect {
-                EffectClass::ProcessExecution
-                | EffectClass::SandboxedOfflineProcess
+                EffectClass::ProcessExecution => decide(mode, effect),
+                EffectClass::SandboxedOfflineProcess
                 | EffectClass::SandboxEscalation
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript
@@ -531,6 +531,21 @@ impl<'a> ActionPermissionGate<'a> {
             };
         }
         decide_with_execution_policy(self.policy, effect)
+    }
+
+    fn decide_action(&self, action: &WorkspaceAction, effect: EffectClass) -> PermissionDecision {
+        #[cfg(test)]
+        if self.legacy_mode.is_some() {
+            return self.decide(effect);
+        }
+
+        if let WorkspaceAction::ExecCommand { request } = action {
+            return decide_exec_command_with_execution_policy(
+                self.policy,
+                request.has_dangerous_or_unclassified_command(),
+            );
+        }
+        self.decide(effect)
     }
 }
 
@@ -677,18 +692,18 @@ mod work_mode_tests {
 
         let cases = [
             (ApprovalPolicy::UnlessTrusted, true, true),
-            (ApprovalPolicy::OnRequest, true, true),
+            (ApprovalPolicy::OnRequest, true, false),
             (
                 ApprovalPolicy::Granular(GranularApprovalPolicy {
                     sandbox_approval: true,
                     ..GranularApprovalPolicy::default()
                 }),
                 true,
-                true,
+                false,
             ),
             (
                 ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
-                false,
+                true,
                 false,
             ),
             (ApprovalPolicy::Never, true, false),
@@ -743,6 +758,87 @@ mod work_mode_tests {
                     .is_some(),
                 expected_allow,
                 "only an allowed decision receives an exact sandbox grant: {approval:?}"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn codex_dangerous_command_review_runs_before_full_access_dispatch() {
+        use crate::core::task::{TaskState, TurnState};
+        use crate::tools::permission_policy::{
+            ApprovalPolicy, GranularApprovalPolicy, NetworkPolicy, ProcessResourcePolicy,
+            SandboxMode,
+        };
+
+        let cases = [
+            (ApprovalPolicy::UnlessTrusted, true, true),
+            (ApprovalPolicy::OnRequest, true, true),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: true,
+                    ..GranularApprovalPolicy::default()
+                }),
+                true,
+                true,
+            ),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                true,
+                true,
+            ),
+            (ApprovalPolicy::Never, false, false),
+        ];
+
+        for (approval, expected_allow, expect_prompt) in cases {
+            let workspace = tempfile::tempdir().expect("workspace fixture");
+            let mut session =
+                TaskSession::new_in_workspace(workspace.path()).expect("workspace session");
+            let task_id = session.create_task("dangerous command review").id();
+            let turn_id = {
+                let task = session.get_task_mut(task_id).expect("task");
+                task.transition(TaskState::Running).expect("running task");
+                let turn_id = task.create_turn().expect("turn");
+                task.transition_turn(turn_id, TurnState::Running)
+                    .expect("running turn");
+                turn_id
+            };
+            let policy = TaskExecutionPolicy {
+                approval,
+                sandbox: SandboxMode::DangerFullAccess,
+                network: NetworkPolicy::Enabled,
+                resources: ProcessResourcePolicy::ReferenceDefaults,
+            };
+            session
+                .set_task_execution_policy(task_id, policy, true)
+                .expect("install approval policy");
+            let action = WorkspaceAction::ExecCommand {
+                request: crate::tools::process::HostProcessRequest::new_shell(
+                    "rm -f /tmp/rejentt-classifier-fixture".into(),
+                    None,
+                    Some("bash".into()),
+                    Some(false),
+                )
+                .expect("shell request"),
+            };
+            let prompt_calls = std::cell::Cell::new(0);
+            let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+                prompt_calls.set(prompt_calls.get() + 1);
+                Ok(true)
+            };
+            let mut gate =
+                ActionPermissionGate::with_execution_policy(policy, false, Some(&mut prompt));
+
+            let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
+
+            assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
+            assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
+            assert_eq!(
+                session
+                    .sandboxed_exec_command_cancellation(task_id)
+                    .is_some(),
+                false,
+                "full access uses its separately confirmed host route"
             );
         }
     }

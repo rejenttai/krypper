@@ -81,6 +81,13 @@ fn detect_shell_type(value: &str) -> Option<ShellType> {
     }
 }
 
+pub(super) fn is_posix_shell(value: &str) -> bool {
+    matches!(
+        detect_shell_type(value),
+        Some(ShellType::Zsh | ShellType::Bash | ShellType::Sh)
+    )
+}
+
 fn resolve_type(kind: ShellType) -> Option<Shell> {
     let candidates: &[&str] = match kind {
         ShellType::Zsh => &["zsh", "/bin/zsh"],

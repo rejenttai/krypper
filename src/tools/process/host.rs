@@ -4,6 +4,7 @@
 //! remains literal. Shell text is accepted only through the separate Codex-compatible command
 //! request and only reaches the host after TaskSession's Full Access authorization.
 
+mod command_safety;
 mod shell;
 #[cfg(windows)]
 mod windows;
@@ -240,6 +241,23 @@ impl HostProcessRequest {
                 login,
             } => shell::command(shell.as_deref(), command, login.unwrap_or(true)),
         }
+    }
+
+    /// Return the exact argv shape used by the selected host command runner for Codex's
+    /// command-safety classifier. If the platform command cannot be represented as UTF-8, the
+    /// caller treats it as unclassified and requires approval.
+    pub(crate) fn command_safety_argv(&self) -> Option<Vec<String>> {
+        let command = self.command().ok()?;
+        std::iter::once(command.get_program())
+            .chain(command.get_args())
+            .map(|part| part.to_str().map(str::to_owned))
+            .collect()
+    }
+
+    pub(crate) fn has_dangerous_or_unclassified_command(&self) -> bool {
+        self.command_safety_argv().is_none_or(|argv| {
+            command_safety::is_dangerous_command::dangerous_command_match(&argv).is_some()
+        })
     }
 }
 
@@ -3199,6 +3217,33 @@ mod tests {
 
         assert_eq!(request.executable(), "/usr/bin/printf");
         assert_eq!(request.arguments()[1], "literal; text");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_command_classifier_covers_direct_argv_and_wrapped_shell_commands() {
+        let direct =
+            HostProcessRequest::new("rm".into(), vec!["-rf".into(), "/".into()], "/tmp".into())
+                .expect("valid direct argv");
+        assert!(direct.has_dangerous_or_unclassified_command());
+
+        let wrapped_shell = HostProcessRequest::new_shell(
+            "env TARGET=/tmp/example rm -f /tmp/example".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(wrapped_shell.has_dangerous_or_unclassified_command());
+
+        let ordinary_shell = HostProcessRequest::new_shell(
+            "printf '%s' safe".into(),
+            None,
+            Some("/bin/bash".into()),
+            Some(false),
+        )
+        .expect("valid shell request");
+        assert!(!ordinary_shell.has_dangerous_or_unclassified_command());
     }
 
     #[cfg(unix)]

@@ -305,13 +305,9 @@ impl LocalTask {
     pub(super) fn composer_mode(&self) -> super::view::ComposerMode {
         match self {
             Self::Read(_) => super::view::ComposerMode::LocalRead,
-            Self::SessionChat(_, selection) | Self::SessionChatFixture(_, selection) => {
-                super::view::ComposerMode::LocalModel(
-                    selection
-                        .active_route()
-                        .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
-                )
-            }
+            Self::SessionChat(_, selection) => session_composer_mode(selection),
+            #[cfg(test)]
+            Self::SessionChatFixture(_, selection) => session_composer_mode(selection),
             #[cfg(test)]
             Self::ModelFixture(_) => super::view::ComposerMode::LocalModel(None),
         }
@@ -319,14 +315,18 @@ impl LocalTask {
 
     pub(super) fn session_model(&self) -> Option<&SessionModelSelection> {
         match self {
-            Self::SessionChat(_, model) | Self::SessionChatFixture(_, model) => Some(model),
+            Self::SessionChat(_, model) => Some(model),
+            #[cfg(test)]
+            Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
     }
 
     pub(super) fn session_model_mut(&mut self) -> Option<&mut SessionModelSelection> {
         match self {
-            Self::SessionChat(_, model) | Self::SessionChatFixture(_, model) => Some(model),
+            Self::SessionChat(_, model) => Some(model),
+            #[cfg(test)]
+            Self::SessionChatFixture(_, model) => Some(model),
             _ => None,
         }
     }
@@ -338,6 +338,14 @@ impl LocalTask {
             Self::SessionChatFixture(..) | Self::ModelFixture(_) => true,
         }
     }
+}
+
+fn session_composer_mode(selection: &SessionModelSelection) -> super::view::ComposerMode {
+    super::view::ComposerMode::LocalModel(
+        selection
+            .active_route()
+            .map(|route| format!("{} / {} | Ask", route.provider, route.model)),
+    )
 }
 
 pub(super) struct RunningRead {

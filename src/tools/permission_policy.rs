@@ -352,7 +352,9 @@ pub(crate) fn decide_with_execution_policy(
             PermissionDecision::Deny
         }
         EffectClass::WorkspaceMutation => sandboxed_effect_decision(policy.approval),
-        EffectClass::ProcessExecution => process_execution_decision(policy),
+        // A process effect without its concrete argv/shell request cannot be evaluated against
+        // Codex's dangerous-command rules. The dispatch gate must call the request-aware method.
+        EffectClass::ProcessExecution => PermissionDecision::Deny,
         EffectClass::FixedOfflineProcess | EffectClass::SandboxedOfflineProcess => {
             granular_decision(policy.approval, |p| p.sandbox_approval)
         }
@@ -382,25 +384,28 @@ fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
     }
 }
 
-/// Codex asks before a command runs under a restricted filesystem profile for `on-request` and
-/// granular approval. `untrusted` always asks; `never` never asks. An unrestricted filesystem
-/// profile does not request sandbox escalation, so those policies do not add a per-command prompt
-/// for `danger-full-access`. TaskSession separately enforces Rejentt's required trusted per-task
-/// confirmation before any host process can start.
-fn process_execution_decision(policy: TaskExecutionPolicy) -> PermissionDecision {
-    if policy.sandbox == SandboxMode::DangerFullAccess {
+/// Evaluate a concrete `exec_command` after Codex's source-derived command classifier runs.
+/// Dangerous commands always require an explicit review; `never` forbids them. Ordinary commands
+/// run under the selected sandbox without a per-command prompt, while Full Access still requires
+/// Rejentt's separate trusted task confirmation before any host process can start.
+pub(crate) fn decide_exec_command_with_execution_policy(
+    policy: TaskExecutionPolicy,
+    dangerous_or_unclassified: bool,
+) -> PermissionDecision {
+    if dangerous_or_unclassified {
         return match policy.approval {
-            ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
-            ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
-                PermissionDecision::Allow
-            }
+            ApprovalPolicy::Never => PermissionDecision::Deny,
+            ApprovalPolicy::UnlessTrusted
+            | ApprovalPolicy::OnRequest
+            | ApprovalPolicy::Granular(_) => PermissionDecision::Ask,
         };
     }
+
     match policy.approval {
-        ApprovalPolicy::UnlessTrusted | ApprovalPolicy::OnRequest => PermissionDecision::Ask,
-        ApprovalPolicy::Granular(settings) if settings.sandbox_approval => PermissionDecision::Ask,
-        ApprovalPolicy::Granular(_) => PermissionDecision::Deny,
-        ApprovalPolicy::Never => PermissionDecision::Allow,
+        ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
+        ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
+            PermissionDecision::Allow
+        }
     }
 }
 
@@ -584,14 +589,14 @@ mod tests {
         assert_eq!(policy.network, NetworkPolicy::Enabled);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
+            super::decide_exec_command_with_execution_policy(policy, false),
             PermissionDecision::Allow,
             "the task session still requires its separate trusted confirmation"
         );
         assert_eq!(
-            super::decide_with_execution_policy(
+            super::decide_exec_command_with_execution_policy(
                 TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted),
-                EffectClass::ProcessExecution
+                false,
             ),
             PermissionDecision::Ask,
             "untrusted approval continues to prompt under full access"
@@ -599,7 +604,7 @@ mod tests {
     }
 
     #[test]
-    fn danger_full_access_matches_codex_unrestricted_process_approval_rules() {
+    fn danger_full_access_matches_codex_command_sensitive_approval_rules() {
         let granular_all = ApprovalPolicy::Granular(GranularApprovalPolicy {
             sandbox_approval: true,
             rules: true,
@@ -608,22 +613,44 @@ mod tests {
             mcp_elicitations: true,
         });
         let cases = [
-            (ApprovalPolicy::UnlessTrusted, PermissionDecision::Ask),
-            (ApprovalPolicy::OnRequest, PermissionDecision::Allow),
-            (granular_all, PermissionDecision::Allow),
+            (
+                ApprovalPolicy::UnlessTrusted,
+                PermissionDecision::Ask,
+                PermissionDecision::Ask,
+            ),
+            (
+                ApprovalPolicy::OnRequest,
+                PermissionDecision::Allow,
+                PermissionDecision::Ask,
+            ),
+            (
+                granular_all,
+                PermissionDecision::Allow,
+                PermissionDecision::Ask,
+            ),
             (
                 ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                 PermissionDecision::Allow,
+                PermissionDecision::Ask,
             ),
-            (ApprovalPolicy::Never, PermissionDecision::Allow),
+            (
+                ApprovalPolicy::Never,
+                PermissionDecision::Allow,
+                PermissionDecision::Deny,
+            ),
         ];
 
-        for (approval, expected) in cases {
+        for (approval, safe_expected, dangerous_expected) in cases {
             let policy = TaskExecutionPolicy::danger_full_access(approval);
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
-                expected,
-                "the approval policy remains independent of the unrestricted sandbox mode"
+                super::decide_exec_command_with_execution_policy(policy, false),
+                safe_expected,
+                "the selected approval policy applies to an ordinary full-access command"
+            );
+            assert_eq!(
+                super::decide_exec_command_with_execution_policy(policy, true),
+                dangerous_expected,
+                "Codex asks to review dangerous commands and forbids them under never"
             );
         }
     }
@@ -637,8 +664,13 @@ mod tests {
         };
 
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
+            super::decide_exec_command_with_execution_policy(policy, false),
             PermissionDecision::Allow
+        );
+        assert_eq!(
+            super::decide_exec_command_with_execution_policy(policy, true),
+            PermissionDecision::Deny,
+            "never forbids a dangerous command without widening the sandbox"
         );
         assert_eq!(
             super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
@@ -667,13 +699,18 @@ mod tests {
                 "contained writes are decided by the workspace sandbox"
             );
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
+                super::decide_exec_command_with_execution_policy(policy, false),
+                PermissionDecision::Allow,
+                "ordinary commands run under the selected workspace sandbox"
+            );
+            assert_eq!(
+                super::decide_exec_command_with_execution_policy(policy, true),
                 if approval == ApprovalPolicy::Never {
-                    PermissionDecision::Allow
+                    PermissionDecision::Deny
                 } else {
                     PermissionDecision::Ask
                 },
-                "the selected approval policy applies without widening the sandbox"
+                "dangerous commands require a prompt or are forbidden"
             );
         }
         let untrusted = TaskExecutionPolicy {
@@ -681,7 +718,7 @@ mod tests {
             ..sandbox
         };
         assert_eq!(
-            super::decide_with_execution_policy(untrusted, EffectClass::ProcessExecution),
+            super::decide_exec_command_with_execution_policy(untrusted, false),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -690,15 +727,15 @@ mod tests {
             "the pinned untrusted policy prompts for workspace mutations too"
         );
         assert_eq!(
-            super::decide_with_execution_policy(
+            super::decide_exec_command_with_execution_policy(
                 TaskExecutionPolicy {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                     ..sandbox
                 },
-                EffectClass::ProcessExecution
+                false,
             ),
-            PermissionDecision::Deny,
-            "granular mode rejects sandbox approval when that category is disabled"
+            PermissionDecision::Allow,
+            "ordinary contained commands do not need a sandbox override prompt"
         );
         assert_eq!(
             super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation),
@@ -978,7 +1015,8 @@ mod tests {
         );
         assert_eq!(
             super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
-            PermissionDecision::Allow
+            PermissionDecision::Deny,
+            "a process effect without its exact command cannot bypass classification"
         );
         assert_eq!(
             super::decide_with_execution_policy(policy, EffectClass::FixedOfflineProcess),
