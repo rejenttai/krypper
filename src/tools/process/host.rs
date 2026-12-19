@@ -1934,7 +1934,6 @@ mod tests {
     #[test]
     fn cancelled_sandbox_exec_uses_its_own_result_contract() {
         use super::run_sandboxed_exec_command_observed;
-        use crate::test_support::TempDir;
         use crate::tools::process::discard_process_output;
         use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
         use std::fs;
@@ -2029,12 +2028,24 @@ mod tests {
             "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
         );
 
-        let temporary = TempDir::with_prefix("rejentt-real-macos-exec-");
-        let workspace_path = temporary.join("workspace");
+        // Keep the workspace outside Seatbelt's allowed system temp root. A tempfile under
+        // std::env::temp_dir() would be writable by design and could not test read-only mode.
+        let temporary = tempfile::Builder::new()
+            .prefix("rejentt-real-macos-exec-")
+            .tempdir_in("/private/tmp")
+            .expect("create macOS sandbox fixture outside the allowed temp root");
+        let temporary_path = temporary.path();
+        let workspace_path = temporary_path.join("workspace");
+        let allowed_temp_root = fs::canonicalize(std::env::temp_dir()).unwrap();
+        let fixture_root = fs::canonicalize(temporary_path).unwrap();
+        assert!(
+            !fixture_root.starts_with(&allowed_temp_root),
+            "workspace fixture must be outside Seatbelt's writable temp root"
+        );
         fs::create_dir_all(workspace_path.join(".git")).unwrap();
         fs::write(workspace_path.join("note.txt"), "original").unwrap();
         fs::write(workspace_path.join(".git/config"), "protected").unwrap();
-        let outside_canary = temporary.join("outside-canary.txt");
+        let outside_canary = temporary_path.join("outside-canary.txt");
         fs::write(&outside_canary, "outside remains private").unwrap();
         fs::hard_link(&outside_canary, workspace_path.join("linked-canary.txt")).unwrap();
         #[cfg(unix)]
