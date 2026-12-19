@@ -28,11 +28,13 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def member_bytes(archive, name):
-    entries = subprocess.check_output(["ar", "t", str(archive)], text=True).splitlines()
+def member_bytes(archive, name, *, full_path=False):
+    list_mode, read_mode = ("tP", "pP") if full_path else ("t", "p")
+    entries = subprocess.check_output(["ar", list_mode, str(archive)], text=True,
+                                      stderr=subprocess.DEVNULL).splitlines()
     if entries.count(name) != 1:
         return None
-    return subprocess.check_output(["ar", "p", str(archive), name])
+    return subprocess.check_output(["ar", read_mode, str(archive), name], stderr=subprocess.DEVNULL)
 
 
 def archive_text_definitions(archive):
@@ -107,10 +109,10 @@ def inspect(link_map, archive, binary, *, link_cwd):
                     linked_definitions[linked_archive] = archive_text_definitions(linked_archive)
             if linked_definitions[linked_archive].get(symbol) != [mapped_member]:
                 continue
-            original_object = member_bytes(archive, pinned_member)
+            original_object = member_bytes(archive, pinned_member, full_path=True)
             if not original_object:
                 continue
-            if linked_archive != archive.resolve() and member_bytes(linked_archive, mapped_member) != original_object:
+            if linked_archive != archive.resolve() and member_bytes(linked_archive, mapped_member, full_path=True) != original_object:
                 continue
             # Do not expose arbitrary generated basenames or runner paths.
             standard = {obj, Path(upstream).name + ".o"}
@@ -130,6 +132,62 @@ def inspect(link_map, archive, binary, *, link_cwd):
             "binary_sha256": digest(binary), "archive_sha256": digest(archive),
             "link_map_sha256": digest(link_map), "witnesses": result,
             "symbol_diagnostics": diagnostics}
+
+
+def executable_text(binary, host):
+    """Return virtual address, size, and digest of executable text."""
+    if host == "Linux":
+        output = subprocess.check_output(["readelf", "-SW", str(binary)], text=True)
+        rows = re.findall(
+            r"^\s*\[\s*\d+\]\s+\.text\s+PROGBITS\s+([0-9a-f]+)\s+([0-9a-f]+)\s+"
+            r"([0-9a-f]+)\s+[0-9a-f]+\s+[A-Z]*X[A-Z]*\s+",
+            output, re.MULTILINE | re.IGNORECASE,
+        )
+        spans = [tuple(int(x, 16) for x in row) for row in rows]
+    elif host == "Darwin":
+        # otool output may also include archive/member names. Only read fields
+        # from the executable's unique __TEXT,__text section block.
+        output = subprocess.check_output(["otool", "-l", str(binary)], text=True)
+        blocks = re.split(r"^\s*Section\s*$", output, flags=re.MULTILINE)
+        spans = []
+        for block in blocks[1:]:
+            block = re.split(r"^Load command \d+\s*$", block, maxsplit=1, flags=re.MULTILINE)[0]
+            fields = dict(re.findall(r"^\s*(sectname|segname|addr|size|offset)\s+(\S+)\s*$",
+                                     block, flags=re.MULTILINE))
+            if (fields.get("segname"), fields.get("sectname")) == ("__TEXT", "__text"):
+                spans.append((int(fields["addr"], 16), int(fields["offset"], 10), int(fields["size"], 16)))
+    else:
+        raise ValueError("unsupported executable text format")
+    if len(spans) != 1:
+        raise ValueError("expected exactly one executable text section")
+    address, offset, size = spans[0]
+    if size <= 0 or offset < 0 or offset + size > binary.stat().st_size:
+        raise ValueError("executable text section is outside the file")
+    with binary.open("rb") as stream:
+        stream.seek(offset)
+        code = stream.read(size)
+    if len(code) != size:
+        raise ValueError("incomplete executable text section")
+    return address, size, hashlib.sha256(code).hexdigest()
+
+
+def bind_packaged_binary(report, binary, packaged, host):
+    report["packaged_binary_sha256"] = digest(packaged)
+    if host == "Windows":
+        if report["packaged_binary_sha256"] != report["binary_sha256"]:
+            raise ValueError("packaged executable differs from linker output")
+        report["package_binding"] = "complete file identity"
+        return
+    # Unix packaging strips debug info and may resign the executable; whole
+    # file hashes must be recorded, but only the linked code should be equal.
+    linked = executable_text(binary, host)
+    if linked != executable_text(packaged, host):
+        raise ValueError("packaged executable text differs from linker output")
+    address, size, sha256 = linked
+    if any(not address <= int(w["address"], 16) < address + size for w in report["witnesses"]):
+        raise ValueError("retained witness is outside packaged executable text")
+    report["package_binding"] = "executable text identity and unchanged virtual address"
+    report["executable_text_sha256"] = sha256
 
 
 def darwin_live_rows(text):
@@ -180,7 +238,7 @@ def inspect_darwin(link_map, archive, binary, *, link_cwd):
         if len(fields) >= 3 and fields[1] in {"T", "t"}:
             definitions.setdefault(fields[0], []).append(int(fields[2], 16))
     witnesses = []
-    for address, symbol, (origin, obj) in darwin_live_rows(link_map.read_text()):
+    for address, symbol, (origin, obj) in darwin_live_rows(link_map.read_text(encoding="utf-8", errors="replace")):
         if symbol[1:] not in WITNESSES or definitions.get(symbol) != [address]:
             continue
         notice, expected, upstream = WITNESSES[symbol[1:]]
@@ -239,7 +297,5 @@ if __name__ == "__main__":
                   "witnesses": []}
     else:
         raise ValueError("unqualified native evidence host")
-    report["packaged_binary_sha256"] = digest(args.packaged_binary)
-    if report["packaged_binary_sha256"] != report["binary_sha256"]:
-        raise ValueError("packaged executable differs from linker output")
+    bind_packaged_binary(report, args.binary, args.packaged_binary, host)
     print(json.dumps(report, indent=2, sort_keys=True))

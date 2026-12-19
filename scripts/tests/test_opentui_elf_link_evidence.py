@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from opentui_elf_link_evidence import inspect
+from opentui_elf_link_evidence import bind_packaged_binary, digest, inspect
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and all(shutil.which(tool) for tool in
@@ -78,7 +78,10 @@ class LinkWitness(unittest.TestCase):
 
             run("cc", "-c", "webp.c", "-o", "generated-Zig-f68a.o")
             shutil.copyfile(root / "generated-Zig-f68a.o", root / "generated-Rust-8516.o")
-            run("ar", "rcs", "libopentui.a", "generated-Zig-f68a.o")
+            zig_object = pathlib.Path(".zig-cache/o/generated-Zig-f68a.o")
+            (root / zig_object).parent.mkdir(parents=True)
+            (root / "generated-Zig-f68a.o").rename(root / zig_object)
+            run("ar", "rcsP", "libopentui.a", str(zig_object))
             rlib = "librejentt_opentui_sys_no_video-0123abcd.rlib"
             run("ar", "rcs", rlib, "generated-Rust-8516.o")
             run("cc", "-fuse-ld=bfd", "main.c", rlib, "-Wl,-Map,live.map", "-o", "live")
@@ -91,5 +94,24 @@ class LinkWitness(unittest.TestCase):
             self.assertEqual(report["witnesses"][0]["archive_member"], "generated-name")
             self.assertNotIn("generated-Zig", str(report))
             self.assertNotIn("generated-Rust", str(report))
-            run("ar", "rcs", "libopentui.a", "generated-Rust-8516.o")
+            run("ar", "rcsP", "libopentui.a", "generated-Rust-8516.o")
             self.assertEqual(witness()["witnesses"], [])
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("readelf", "strip")), "requires GNU binutils")
+    def test_stripped_package_preserves_executable_text(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            source = root / "main.c"
+            source.write_text("int main(void) { return 7; }\n")
+            built, packaged = root / "built", root / "packaged"
+            subprocess.run(["cc", "-g", str(source), "-o", str(built)], check=True)
+            shutil.copyfile(built, packaged)
+            subprocess.run(["strip", "--strip-debug", str(packaged)], check=True)
+            report = {"binary_sha256": digest(built), "witnesses": []}
+            self.assertNotEqual(digest(built), digest(packaged))
+            bind_packaged_binary(report, built, packaged, "Linux")
+            self.assertIn("executable_text_sha256", report)
+            source.write_text("int main(void) { return 9; }\n")
+            subprocess.run(["cc", "-g", str(source), "-o", str(packaged)], check=True)
+            with self.assertRaisesRegex(ValueError, "text differs"):
+                bind_packaged_binary(report, built, packaged, "Linux")

@@ -7,7 +7,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from opentui_elf_link_evidence import darwin_live_rows, inspect_darwin
+from opentui_elf_link_evidence import bind_packaged_binary, darwin_live_rows, inspect_darwin
 
 
 class DarwinMap(unittest.TestCase):
@@ -34,7 +34,7 @@ class DarwinMap(unittest.TestCase):
             darwin_live_rows(report.replace("# Sections:", "[ 1] /other.a(YGNode.cpp.o)\n# Sections:"))
 
     @unittest.skipUnless(platform.system() == "Darwin" and platform.machine() == "arm64" and
-                         all(shutil.which(tool) for tool in ("cc", "c++", "ar", "nm")),
+                         all(shutil.which(tool) for tool in ("cc", "c++", "ar", "nm", "otool", "strip", "codesign")),
                          "requires native macOS arm64 Apple linker and tools")
     def test_real_apple_link_and_member_hash(self):
         with tempfile.TemporaryDirectory() as work:
@@ -62,6 +62,12 @@ class DarwinMap(unittest.TestCase):
                                       root / "renderer", link_cwd=root)
 
             report = inspect()
+            packaged = root / "packaged"
+            shutil.copyfile(root / "renderer", packaged)
+            run("strip", "-S", "packaged")
+            run("codesign", "--force", "--sign", "-", "packaged")
+            bind_packaged_binary(report, root / "renderer", packaged, "Darwin")
+            self.assertIn("executable_text_sha256", report)
             self.assertEqual([item["defined_text_symbol"] for item in report["witnesses"]],
                              ["YGNodeNewWithConfig"])
             self.assertNotIn(str(root), str(report))
