@@ -2052,8 +2052,7 @@ mod tests {
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf 'rejentt-read-only-payload-started\\n'; set -e; printf changed > note.txt"
-                    .into(),
+                "printf 'rejentt-read-only-payload-started\\n'; if printf changed > note.txt; then printf 'rejentt-read-only-write-allowed\\n'; exit 13; fi; printf 'rejentt-read-only-write-denied\\n'".into(),
             ],
             workspace.path().display().to_string(),
         )
@@ -2066,13 +2065,20 @@ mod tests {
             allow_spawn(),
             &mut discard_process_output,
         );
-        assert!(
-            matches!(read_only.outcome, ProcessOutcome::Exited(code) if code != 0),
-            "read-only fixture requires the started payload to fail on its denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        let read_only_canary = fs::read_to_string(workspace_path.join("note.txt")).unwrap();
+        assert_eq!(
+            read_only_canary, "original",
+            "read-only Seatbelt execution changed the workspace canary: {read_only:?}"
         );
         assert_eq!(
-            read_only.stdout, "rejentt-read-only-payload-started\n",
-            "a stdout marker must prove the payload ran under the requested profile: {read_only:?}"
+            read_only.outcome,
+            ProcessOutcome::Exited(0),
+            "read-only fixture requires a completed payload whose workspace write was denied; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert_eq!(
+            read_only.stdout,
+            "rejentt-read-only-payload-started\nrejentt-read-only-write-denied\n",
+            "payload markers must prove both execution and denial of the workspace write: {read_only:?}"
         );
         assert!(read_only.cleanup_confirmed, "{read_only:?}");
         assert_eq!(
