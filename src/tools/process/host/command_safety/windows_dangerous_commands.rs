@@ -46,7 +46,7 @@ fn is_dangerous_powershell(command: &[String]) -> bool {
 }
 
 /// Whether strictly lowered commands can be classified independently of the rest of the script.
-pub fn powershell_commands_are_independent(script: &str, commands: &[Vec<String>]) -> bool {
+fn powershell_commands_are_independent(script: &str, commands: &[Vec<String>]) -> bool {
     // Deliberately keep even quoted pipes and `||` chains on the existing path. Do not
     // model pipeline data, command rebinding, or strings that may execute using script state.
     !script.contains('|')

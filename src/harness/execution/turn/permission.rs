@@ -843,11 +843,10 @@ mod work_mode_tests {
 
             assert_eq!(matches!(result, Ok(None)), expected_allow, "{approval:?}");
             assert_eq!(prompt_calls.get() == 1, expect_prompt, "{approval:?}");
-            assert_eq!(
+            assert!(
                 session
                     .sandboxed_exec_command_cancellation(task_id)
-                    .is_some(),
-                false,
+                    .is_none(),
                 "full access uses its separately confirmed host route"
             );
         }
