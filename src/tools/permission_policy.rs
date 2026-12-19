@@ -539,6 +539,14 @@ mod tests {
                 ApprovalPolicy::Never,
             ]
         );
+        assert!(
+            ApprovalPolicy::parse("full-access").is_err(),
+            "Full Access is selected on the sandbox axis, not as a fifth approval mode"
+        );
+        assert!(
+            PermissionMode::parse("full-access").is_err(),
+            "the legacy permission-mode alias must not restore the removed Full Access preset"
+        );
         assert_eq!(
             [
                 SandboxMode::parse("read-only").unwrap(),
