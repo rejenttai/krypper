@@ -27,6 +27,8 @@ use std::process::Command;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::atomic::AtomicBool;
 #[cfg(unix)]
+use std::sync::atomic::AtomicI32;
+#[cfg(unix)]
 use std::sync::atomic::AtomicU8;
 #[cfg(unix)]
 use std::sync::atomic::Ordering;
@@ -344,6 +346,7 @@ impl ProcessGroupWatchdog {
         cancelled: Arc<AtomicBool>,
         started: Instant,
         wall_limit: Duration,
+        nested_process_group: Option<NestedProcessGroup>,
     ) -> io::Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let outcome = Arc::new(AtomicU8::new(0));
@@ -364,6 +367,9 @@ impl ProcessGroupWatchdog {
                 };
                 if exit_code != 0 {
                     worker_outcome.store(exit_code, Ordering::SeqCst);
+                    if let Some(nested_process_group) = &nested_process_group {
+                        nested_process_group.terminate();
+                    }
                     let group = process_group as libc::pid_t;
                     // SAFETY: this targets the process group created for this unreaped child.
                     unsafe {
@@ -394,6 +400,86 @@ impl ProcessGroupWatchdog {
             let _ = worker.join();
         }
         self.outcome()
+    }
+}
+
+/// A process group created inside a native sandbox session. Bubblewrap's `--new-session`
+/// deliberately detaches the payload from the host process group, so cancellation must target
+/// the namespace child reported over Bubblewrap's private status pipe as well as the outer bwrap.
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct NestedProcessGroup {
+    host_pid: Arc<AtomicI32>,
+}
+
+#[cfg(unix)]
+impl NestedProcessGroup {
+    const STATUS_PENDING: i32 = 0;
+    const STATUS_NO_CHILD: i32 = -1;
+    const STATUS_UNKNOWN: i32 = -2;
+
+    fn new() -> Self {
+        Self {
+            host_pid: Arc::new(AtomicI32::new(Self::STATUS_PENDING)),
+        }
+    }
+
+    fn publish_host_pid(&self, host_pid: i32) -> bool {
+        if host_pid <= 0 {
+            return false;
+        }
+        match self.host_pid.compare_exchange(
+            Self::STATUS_PENDING,
+            host_pid,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) => true,
+            Err(existing) => existing == host_pid,
+        }
+    }
+
+    fn finish_status(&self, complete: bool) {
+        let terminal = if complete {
+            Self::STATUS_NO_CHILD
+        } else {
+            Self::STATUS_UNKNOWN
+        };
+        let _ = self.host_pid.compare_exchange(
+            Self::STATUS_PENDING,
+            terminal,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+    }
+
+    fn terminate(&self) {
+        let host_pid = self.host_pid.load(Ordering::SeqCst);
+        let Ok(host_pid) = u32::try_from(host_pid) else {
+            return;
+        };
+        if !signal_process_group(host_pid, 0).is_ok_and(|exists| exists) {
+            return;
+        }
+        let _ = signal_process_group(host_pid, libc::SIGKILL);
+        // The Bubblewrap status pipe reports its unreaped PID-namespace child in the host PID
+        // namespace. Keep the PID-1 child alive under bwrap's wait until this exact signal is
+        // sent; exiting namespace PID 1 also makes the kernel kill remaining namespace tasks.
+        // SAFETY: the PID came from the trusted Bubblewrap status pipe and stays unreaped until
+        // Bubblewrap's monitor reaps it, preventing the PID from being reused during cleanup.
+        unsafe {
+            libc::kill(host_pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+
+    fn cleaned(&self) -> bool {
+        match self.host_pid.load(Ordering::SeqCst) {
+            Self::STATUS_NO_CHILD => true,
+            host_pid if host_pid > 0 => {
+                signal_process_group(host_pid as u32, 0).is_ok_and(|exists| !exists)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -567,6 +653,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
             }
             Err(error) => return setup_failed(error.to_string()),
         };
+    let status_monitor = match BubblewrapStatusMonitor::start(status_reader) {
+        Ok(monitor) => monitor,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let nested_process_group = status_monitor.nested_process_group();
     let started = Instant::now();
     let run_id = uuid::Uuid::new_v4();
     let mut command = command;
@@ -586,8 +677,9 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        nested_process_group: Some(nested_process_group),
     });
-    let bubblewrap_status = read_bubblewrap_status(status_reader);
+    let bubblewrap_status = status_monitor.finish();
     result.sandbox_evidence = Some(
         rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
             filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
@@ -624,32 +716,100 @@ struct BubblewrapStatus {
 }
 
 #[cfg(target_os = "linux")]
-fn read_bubblewrap_status(reader: std::fs::File) -> BubblewrapStatus {
-    const STATUS_LIMIT: u64 = 16 * 1024;
-    let mut bytes = Vec::new();
-    if reader.take(STATUS_LIMIT).read_to_end(&mut bytes).is_err() {
-        return BubblewrapStatus::default();
+struct BubblewrapStatusMonitor {
+    nested_process_group: NestedProcessGroup,
+    worker: Option<std::thread::JoinHandle<BubblewrapStatus>>,
+}
+
+#[cfg(target_os = "linux")]
+impl BubblewrapStatusMonitor {
+    fn start(reader: std::fs::File) -> io::Result<Self> {
+        let nested_process_group = NestedProcessGroup::new();
+        let process_group_for_reader = nested_process_group.clone();
+        let worker = std::thread::Builder::new()
+            .name("rejentt-bubblewrap-status".into())
+            .spawn(move || read_bubblewrap_status(reader, &process_group_for_reader))?;
+        Ok(Self {
+            nested_process_group,
+            worker: Some(worker),
+        })
     }
+
+    fn nested_process_group(&self) -> NestedProcessGroup {
+        self.nested_process_group.clone()
+    }
+
+    fn finish(mut self) -> BubblewrapStatus {
+        self.worker
+            .take()
+            .and_then(|worker| worker.join().ok())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_bubblewrap_status(
+    reader: std::fs::File,
+    nested_process_group: &NestedProcessGroup,
+) -> BubblewrapStatus {
+    use std::io::BufRead;
+
+    const STATUS_LIMIT: u64 = 16 * 1024;
+    let mut reader = std::io::BufReader::new(reader.take(STATUS_LIMIT));
     let mut status = BubblewrapStatus {
-        complete: true,
         ..BubblewrapStatus::default()
     };
-    for line in bytes.split(|byte| *byte == b'\n') {
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(object) = value.as_object() else {
-            continue;
-        };
-        status.child_started |= object
-            .get("child-pid")
-            .and_then(serde_json::Value::as_i64)
-            .is_some();
-        status.exit_reported |= object
-            .get("exit-code")
-            .and_then(serde_json::Value::as_i64)
-            .is_some();
+    let mut bytes_read = 0_u64;
+    let mut line = Vec::new();
+    let mut complete = true;
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(count) => {
+                bytes_read = bytes_read.saturating_add(count as u64);
+                if bytes_read >= STATUS_LIMIT {
+                    complete = false;
+                }
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                let Ok(value) = serde_json::from_slice::<serde_json::Value>(&line) else {
+                    complete = false;
+                    continue;
+                };
+                let Some(object) = value.as_object() else {
+                    complete = false;
+                    continue;
+                };
+                if let Some(pid) = object.get("child-pid") {
+                    match pid
+                        .as_i64()
+                        .and_then(|pid| i32::try_from(pid).ok())
+                        .filter(|pid| *pid > 0)
+                    {
+                        Some(pid) => {
+                            status.child_started = true;
+                            if !nested_process_group.publish_host_pid(pid) {
+                                complete = false;
+                            }
+                        }
+                        None => complete = false,
+                    }
+                }
+                status.exit_reported |= object
+                    .get("exit-code")
+                    .and_then(serde_json::Value::as_i64)
+                    .is_some();
+            }
+            Err(_) => {
+                complete = false;
+                break;
+            }
+        }
     }
+    status.complete = complete;
+    nested_process_group.finish_status(complete);
     status
 }
 
@@ -905,6 +1065,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        nested_process_group: None,
     });
     drop(status_writer);
     let payload_started = match read_macos_exec_status(status_reader) {
@@ -1243,6 +1404,7 @@ fn run_with_limits_and_observer(
         started,
         run_id,
         profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+        nested_process_group: None,
     })
 }
 
@@ -1257,6 +1419,7 @@ struct PreparedHostProcess<'a> {
     started: Instant,
     run_id: uuid::Uuid,
     profile: crate::ProcessExecutionProfile,
+    nested_process_group: Option<NestedProcessGroup>,
 }
 
 #[cfg(unix)]
@@ -1273,6 +1436,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         started,
         run_id,
         profile,
+        nested_process_group,
     } = prepared;
 
     let spawn: SpawnAction = Box::new(|mut command| command.spawn());
@@ -1313,6 +1477,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
             started,
             output_limit,
             profile,
+            nested_process_group.as_ref(),
             "host process stdout pipe was unavailable",
         );
     };
@@ -1323,6 +1488,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
             started,
             output_limit,
             profile,
+            nested_process_group.as_ref(),
             "host process stderr pipe was unavailable",
         );
     };
@@ -1334,6 +1500,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
             started,
             output_limit,
             profile,
+            nested_process_group.as_ref(),
             "host process output could not be supervised",
         );
     }
@@ -1350,6 +1517,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
         Arc::clone(&cancelled),
         started,
         wall_limit,
+        nested_process_group.clone(),
     ) {
         Ok(watchdog) => watchdog,
         Err(_) => {
@@ -1359,6 +1527,7 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
                 started,
                 output_limit,
                 profile,
+                nested_process_group.as_ref(),
                 "host process watchdog could not be started",
             );
         }
@@ -1451,8 +1620,12 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
     if terminal_outcome.is_none() {
         terminal_outcome = watchdog_outcome;
     }
-    let (status, process_group_cleaned) =
-        terminate_process_group(process_group, &mut child, leader_exited);
+    let (status, process_group_cleaned) = terminate_process_group(
+        process_group,
+        &mut child,
+        leader_exited,
+        nested_process_group.as_ref(),
+    );
     let cleanup_deadline = Instant::now() + CLEANUP_WAIT;
     while !(stdout_eof && stderr_eof) && Instant::now() < cleanup_deadline {
         let retain_output = !output.observer_stopped;
@@ -1513,8 +1686,8 @@ fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
             std::thread::sleep(POLL_INTERVAL);
         }
     }
-    // This confirms only the original process group and captured pipes. A direct-argv child
-    // can call setsid or otherwise escape that group; Full Access gives us no way to discover it.
+    // Sandboxed Linux runs also confirm the namespace child group reported by Bubblewrap.
+    // Direct Full Access commands can still deliberately escape their process group.
     let cleanup_confirmed = process_group_cleaned && stdout_eof && stderr_eof;
     let outcome = terminal_outcome.unwrap_or_else(|| match status {
         Some(status) if status.success() => ProcessOutcome::Exited(status.code().unwrap_or(0)),
@@ -1646,7 +1819,11 @@ fn terminate_process_group(
     process_group: u32,
     child: &mut Child,
     leader_exited: bool,
+    nested_process_group: Option<&NestedProcessGroup>,
 ) -> (Option<ExitStatus>, bool) {
+    if let Some(nested_process_group) = nested_process_group {
+        nested_process_group.terminate();
+    }
     let group_signal = signal_process_group(process_group, libc::SIGKILL);
     let mut status = child.try_wait().ok().flatten();
     if !leader_exited && !matches!(group_signal, Ok(true)) && status.is_none() {
@@ -1656,14 +1833,28 @@ fn terminate_process_group(
         let _ = child.kill();
     }
     let deadline = Instant::now() + CLEANUP_WAIT;
+    let mut nested_process_terminated = nested_process_group.is_none_or(|group| {
+        group.host_pid.load(Ordering::SeqCst) != NestedProcessGroup::STATUS_PENDING
+    });
     loop {
+        if !nested_process_terminated {
+            if let Some(nested_process_group) = nested_process_group {
+                if nested_process_group.host_pid.load(Ordering::SeqCst)
+                    != NestedProcessGroup::STATUS_PENDING
+                {
+                    nested_process_group.terminate();
+                    nested_process_terminated = true;
+                }
+            }
+        }
         if status.is_none() {
             status = child.try_wait().ok().flatten();
         }
         // Codex uses the same macOS member fallback for process-group checks as for signals.
         // Treat inspection errors as present so uncertainty keeps cleanup held.
         let exists = signal_process_group(process_group, 0).unwrap_or(true);
-        if !exists && status.is_some() {
+        let nested_cleaned = nested_process_group.is_none_or(NestedProcessGroup::cleaned);
+        if !exists && nested_cleaned && status.is_some() {
             return (status, true);
         }
         if !exists && status.is_none() {
@@ -1792,12 +1983,13 @@ fn finish_without_readers(
     started: Instant,
     output_limit: usize,
     profile: crate::ProcessExecutionProfile,
+    nested_process_group: Option<&NestedProcessGroup>,
     diagnostic: &str,
 ) -> ProcessResult {
     // The process group can be signalled and reaped here, but without output readers we cannot
     // verify that a detached descendant has closed the captured pipes. Do not let a successful
     // group check hide that uncertainty or release the task's recovery hold.
-    let _ = terminate_process_group(process_group, child, false);
+    let _ = terminate_process_group(process_group, child, false, nested_process_group);
     host_result_for_profile(HostResultDetails {
         outcome: ProcessOutcome::OutcomeUnknown,
         diagnostic: Some(format!(
@@ -1918,6 +2110,37 @@ mod tests {
         ] {
             assert!(!super::is_bubblewrap_namespace_unavailable(diagnostic));
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_status_monitor_publishes_the_namespace_pid_before_exit() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        let (reader, mut writer) = super::linux_exec_status_pipe().expect("status pipe");
+        let monitor = super::BubblewrapStatusMonitor::start(reader).expect("status monitor");
+        let nested_process_group = monitor.nested_process_group();
+        writer
+            .write_all(b"{ \"child-pid\": 43210 }\n")
+            .expect("publish the namespace child PID");
+
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while nested_process_group.host_pid.load(Ordering::SeqCst) == 0 && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(nested_process_group.host_pid.load(Ordering::SeqCst), 43210);
+
+        writer
+            .write_all(b"{ \"exit-code\": 0 }\n")
+            .expect("publish the namespace child exit");
+        drop(writer);
+        let status = monitor.finish();
+        assert!(status.child_started);
+        assert!(status.exit_reported);
+        assert!(status.complete);
     }
 
     #[cfg(target_os = "linux")]
@@ -3114,6 +3337,7 @@ mod tests {
             Instant::now(),
             1024,
             crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+            None,
             "host process output could not be supervised",
         );
 
