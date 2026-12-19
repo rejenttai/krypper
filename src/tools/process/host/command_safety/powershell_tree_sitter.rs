@@ -191,11 +191,12 @@ fn push_inline_parameter_equals(equals: &mut Vec<usize>, script: &str, start: us
         && token
             .chars()
             .all(|ch| !is_rejected_inline_parameter_character(ch))
-        && let Some(relative_equals) = token.find('=')
-        && relative_equals > 2
-        && relative_equals + 1 < token.len()
     {
-        equals.push(start + relative_equals);
+        if let Some(relative_equals) = token.find('=') {
+            if relative_equals > 2 && relative_equals + 1 < token.len() {
+                equals.push(start + relative_equals);
+            }
+        }
     }
 }
 
@@ -216,14 +217,14 @@ fn source_is_covered_by_commands(script: &str, command_ranges: &[std::ops::Range
     let mut needs_command = false;
     let mut paren_depth = 0;
     while index < script.len() {
-        if let Some(range) = command_ranges.get(range_index)
-            && index == range.start
-        {
-            index = range.end;
-            range_index += 1;
-            can_chain = true;
-            needs_command = false;
-            continue;
+        if let Some(range) = command_ranges.get(range_index) {
+            if index == range.start {
+                index = range.end;
+                range_index += 1;
+                can_chain = true;
+                needs_command = false;
+                continue;
+            }
         }
 
         let Some(ch) = script[index..].chars().next() else {

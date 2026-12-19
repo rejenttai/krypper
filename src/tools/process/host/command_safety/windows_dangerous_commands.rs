@@ -33,13 +33,14 @@ fn is_dangerous_powershell(command: &[String]) -> bool {
         return false;
     };
 
-    if let Some(script) = parsed.script
-        && let Some(commands) = try_parse_powershell_commands(script)
-        && powershell_commands_are_independent(script, &commands)
-    {
-        return commands
-            .iter()
-            .any(|words| is_dangerous_powershell_literal_words(words));
+    if let Some(script) = parsed.script {
+        if let Some(commands) = try_parse_powershell_commands(script) {
+            if powershell_commands_are_independent(script, &commands) {
+                return commands
+                    .iter()
+                    .any(|words| is_dangerous_powershell_literal_words(words));
+            }
+        }
     }
     is_dangerous_powershell_words(&parsed.tokens)
 }
@@ -308,26 +309,26 @@ fn has_force_delete_cmdlet(tokens: &[String]) -> bool {
         for ch in tok.chars() {
             if SEG_SEPS.contains(&ch) {
                 let s = cur.trim();
-                if let Some(msg) = segments.last_mut()
-                    && !s.is_empty()
-                {
-                    msg.push(s.to_string());
+                if !s.is_empty() {
+                    if let Some(msg) = segments.last_mut() {
+                        msg.push(s.to_string());
+                    }
                 }
                 cur.clear();
-                if let Some(last) = segments.last()
-                    && !last.is_empty()
-                {
-                    segments.push(Vec::new());
+                if let Some(last) = segments.last() {
+                    if !last.is_empty() {
+                        segments.push(Vec::new());
+                    }
                 }
             } else {
                 cur.push(ch);
             }
         }
         let s = cur.trim();
-        if let Some(segment) = segments.last_mut()
-            && !s.is_empty()
-        {
-            segment.push(s.to_string());
+        if !s.is_empty() {
+            if let Some(segment) = segments.last_mut() {
+                segment.push(s.to_string());
+            }
         }
     }
 

@@ -134,10 +134,10 @@ pub(crate) fn parse_shell_lc_literal_commands(command: &[String]) -> Option<Vec<
     let mut commands = Vec::new();
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if node.kind() == "command"
-            && let Some(command) = parse_literal_command_from_node(node, script)
-        {
-            commands.push(command);
+        if node.kind() == "command" {
+            if let Some(command) = parse_literal_command_from_node(node, script) {
+                commands.push(command);
+            }
         }
 
         let mut cursor = node.walk();
@@ -220,8 +220,10 @@ fn parse_literal_command_from_node(cmd: Node<'_>, src: &str) -> Option<Vec<Strin
             let command_name = parse_literal_shell_word(child.named_child(0)?, src)?;
             words.push(command_name);
             found_command_name = true;
-        } else if found_command_name && let Some(word) = parse_literal_shell_word(child, src) {
-            words.push(word);
+        } else if found_command_name {
+            if let Some(word) = parse_literal_shell_word(child, src) {
+                words.push(word);
+            }
         }
     }
 
