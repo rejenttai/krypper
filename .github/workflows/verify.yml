@@ -186,6 +186,7 @@ jobs:
         timeout-minutes: 5
         env:
           REJENTT_REAL_SANDBOX: '1'
+          REJENTT_TEST_PARENT_SENTINEL: 'must-not-reach-sandbox-payload'
         run: >-
           cargo test --locked --lib
           tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes

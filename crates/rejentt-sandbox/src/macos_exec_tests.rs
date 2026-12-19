@@ -33,6 +33,9 @@ fn read_only_profile_grants_workspace_reads_but_denies_workspace_writes_and_ip_n
     assert!(profile.contains("(deny default)"));
     assert!(profile.contains("(allow file-read* (subpath (param \"WORKSPACE\")))"));
     assert!(profile.contains("(allow file-write* (subpath (param \"TEMP_DIR\")))"));
+    assert!(profile.contains("(allow file-read* (subpath (param \"TEMP_DIR\")))"));
+    assert!(!profile.contains("(subpath \"/private/tmp\")"));
+    assert!(!profile.contains("(subpath \"/private/var/tmp\")"));
     assert!(profile.contains("(allow file-write-data (literal \"/dev/fd/9\"))"));
     assert!(profile.contains("(deny system-fcntl (fcntl-command 80 110))"));
     assert!(profile.contains("(allow system-socket"));

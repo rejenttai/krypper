@@ -156,7 +156,6 @@ fn seatbelt_profile(
         SEATBELT_BASE_POLICY.to_owned(),
         SEATBELT_PLATFORM_DEFAULTS.to_owned(),
         "(allow file-read* (subpath \"/Applications\"))".to_owned(),
-        "(allow file-read* (subpath \"/private/tmp\") (subpath \"/private/var/tmp\"))".to_owned(),
         "(allow file-write* (subpath (param \"TEMP_DIR\")))".to_owned(),
         "(allow file-read* (subpath (param \"TEMP_DIR\")))".to_owned(),
         format!("(allow file-write-data (literal \"/dev/fd/{status_fd}\"))"),

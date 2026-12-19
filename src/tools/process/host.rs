@@ -803,10 +803,26 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
         return result;
     }
-    let temp_directory = match std::fs::canonicalize(std::env::temp_dir()) {
+    let temp_directory = match tempfile::Builder::new()
+        .prefix("rejentt-sandbox-")
+        .tempdir()
+    {
+        Ok(directory) => directory,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let temp_directory_path = match std::fs::canonicalize(temp_directory.path()) {
         Ok(path) => path,
         Err(error) => return setup_failed(error.to_string()),
     };
+    if temp_directory_path.starts_with(&workspace_path)
+        || workspace_path.starts_with(&temp_directory_path)
+    {
+        return setup_failed("private sandbox temporary directory overlaps the workspace".into());
+    }
+    let home_directory = temp_directory_path.join("home");
+    if let Err(error) = std::fs::create_dir(&home_directory) {
+        return setup_failed(error.to_string());
+    }
     let inner_command = match request.command() {
         Ok(command) => command,
         Err(error) => return setup_failed(error.to_string()),
@@ -821,7 +837,7 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     let arguments = match rejentt_sandbox::build_macos_exec_arguments_with_protected_paths(
         payload,
         &workspace_path,
-        &temp_directory,
+        &temp_directory_path,
         filesystem,
         network,
         status_fd,
@@ -833,6 +849,11 @@ pub(crate) fn run_sandboxed_exec_command_observed(
     let mut command = Command::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE);
     command
         .args(arguments)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+        .env("LANG", "C")
+        .env("HOME", &home_directory)
+        .env("TMPDIR", &temp_directory_path)
         .current_dir(&cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -907,6 +928,17 @@ pub(crate) fn run_sandboxed_exec_command_observed(
         }
     }
     result.sandbox_evidence = Some(evidence);
+    if !result.cleanup_confirmed {
+        let retained_path = temp_directory.keep();
+        let retention_note = format!(
+            "private sandbox temporary directory retained because process cleanup is unconfirmed: {}",
+            retained_path.display()
+        );
+        result.diagnostic = Some(match result.diagnostic.take() {
+            Some(existing) => format!("{existing}; {retention_note}"),
+            None => retention_note,
+        });
+    }
     result
 }
 
@@ -2027,9 +2059,13 @@ mod tests {
             Ok("1"),
             "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
         );
+        assert_eq!(
+            std::env::var("REJENTT_TEST_PARENT_SENTINEL").as_deref(),
+            Ok("must-not-reach-sandbox-payload"),
+            "the fixture requires a parent-only environment sentinel"
+        );
 
-        // Keep the workspace outside Seatbelt's allowed system temp root. A tempfile under
-        // std::env::temp_dir() would be writable by design and could not test read-only mode.
+        // Keep the workspace outside the per-run scratch granted to a sandboxed payload.
         let temporary = tempfile::Builder::new()
             .prefix("rejentt-real-macos-exec-")
             .tempdir_in("/private/tmp")
@@ -2063,7 +2099,7 @@ mod tests {
             "/bin/sh".into(),
             vec![
                 "-c".into(),
-                "printf 'rejentt-read-only-payload-started\\n'; if printf changed > note.txt; then printf 'rejentt-read-only-write-allowed\\n'; exit 13; fi; printf 'rejentt-read-only-write-denied\\n'".into(),
+                "printf 'rejentt-read-only-payload-started\\n'; if printf changed > note.txt; then printf 'rejentt-read-only-write-allowed\\n'; exit 13; fi; printf 'rejentt-read-only-write-denied\\n'; if cat ../outside-canary.txt >/dev/null 2>&1; then printf 'rejentt-sibling-temp-readable\\n'; exit 14; else printf 'rejentt-sibling-temp-denied\\n'; fi; if test \"${REJENTT_TEST_PARENT_SENTINEL+x}\" = x; then printf 'rejentt-parent-environment-inherited\\n'; exit 15; else printf 'rejentt-parent-environment-cleared\\n'; fi".into(),
             ],
             workspace.path().display().to_string(),
         )
@@ -2088,8 +2124,8 @@ mod tests {
         );
         assert_eq!(
             read_only.stdout,
-            "rejentt-read-only-payload-started\nrejentt-read-only-write-denied\n",
-            "payload markers must prove both execution and denial of the workspace write: {read_only:?}"
+            "rejentt-read-only-payload-started\nrejentt-read-only-write-denied\nrejentt-sibling-temp-denied\nrejentt-parent-environment-cleared\n",
+            "payload markers must prove execution, workspace and sibling-temp denial, and parent environment clearing: {read_only:?}"
         );
         assert!(read_only.cleanup_confirmed, "{read_only:?}");
         assert_eq!(
