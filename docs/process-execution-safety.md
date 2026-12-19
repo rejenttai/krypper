@@ -65,7 +65,7 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-The general sandboxed `exec_command` backend is currently Linux-only; macOS and Windows return typed unavailable results. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Native macOS and Windows sandbox behavior remains unverified.
+The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Exact-head strict Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed in [full-platform run 50442703063](https://github.com/rejenttai/rejentt/actions/runs/50442703063) on head `87ba2adb51643f391449e51968a007654be1cf82`. Those results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
 
 ## C3 direct-argv update
 
@@ -328,20 +328,27 @@ while Bubblewrap is setting up.
 This implementation reports controls as requested; it does not claim they
 were applied before the child actually starts.
 
-The strict Linux host fixtures were run with `REJENTT_REAL_SANDBOX=1`.
-Bubblewrap 0.9.0 passed launcher capability selection, then host namespace setup
-failed at either uid-map configuration (`Permission denied`) or loopback setup
-(`RTM_NEWADDR: Operation not permitted`). Bubblewrap reported a startup child but
-no command exit status, so the request returned `OutcomeUnknown` and payload
-execution remains unverified. The fixtures failed as required; this is blocked
-evidence, not a sandbox pass. No Host security settings were changed and no
-automatic unconfined fallback is provided when a sandboxed request is unavailable.
+On the local development host, strict Linux fixtures with
+`REJENTT_REAL_SANDBOX=1` reached Bubblewrap but namespace setup failed at uid-map
+configuration (`Permission denied`) or loopback setup (`RTM_NEWADDR: Operation
+not permitted`). Bubblewrap reported a startup child but no command exit status,
+so those local outcomes were `OutcomeUnknown`, not passes. On exact head
+`87ba2adb51643f391449e51968a007654be1cf82`, the strict filesystem/workspace and
+restricted-network fixtures each executed and passed on the GitHub Ubuntu
+runner in [full-platform run 50442703063](https://github.com/rejenttai/rejentt/actions/runs/50442703063).
+The strict Seatbelt fixture also executed and passed on macOS 15 in that run,
+including actual payload start, filesystem/network assertions, cleanup,
+sibling-temp read denial and parent-environment exclusion. No Host security
+settings were changed and no automatic unconfined fallback is provided when a
+sandboxed request is unavailable.
 
 This adaptation is not yet Codex unified-exec parity: custom filesystem roots and
-the complete path-alias policy, bundled Bubblewrap, native macOS/Windows
-sandboxing, rules/scoped grants, PTY, `write_stdin`, yield/resume, background
-process sessions, and matching OS sandbox boundary evidence remain open. The
-App Server is still initialization-only.
+the complete path-alias policy, bundled Bubblewrap, native Windows filesystem/
+network sandboxing, rules/scoped grants, PTY, `write_stdin`, yield/resume,
+background process sessions, managed-proxy behavior and direct Codex differential
+tests remain open. Linux and macOS native boundary evidence exists for the tested
+runner configurations; equivalent Windows evidence does not. The App Server is
+still initialization-only.
 
 ## Disposable bounded-workspace update
 

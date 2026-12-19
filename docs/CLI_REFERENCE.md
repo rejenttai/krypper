@@ -192,14 +192,13 @@ provider or over the process's unrestricted network access.
 
 `exec_command` accepts Codex's `cmd`, optional `shell`, `login`, and `workdir`
 fields and uses the TaskSession workspace when `workdir` is omitted. Its current
-implementation is a synchronous host process on Linux, macOS, and Windows;
-Windows process-tree cleanup uses a Job Object. PTY, `write_stdin`,
-background-session resume, and sandboxed general shell execution remain
-unimplemented. In `read-only` and `workspace-write`, general shell dispatch
-returns a typed sandbox-unavailable result until the native backend is
-implemented; it never falls back to the host. Only
-`danger-full-access` after the trusted per-task confirmation uses the host
-process path.
+implementation is synchronous. Linux uses Bubblewrap and macOS uses Seatbelt
+for sandboxed `read-only` and `workspace-write`; a missing or failed native
+backend returns a typed error and never falls back to the host. Windows
+filesystem/network sandboxing remains unavailable. PTY, `write_stdin`,
+background-session resume and Codex's process-session contract remain
+unimplemented. `danger-full-access` runs through the host process path only
+after the trusted per-task confirmation.
 
 ### Verified planning and correction
 
