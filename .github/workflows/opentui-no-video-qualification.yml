@@ -9,6 +9,7 @@ on:
       - 'scripts/smoke-opentui-entrypoint.py'
       - 'scripts/tests/test_qualify_opentui_no_video.py'
       - 'scripts/tests/test_stage_native_candidate.py'
+      - 'scripts/tests/test_opentui_terminal_supervisor.py'
       - 'scripts/stage_native_candidate.py'
       - 'scripts/opentui-rust-candidate/**'
 
@@ -45,6 +46,9 @@ jobs:
           set -e
           python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
           python -m unittest discover -s scripts/tests -p test_stage_native_candidate.py
+      - name: Verify Unix PTY restoration controls
+        if: runner.os != 'Windows'
+        run: python -m unittest discover -s scripts/tests -p test_opentui_terminal_supervisor.py
       - name: Add Windows LLVM inspection tools
         if: runner.os == 'Windows'
         run: |

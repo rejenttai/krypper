@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import pty
 import re
+import signal
 import select
 import subprocess
 import sys
@@ -35,16 +36,25 @@ def read_until(fd, data, marker, timeout=12):
     assert marker in data, f"missing {marker!r}: {bytes(data[-1000:])!r}"
 
 
-# Attach the controlling terminal after a fresh interpreter has exec'd, rather
-# than running Python runtime operations in the forked parent state on macOS.
-PTY_EXEC = """
+# Keep the session leader alive while checking termios after Rejentt exits:
+# macOS revokes the controlling terminal when the session leader exits.
+PTY_SUPERVISOR = """
 import fcntl
-import os
+import subprocess
 import sys
 import termios
 
 fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-os.execve(sys.argv[1], sys.argv[1:], os.environ)
+before = termios.tcgetattr(0)
+descriptors = tuple(map(int, sys.argv[1].split(","))) if sys.argv[1] else ()
+code = subprocess.call(sys.argv[2:], pass_fds=descriptors)
+if code != 0:
+    print(f"PTY: app exit status {code}", file=sys.stderr, flush=True)
+    sys.exit(1)
+if termios.tcgetattr(0) != before:
+    print("PTY: app did not restore terminal mode", file=sys.stderr, flush=True)
+    sys.exit(85)
+print("PTY: app exited 0 and terminal mode was restored", flush=True)
 """
 
 
@@ -98,7 +108,9 @@ def wait_terminal_exit(child, fd, timeout=5):
             time.sleep(min(0.02, remaining))
         remaining_bytes -= len(output)
         assert remaining_bytes >= 0, "unexpected PTY output while exiting"
-    assert child.returncode == 0, "OpenTUI did not exit successfully"
+    if child.returncode == 85:
+        raise AssertionError("OpenTUI did not restore terminal mode")
+    assert child.returncode == 0, f"OpenTUI supervisor failed (status {child.returncode})"
 
 
 @contextmanager
@@ -108,22 +120,24 @@ def native_terminal(binary, args, workspace, env, inherited=()):
     fd, slave = pty.openpty()
     child = None
     try:
-        original_mode = termios.tcgetattr(slave)
         termios.tcsetwinsize(slave, (44, 140))
         child = subprocess.Popen(
-            [sys.executable, "-I", "-c", PTY_EXEC, binary, *args],
+            [sys.executable, "-I", "-c", PTY_SUPERVISOR, ",".join(map(str, inherited)), binary, *args],
             stdin=slave, stdout=slave, stderr=slave, pass_fds=tuple(inherited),
             start_new_session=True, cwd=workspace, env=env,
         )
         print("PTY: child started; waiting for the terminal transcript", flush=True)
         yield fd
         wait_terminal_exit(child, fd)
-        assert termios.tcgetattr(slave) == original_mode, "OpenTUI did not restore terminal mode"
+        print("PASS: application exited 0 and restored all terminal settings", flush=True)
     finally:
         running = child is not None and child.poll() is None
         try:
             if running:
-                child.kill()
+                try:
+                    os.killpg(child.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
         finally:
             os.close(slave)
             os.close(fd)
