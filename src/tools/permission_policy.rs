@@ -304,9 +304,10 @@ pub(crate) fn decide_with_execution_policy(
         EffectClass::WorkspaceMutation if policy.sandbox == SandboxMode::ReadOnly => {
             PermissionDecision::Deny
         }
-        EffectClass::WorkspaceMutation | EffectClass::SandboxedProcess => {
+        EffectClass::WorkspaceMutation => {
             sandboxed_effect_decision(policy.approval, trusted_project)
         }
+        EffectClass::SandboxedProcess => sandboxed_process_decision(policy, trusted_project),
         EffectClass::FixedOfflineProcess => {
             granular_decision(policy.approval, trusted_project, |p| p.sandbox_approval)
         }
@@ -345,6 +346,27 @@ fn sandboxed_effect_decision(
         ApprovalPolicy::OnRequest | ApprovalPolicy::Granular(_) | ApprovalPolicy::Never => {
             PermissionDecision::Allow
         }
+    }
+}
+
+/// Codex asks for approval before a command runs under a restricted filesystem profile for
+/// `on-request`; `never` removes the prompt without widening the selected sandbox. Granular mode
+/// rejects that prompt when sandbox approvals are disabled. Danger Full Access follows the
+/// unrestricted-profile approval result here, while TaskSession separately enforces Rejentt's
+/// required trusted per-task confirmation before any host process can start.
+fn sandboxed_process_decision(
+    policy: TaskExecutionPolicy,
+    trusted_project: bool,
+) -> PermissionDecision {
+    if policy.sandbox == SandboxMode::DangerFullAccess {
+        return PermissionDecision::Allow;
+    }
+    match policy.approval {
+        ApprovalPolicy::UnlessTrusted if trusted_project => PermissionDecision::Allow,
+        ApprovalPolicy::UnlessTrusted | ApprovalPolicy::OnRequest => PermissionDecision::Ask,
+        ApprovalPolicy::Granular(settings) if settings.sandbox_approval => PermissionDecision::Ask,
+        ApprovalPolicy::Granular(_) => PermissionDecision::Deny,
+        ApprovalPolicy::Never => PermissionDecision::Allow,
     }
 }
 
@@ -557,8 +579,12 @@ mod tests {
             );
             assert_eq!(
                 super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess, false),
-                PermissionDecision::Allow,
-                "contained processes run without prompting"
+                if approval == ApprovalPolicy::Never {
+                    PermissionDecision::Allow
+                } else {
+                    PermissionDecision::Ask
+                },
+                "the selected approval policy applies without widening the sandbox"
             );
         }
         let untrusted = TaskExecutionPolicy {
@@ -568,6 +594,23 @@ mod tests {
         assert_eq!(
             super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess, false),
             PermissionDecision::Ask
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess, true),
+            PermissionDecision::Allow,
+            "untrusted approval can skip a prompt only for a trusted project"
+        );
+        assert_eq!(
+            super::decide_with_execution_policy(
+                TaskExecutionPolicy {
+                    approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                    ..sandbox
+                },
+                EffectClass::SandboxedProcess,
+                false
+            ),
+            PermissionDecision::Deny,
+            "granular mode rejects sandbox approval when that category is disabled"
         );
         assert_eq!(
             super::decide_with_execution_policy(sandbox, EffectClass::SandboxEscalation, false),

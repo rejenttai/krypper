@@ -461,8 +461,11 @@ fn shell_command_requires_full_access_confirmation_and_runs_through_task_session
 }
 
 #[test]
-fn shell_command_is_unavailable_in_ask_mode_without_invoking_a_confirmation_bypass() {
-    let (mut session, _workspace, task_id, turn_id) = running_turn();
+fn shell_command_requires_approval_in_ask_mode_and_never_uses_a_host_bypass() {
+    let (mut session, workspace, task_id, turn_id) = running_turn();
+    session
+        .set_task_permission_mode(task_id, PermissionMode::Ask, false)
+        .expect("Ask mode");
     let request = crate::tools::process::HostProcessRequest::new_shell(
         "touch must-not-exist".into(),
         None,
@@ -475,7 +478,7 @@ fn shell_command_is_unavailable_in_ask_mode_without_invoking_a_confirmation_bypa
     let prompt_calls = Cell::new(0);
     let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
         prompt_calls.set(prompt_calls.get() + 1);
-        Ok(true)
+        Ok(false)
     };
     let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, Some(&mut prompt));
 
@@ -491,11 +494,12 @@ fn shell_command_is_unavailable_in_ask_mode_without_invoking_a_confirmation_bypa
 
     assert!(matches!(
         result,
-        Err(GoalTurnError::PermissionUnavailable {
+        Err(GoalTurnError::PermissionDenied {
             action: "exec_command"
         })
     ));
-    assert_eq!(prompt_calls.get(), 0);
+    assert_eq!(prompt_calls.get(), 1);
+    assert!(!workspace.path().join("must-not-exist").exists());
 }
 
 #[cfg(target_os = "linux")]

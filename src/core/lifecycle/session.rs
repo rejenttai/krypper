@@ -1227,12 +1227,10 @@ impl TaskSession {
         request: &crate::tools::process::HostProcessRequest,
         observer: &mut dyn crate::ProcessOutputObserver,
     ) -> Result<crate::ProcessResult, WorkspaceReadError> {
-        let mode = self.permission_modes.lock().ok().and_then(|snapshots| {
-            snapshots
-                .get(&task_id)
-                .map(|snapshot| snapshot.policy.sandbox)
-        });
-        if mode == Some(crate::tools::permission_policy::SandboxMode::DangerFullAccess) {
+        let Some(policy) = self.task_execution_policy(task_id) else {
+            return Ok(crate::ProcessResult::denied_sandbox_exec_command());
+        };
+        if policy.sandbox == crate::tools::permission_policy::SandboxMode::DangerFullAccess {
             return self.run_danger_full_access_exec_command_with_output_observer(
                 task_id, turn_id, request, observer,
             );
@@ -1279,6 +1277,8 @@ impl TaskSession {
         });
         let mut result = crate::tools::process::run_sandboxed_exec_command_observed(
             &resolved_request,
+            root,
+            policy,
             Arc::clone(&cancellation),
             spawn_gate,
             observer,

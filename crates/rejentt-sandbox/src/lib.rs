@@ -887,11 +887,20 @@ mod host;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
+mod linux_exec;
+#[cfg(target_os = "linux")]
 mod sandbox;
 #[cfg(target_os = "linux")]
 mod seccomp;
 #[cfg(not(target_os = "linux"))]
 mod unsupported;
+
+#[cfg(target_os = "linux")]
+#[doc(hidden)]
+pub use linux_exec::{
+    build_linux_exec_command, capture_workspace_protections, LinuxExecCommandSpec,
+    LinuxExecFilesystemAccess, LinuxExecNetworkAccess, LinuxExecReadOnlyPath,
+};
 
 /// A finite set of hard bounds. The runner validates these against its own fixed ceilings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1302,6 +1311,9 @@ pub enum SandboxControl {
     CapabilityDrop,
     ReadOnlySystemMounts,
     ReadOnlyWorkspace,
+    WorkspaceWrite,
+    ProtectedWorkspaceMetadata,
+    RestrictedNetworkSyscalls,
     BoundedWorkspaceSnapshot,
     ReadOnlyToolchain,
     ReadOnlyRegistry,
@@ -1399,7 +1411,7 @@ pub struct SandboxIsolationEvidence {
 }
 
 impl SandboxIsolationEvidence {
-    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 4;
+    const MAX_CONTROL_RECORDS: usize = OFFLINE_CARGO_REQUIRED_CONTROLS.len() + 8;
 
     /// Create an empty evidence value for serialization and result construction.
     pub fn new(backend: Option<SandboxBackend>) -> Self {
@@ -1417,6 +1429,48 @@ impl SandboxIsolationEvidence {
     /// Fixed control records in the order they were requested.
     pub fn controls(&self) -> &[SandboxControlEvidence] {
         &self.controls
+    }
+
+    /// Record the controls selected for a general Linux `exec_command` launch.
+    ///
+    /// These records stay `requested`; a caller must not promote them to `applied` without
+    /// independent evidence that Bubblewrap completed setup and entered the payload.
+    #[doc(hidden)]
+    pub fn requested_linux_exec(
+        workspace_write: bool,
+        network_restricted: bool,
+        protects_workspace_metadata: bool,
+    ) -> Self {
+        let mut evidence = Self::new(Some(SandboxBackend::Bubblewrap));
+        for control in [
+            SandboxControl::SandboxRuntime,
+            SandboxControl::UserNamespace,
+            SandboxControl::PidNamespace,
+            SandboxControl::IpcNamespace,
+            SandboxControl::CapabilityDrop,
+            SandboxControl::ReadOnlySystemMounts,
+            SandboxControl::TemporaryFilesystems,
+            SandboxControl::DeviceMount,
+            SandboxControl::ProcMount,
+            SandboxControl::ClearedEnvironment,
+            SandboxControl::ProcessLifecycle,
+            SandboxControl::SeccompFilter,
+        ] {
+            evidence.request(control);
+        }
+        evidence.request(if workspace_write {
+            SandboxControl::WorkspaceWrite
+        } else {
+            SandboxControl::ReadOnlyWorkspace
+        });
+        if protects_workspace_metadata {
+            evidence.request(SandboxControl::ProtectedWorkspaceMetadata);
+        }
+        if network_restricted {
+            evidence.request(SandboxControl::NetworkNamespace);
+            evidence.request(SandboxControl::RestrictedNetworkSyscalls);
+        }
+        evidence
     }
 
     pub(crate) fn request(&mut self, control: SandboxControl) {

@@ -16,9 +16,48 @@ use std::path::{Path, PathBuf};
 
 const BWRAP_PROGRAM: &str = "bwrap";
 const SYSTEM_PATHS: &[&str] = &["/usr/bin", "/bin"];
+const GENERAL_EXEC_BWRAP_FLAGS: &[&str] = &[
+    "--as-pid-1",
+    "--unshare-user",
+    "--unshare-pid",
+    "--unshare-ipc",
+    "--unshare-net",
+    "--cap-drop",
+    "--ro-bind-fd",
+    "--bind-fd",
+    "--seccomp",
+    "--json-status-fd",
+];
 
 pub(super) fn resolve_system_bubblewrap() -> io::Result<PathBuf> {
     let cwd = std::env::current_dir()?;
+    find_trusted_executable(BWRAP_PROGRAM, system_search_paths(), &cwd).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no trusted Bubblewrap executable was found on PATH or in system paths",
+        )
+    })
+}
+
+/// Select a trusted system helper only when it implements the command semantics required by
+/// Codex's pinned Linux launcher. The legacy fixed profiles retain their existing resolver.
+pub(super) fn resolve_general_exec_bubblewrap() -> io::Result<PathBuf> {
+    let cwd = std::env::current_dir()?;
+    for search_path in system_search_paths() {
+        let Some(candidate) = find_trusted_executable(BWRAP_PROGRAM, [search_path], &cwd) else {
+            continue;
+        };
+        if system_bubblewrap_supports_general_exec(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "no trusted system Bubblewrap with PID 1 and descriptor-mount support was found",
+    ))
+}
+
+fn system_search_paths() -> Vec<PathBuf> {
     let mut search_paths = std::env::var_os("PATH")
         .as_deref()
         .map(std::env::split_paths)
@@ -31,13 +70,28 @@ pub(super) fn resolve_system_bubblewrap() -> io::Result<PathBuf> {
             search_paths.push(path);
         }
     }
+    search_paths
+}
 
-    find_trusted_executable(BWRAP_PROGRAM, search_paths, &cwd).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "no trusted Bubblewrap executable was found on PATH or in system paths",
-        )
-    })
+fn system_bubblewrap_supports_general_exec(path: &Path) -> bool {
+    let Ok(output) = std::process::Command::new(path)
+        .arg("--help")
+        .env_clear()
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let help = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    GENERAL_EXEC_BWRAP_FLAGS
+        .iter()
+        .all(|flag| help.contains(flag))
 }
 
 fn find_trusted_executable(
@@ -135,7 +189,7 @@ fn access_with_effective_ids(path: &Path, mode: libc::c_int) -> io::Result<bool>
 
 #[cfg(test)]
 mod tests {
-    use super::find_trusted_executable;
+    use super::{find_trusted_executable, system_bubblewrap_supports_general_exec};
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -187,5 +241,31 @@ mod tests {
         let selected = find_trusted_executable("true", [alias], Path::new("/")).unwrap();
 
         assert_eq!(selected, fs::canonicalize("/usr/bin/true").unwrap());
+    }
+
+    #[test]
+    fn system_helper_selection_requires_the_full_general_exec_contract() {
+        let root =
+            std::env::temp_dir().join(format!("rejentt-bwrap-features-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let executable = root.join("bwrap");
+        fs::write(
+            &executable,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' '{}'\n",
+                super::GENERAL_EXEC_BWRAP_FLAGS.join("' '")
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(system_bubblewrap_supports_general_exec(&executable));
+
+        fs::write(
+            &executable,
+            "#!/bin/sh\nprintf '%s\\n' '--bind-fd --seccomp'\n",
+        )
+        .unwrap();
+        assert!(!system_bubblewrap_supports_general_exec(&executable));
+        fs::remove_dir_all(root).unwrap();
     }
 }

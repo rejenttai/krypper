@@ -9,11 +9,14 @@ mod shell;
 mod windows;
 
 use crate::contracts::process_execution::{ProcessOutcome, ProcessResult};
+#[cfg(target_os = "linux")]
+use rejentt_sandbox::LinuxExecReadOnlyPath;
 #[cfg(unix)]
 use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputStream};
 use rejentt_sandbox::{ProcessOutputObserver, SpawnAuthorizationGate};
 #[cfg(unix)]
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
+use std::ffi::OsStr;
 use std::io;
 #[cfg(unix)]
 use std::io::Read;
@@ -408,11 +411,292 @@ pub(crate) fn run_observed(
     )
 }
 
-/// Execute through a native sandbox selected by the task's independent sandbox policy.
-/// This entry point fails closed until a platform backend has produced its own OS-level
-/// command wrapper; it must never route to the Full Access process supervisor.
+/// Execute through the task's selected native sandbox profile. This path never routes to the
+/// Full Access host executor when setup fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn run_sandboxed_exec_command_observed(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use rejentt_sandbox::{LinuxExecFilesystemAccess, LinuxExecNetworkAccess};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let empty_sandbox_result = |outcome| {
+        ProcessResult::empty_for_profile(
+            outcome,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        )
+    };
+    let setup_failed = |message: String| {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
+        result.diagnostic = Some(message);
+        result
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return empty_sandbox_result(ProcessOutcome::Cancelled);
+    }
+    let filesystem = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => {
+            LinuxExecFilesystemAccess::ReadOnly
+        }
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            LinuxExecFilesystemAccess::WorkspaceWrite
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+            return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+    };
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => {
+            LinuxExecNetworkAccess::Restricted
+        }
+        crate::tools::permission_policy::NetworkPolicy::Enabled => LinuxExecNetworkAccess::Enabled,
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return setup_failed("task workspace is unavailable for sandboxed execution".into());
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace.path().join(working_directory)
+    };
+    let relative_cwd = match requested_cwd.strip_prefix(workspace.path()) {
+        Ok(relative) if relative.as_os_str().is_empty() => ".".to_owned(),
+        Ok(relative) => match relative.to_str() {
+            Some(relative) => relative.to_owned(),
+            None => return setup_failed("workspace cwd is not valid UTF-8".into()),
+        },
+        Err(_) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
+            return result;
+        }
+    };
+    let workspace_descriptor = match workspace.process_descriptor() {
+        Ok(descriptor) => descriptor,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let cwd_descriptor = if relative_cwd == "." {
+        None
+    } else {
+        match workspace.process_subdirectory_descriptor(&relative_cwd) {
+            Ok(descriptor) => Some(descriptor),
+            Err(error) => {
+                let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+                result.diagnostic = Some(error.to_string());
+                return result;
+            }
+        }
+    };
+    let (read_only_paths, protects_workspace_metadata) =
+        if filesystem == LinuxExecFilesystemAccess::WorkspaceWrite {
+            match workspace_read_only_paths(workspace_descriptor.as_raw_fd(), &cancelled) {
+                Ok(paths) => paths,
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && cancelled.load(std::sync::atomic::Ordering::SeqCst) =>
+                {
+                    return empty_sandbox_result(ProcessOutcome::Cancelled);
+                }
+                Err(error) => return setup_failed(error.to_string()),
+            }
+        } else {
+            (Vec::new(), false)
+        };
+    let inner_command = match request.command() {
+        Ok(command) => command,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let (status_reader, status_writer) = match linux_exec_status_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let arguments = inner_command
+        .get_args()
+        .map(OsStr::to_os_string)
+        .collect::<Vec<_>>();
+    let command =
+        match rejentt_sandbox::build_linux_exec_command(rejentt_sandbox::LinuxExecCommandSpec {
+            executable: inner_command.get_program().to_os_string(),
+            arguments,
+            workspace_fd: workspace_descriptor,
+            working_directory_fd: cwd_descriptor,
+            status_fd: status_writer,
+            working_directory: relative_cwd,
+            read_only_paths,
+            filesystem,
+            network,
+        }) {
+            Ok(command) => command,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::Unsupported
+                ) =>
+            {
+                let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
+                result.diagnostic = Some(error.to_string());
+                return result;
+            }
+            Err(error) => return setup_failed(error.to_string()),
+        };
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let mut command = command;
+    command
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    let mut result = run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit: HOST_EXEC_WALL_LIMIT,
+        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+    });
+    let bubblewrap_status = read_bubblewrap_status(status_reader);
+    result.sandbox_evidence = Some(
+        rejentt_sandbox::SandboxIsolationEvidence::requested_linux_exec(
+            filesystem == LinuxExecFilesystemAccess::WorkspaceWrite,
+            network == LinuxExecNetworkAccess::Restricted,
+            protects_workspace_metadata,
+        ),
+    );
+    apply_bubblewrap_startup_diagnostic(&mut result, bubblewrap_status);
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn linux_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd;
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` points to two writable raw fds and pipe2 initializes both on success.
+    if unsafe { libc::pipe2(descriptors.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pipe2 returned two distinct owned descriptors.
+    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+    // SAFETY: successful pipe2 returned two distinct owned descriptors.
+    let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    Ok((reader, writer))
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BubblewrapStatus {
+    child_started: bool,
+    exit_reported: bool,
+    complete: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn read_bubblewrap_status(reader: std::fs::File) -> BubblewrapStatus {
+    const STATUS_LIMIT: u64 = 16 * 1024;
+    let mut bytes = Vec::new();
+    if reader.take(STATUS_LIMIT).read_to_end(&mut bytes).is_err() {
+        return BubblewrapStatus::default();
+    }
+    let mut status = BubblewrapStatus {
+        complete: true,
+        ..BubblewrapStatus::default()
+    };
+    for line in bytes.split(|byte| *byte == b'\n') {
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(object) = value.as_object() else {
+            continue;
+        };
+        status.child_started |= object
+            .get("child-pid")
+            .and_then(serde_json::Value::as_i64)
+            .is_some();
+        status.exit_reported |= object
+            .get("exit-code")
+            .and_then(serde_json::Value::as_i64)
+            .is_some();
+    }
+    status
+}
+
+#[cfg(target_os = "linux")]
+fn apply_bubblewrap_startup_diagnostic(result: &mut ProcessResult, status: BubblewrapStatus) {
+    if !status.complete
+        || !matches!(result.outcome, ProcessOutcome::Exited(code) if code != 0)
+        || !result.stdout.is_empty()
+        || !is_bubblewrap_namespace_unavailable(&result.stderr)
+    {
+        return;
+    }
+    if status.exit_reported {
+        // Bubblewrap emitted a trusted exit record, so matching stderr belongs to the command or
+        // an unrelated later message and cannot be treated as a sandbox startup failure.
+        return;
+    }
+    if status.child_started {
+        // Bubblewrap reports its namespace child before completing all mount and network setup.
+        // Without an exit record, the payload state is uncertain; preserve recovery conservatively.
+        result.outcome = ProcessOutcome::OutcomeUnknown;
+        result.diagnostic = Some(
+            "Bubblewrap reported a startup child but no command exit status after a required namespace operation failed".into(),
+        );
+    } else {
+        // A payload cannot spoof this classification: Bubblewrap has not emitted the child-pid
+        // status record that precedes handing control to its sandbox child.
+        result.outcome = ProcessOutcome::SandboxUnavailable;
+        result.diagnostic = Some(
+            "the host denied a required Bubblewrap namespace operation; sandboxed execution was not started".into(),
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_bubblewrap_namespace_unavailable(stderr: &str) -> bool {
+    [
+        "bwrap: setting up uid map: Permission denied",
+        "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted",
+        "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted",
+        "bwrap: No permissions to create a new namespace",
+    ]
+    .iter()
+    .any(|message| stderr.starts_with(message))
+}
+
+#[cfg(target_os = "linux")]
+fn workspace_read_only_paths(
+    root_fd: std::os::fd::RawFd,
+    cancelled: &AtomicBool,
+) -> io::Result<(Vec<LinuxExecReadOnlyPath>, bool)> {
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: fcntl duplicates the caller-owned captured directory descriptor.
+    let duplicate = unsafe { libc::fcntl(root_fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duplicate < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: F_DUPFD_CLOEXEC returned an owned descriptor for the workspace root.
+    let root = unsafe { std::fs::File::from_raw_fd(duplicate) };
+    rejentt_sandbox::capture_workspace_protections(&root, cancelled)
+}
+
+/// Unsupported platforms return a typed unavailable result and never invoke the host runner.
+#[cfg(not(target_os = "linux"))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     _request: &HostProcessRequest,
+    _workspace: &crate::tools::WorkspaceRoot,
+    _policy: crate::tools::permission_policy::TaskExecutionPolicy,
     _cancelled: Arc<AtomicBool>,
     _spawn_gate: SpawnAuthorizationGate,
     _observer: &mut dyn ProcessOutputObserver,
@@ -449,7 +733,6 @@ fn run_with_limits_and_observer(
     output_limit: usize,
     observer: &mut dyn ProcessOutputObserver,
 ) -> ProcessResult {
-    use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
 
     let started = Instant::now();
@@ -493,6 +776,48 @@ fn run_with_limits_and_observer(
     // A private process group enables cleanup of ordinary descendants. Full Access still permits
     // a child to deliberately escape the group; incomplete cleanup must never report success.
     command.process_group(0);
+    run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    })
+}
+
+#[cfg(unix)]
+struct PreparedHostProcess<'a> {
+    command: Command,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    wall_limit: Duration,
+    output_limit: usize,
+    observer: &'a mut dyn ProcessOutputObserver,
+    started: Instant,
+    run_id: uuid::Uuid,
+    profile: crate::ProcessExecutionProfile,
+}
+
+#[cfg(unix)]
+fn run_prepared_command(prepared: PreparedHostProcess<'_>) -> ProcessResult {
+    use std::os::fd::AsRawFd;
+
+    let PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit,
+        output_limit,
+        observer,
+        started,
+        run_id,
+        profile,
+    } = prepared;
+
     let spawn: SpawnAction = Box::new(|mut command| command.spawn());
     let mut child = match spawn_gate(command, spawn) {
         Ok(child) => child,
@@ -502,20 +827,24 @@ fn run_with_limits_and_observer(
             } else {
                 ProcessOutcome::Denied
             };
-            return host_result(HostResultDetails::empty(
-                outcome,
-                output_limit,
-                started.elapsed().as_millis() as u64,
-            ));
+            return host_result_for_profile(
+                HostResultDetails::empty(
+                    outcome,
+                    output_limit,
+                    started.elapsed().as_millis() as u64,
+                ),
+                profile,
+            );
         }
         Err(SpawnGateError::Spawn(error)) => {
-            return host_result(
+            return host_result_for_profile(
                 HostResultDetails::empty(
                     ProcessOutcome::SpawnFailed,
                     output_limit,
                     started.elapsed().as_millis() as u64,
                 )
                 .with_diagnostic(error.to_string()),
+                profile,
             )
         }
     };
@@ -526,6 +855,7 @@ fn run_with_limits_and_observer(
             process_group,
             started,
             output_limit,
+            profile,
             "host process stdout pipe was unavailable",
         );
     };
@@ -535,6 +865,7 @@ fn run_with_limits_and_observer(
             process_group,
             started,
             output_limit,
+            profile,
             "host process stderr pipe was unavailable",
         );
     };
@@ -545,6 +876,7 @@ fn run_with_limits_and_observer(
             process_group,
             started,
             output_limit,
+            profile,
             "host process output could not be supervised",
         );
     }
@@ -569,6 +901,7 @@ fn run_with_limits_and_observer(
                 process_group,
                 started,
                 output_limit,
+                profile,
                 "host process watchdog could not be started",
             );
         }
@@ -762,18 +1095,21 @@ fn run_with_limits_and_observer(
             diagnostic = Some("process output observer stopped; process cancelled".into());
         }
     }
-    let mut result = host_result(HostResultDetails {
-        outcome,
-        diagnostic,
-        stdout: stdout_bytes_to_string(output.stdout),
-        stderr: stdout_bytes_to_string(output.stderr),
-        cleanup_confirmed,
-        recovery_hold: !cleanup_confirmed,
-        output_limit,
-        output_bytes: output.retained,
-        truncated: output.limit_exceeded,
-        elapsed_ms: started.elapsed().as_millis() as u64,
-    });
+    let mut result = host_result_for_profile(
+        HostResultDetails {
+            outcome,
+            diagnostic,
+            stdout: stdout_bytes_to_string(output.stdout),
+            stderr: stdout_bytes_to_string(output.stderr),
+            cleanup_confirmed,
+            recovery_hold: !cleanup_confirmed,
+            output_limit,
+            output_bytes: output.retained,
+            truncated: output.limit_exceeded,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        },
+        profile,
+    );
     result.run_id = run_id;
     result
 }
@@ -992,13 +1328,14 @@ fn finish_without_readers(
     process_group: u32,
     started: Instant,
     output_limit: usize,
+    profile: crate::ProcessExecutionProfile,
     diagnostic: &str,
 ) -> ProcessResult {
     // The process group can be signalled and reaped here, but without output readers we cannot
     // verify that a detached descendant has closed the captured pipes. Do not let a successful
     // group check hide that uncertainty or release the task's recovery hold.
     let _ = terminate_process_group(process_group, child, false);
-    host_result(HostResultDetails {
+    host_result_for_profile(HostResultDetails {
         outcome: ProcessOutcome::OutcomeUnknown,
         diagnostic: Some(format!(
             "{diagnostic}; captured output pipe EOF could not be checked, so cleanup remains unconfirmed"
@@ -1011,7 +1348,7 @@ fn finish_without_readers(
         output_bytes: 0,
         truncated: false,
         elapsed_ms: started.elapsed().as_millis() as u64,
-    })
+    }, profile)
 }
 
 #[cfg(any(unix, windows))]
@@ -1055,11 +1392,31 @@ impl HostResultDetails {
 }
 
 fn host_result(details: HostResultDetails) -> ProcessResult {
-    let mut result = ProcessResult::empty_host_process(details.outcome);
+    host_result_for_profile(
+        details,
+        crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
+    )
+}
+
+#[cfg(unix)]
+fn host_result_for_profile(
+    details: HostResultDetails,
+    profile: crate::ProcessExecutionProfile,
+) -> ProcessResult {
+    let mut result = if profile == crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+        ProcessResult::empty_host_process(details.outcome)
+    } else {
+        ProcessResult::empty_for_profile(details.outcome, profile)
+    };
     if let Some(diagnostic) = details.diagnostic {
-        result.diagnostic = result
-            .diagnostic
-            .map(|baseline| format!("{baseline}; {diagnostic}"));
+        result.diagnostic =
+            if profile == crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1 {
+                result
+                    .diagnostic
+                    .map(|baseline| format!("{baseline}; {diagnostic}"))
+            } else {
+                Some(diagnostic)
+            };
     }
     result.stdout = details.stdout;
     result.stderr = details.stderr;
@@ -1079,6 +1436,129 @@ mod tests {
         MAX_HOST_EXEC_ARGUMENT_BYTES,
     };
     use crate::contracts::process_execution::ProcessOutcome;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bubblewrap_namespace_denials_are_matched_as_exact_startup_errors() {
+        for diagnostic in [
+            "bwrap: setting up uid map: Permission denied\n",
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n",
+            "bwrap: loopback: Failed RTM_NEWLINK: Operation not permitted\n",
+            "bwrap: No permissions to create a new namespace\n",
+        ] {
+            assert!(super::is_bubblewrap_namespace_unavailable(diagnostic));
+        }
+        for diagnostic in [
+            "bwrap: Can't mount /proc: Permission denied\n",
+            "payload: bwrap: setting up uid map: Permission denied\n",
+            "bwrap: setting up uid map: Operation not permitted\n",
+        ] {
+            assert!(!super::is_bubblewrap_namespace_unavailable(diagnostic));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_cannot_spoof_bubblewrap_startup_failure_after_child_exit() {
+        let mut result = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        result.stderr = "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut result,
+            super::BubblewrapStatus {
+                child_started: true,
+                exit_reported: true,
+                complete: true,
+            },
+        );
+        assert_eq!(result.outcome, ProcessOutcome::Exited(1));
+
+        let mut uncertain_setup = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        uncertain_setup.stderr =
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut uncertain_setup,
+            super::BubblewrapStatus {
+                child_started: true,
+                exit_reported: false,
+                complete: true,
+            },
+        );
+        assert_eq!(uncertain_setup.outcome, ProcessOutcome::OutcomeUnknown);
+
+        let mut unavailable = crate::ProcessResult::empty_for_profile(
+            ProcessOutcome::Exited(1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        unavailable.stderr = "bwrap: No permissions to create a new namespace\n".into();
+        super::apply_bubblewrap_startup_diagnostic(
+            &mut unavailable,
+            super::BubblewrapStatus {
+                complete: true,
+                ..super::BubblewrapStatus::default()
+            },
+        );
+        assert_eq!(unavailable.outcome, ProcessOutcome::SandboxUnavailable);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sandboxed_result_does_not_inherit_the_full_access_disclaimer() {
+        let result = super::host_result_for_profile(
+            HostResultDetails::empty(ProcessOutcome::Exited(0), 1024, 1),
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        );
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert!(result.diagnostic.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn cancelled_sandbox_exec_uses_its_own_result_contract() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
+        use std::fs;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let temporary = TempDir::with_prefix("rejentt-cancelled-sandbox-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/true".into(),
+            Vec::new(),
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let cancelled = Arc::new(AtomicBool::new(true));
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            TaskExecutionPolicy::default(),
+            Arc::clone(&cancelled),
+            Box::new(|_, _| unreachable!("cancelled command must not request spawn")),
+            &mut discard_process_output,
+        );
+
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(result.outcome, ProcessOutcome::Cancelled);
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert!(result.diagnostic.is_none());
+    }
 
     #[test]
     fn approval_summary_carries_the_full_invocation_and_working_directory() {
@@ -1112,30 +1592,436 @@ mod tests {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
-    fn unavailable_general_sandbox_never_falls_back_to_host_spawn() {
+    fn sandboxed_general_exec_never_spawns_the_payload_directly() {
         use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
         use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::TaskExecutionPolicy};
+        use std::fs;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::Arc;
 
-        let request = HostProcessRequest::new("/usr/bin/true".into(), Vec::new(), "/tmp".into())
-            .expect("valid request");
+        let temporary = TempDir::with_prefix("rejentt-sandboxed-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/true".into(),
+            Vec::new(),
+            workspace.path().display().to_string(),
+        )
+        .expect("valid request");
         let spawn_calls = Arc::new(AtomicUsize::new(0));
         let spawn_calls_for_gate = Arc::clone(&spawn_calls);
-        let spawn_gate = Box::new(move |_command, _spawn| {
-            spawn_calls_for_gate.fetch_add(1, Ordering::SeqCst);
-            Err(rejentt_sandbox::SpawnGateError::Denied)
-        });
+        let observed_program = Arc::new(std::sync::Mutex::new(None::<String>));
+        let observed_program_for_gate = Arc::clone(&observed_program);
+        let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate =
+            Box::new(move |command, _spawn| {
+                spawn_calls_for_gate.fetch_add(1, Ordering::SeqCst);
+                *observed_program_for_gate.lock().unwrap() =
+                    Some(command.get_program().to_string_lossy().into_owned());
+                Err(rejentt_sandbox::SpawnGateError::Denied)
+            });
         let result = run_sandboxed_exec_command_observed(
             &request,
+            &workspace,
+            TaskExecutionPolicy::default(),
             Arc::new(AtomicBool::new(false)),
             spawn_gate,
             &mut discard_process_output,
         );
 
-        assert_eq!(result.outcome, ProcessOutcome::SandboxUnavailable);
-        assert_eq!(spawn_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            result.profile,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1
+        );
+        assert_ne!(result.outcome, ProcessOutcome::Exited(0));
+        assert!(result.cleanup_confirmed);
+        assert!(spawn_calls.load(Ordering::SeqCst) <= 1);
+        let observed_program = observed_program.lock().unwrap().clone();
+        if let Some(program) = observed_program.as_deref() {
+            assert!(
+                program.ends_with("bwrap"),
+                "spawn gate received {program:?}"
+            );
+            assert_eq!(result.outcome, ProcessOutcome::Denied);
+        } else {
+            assert!(matches!(
+                result.outcome,
+                ProcessOutcome::SandboxUnavailable | ProcessOutcome::SandboxSetupFailed
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_workspace_metadata_symlinks_fail_closed() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+
+        let temporary = TempDir::with_prefix("rejentt-protected-metadata-");
+        for path in [".git", ".agents", ".codex", ".aws"] {
+            let workspace_path = temporary.join(format!("workspace-{path}"));
+            fs::create_dir_all(&workspace_path).unwrap();
+            std::os::unix::fs::symlink(temporary.path(), workspace_path.join(path)).unwrap();
+            let root = fs::File::open(&workspace_path).unwrap();
+            let error = workspace_read_only_paths(
+                root.as_raw_fd(),
+                &std::sync::atomic::AtomicBool::new(false),
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("workspace metadata path {path} is a symlink")),
+                "{error}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_protection_scan_stops_when_cancelled() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::AtomicBool;
+
+        let temporary = TempDir::with_prefix("rejentt-cancelled-workspace-scan-");
+        fs::create_dir_all(temporary.path()).unwrap();
+        let root = fs::File::open(temporary.path()).unwrap();
+        let cancelled = AtomicBool::new(true);
+
+        let error = workspace_read_only_paths(root.as_raw_fd(), &cancelled).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(error
+            .to_string()
+            .contains("workspace protection scan was cancelled"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn protected_workspace_metadata_pins_nested_repository_paths() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+
+        let temporary = TempDir::with_prefix("rejentt-nested-protected-metadata-");
+        let nested_git = temporary.join("module/.git");
+        fs::create_dir_all(&nested_git).unwrap();
+        fs::write(nested_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let root = fs::File::open(temporary.path()).unwrap();
+        let (protected, has_metadata) =
+            workspace_read_only_paths(root.as_raw_fd(), &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        assert!(has_metadata);
+        assert_eq!(protected.len(), 1);
+        assert_eq!(
+            protected[0].relative_path,
+            std::path::Path::new("module/.git")
+        );
+        assert!(protected[0].source_fd.metadata().unwrap().is_dir());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_hardlinks_to_outside_inodes_are_mounted_read_only() {
+        use super::workspace_read_only_paths;
+        use crate::test_support::TempDir;
+        use std::fs;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::MetadataExt;
+
+        let temporary = TempDir::with_prefix("rejentt-workspace-hardlink-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let outside = temporary.join("outside-canary.txt");
+        fs::write(&outside, "outside remains private").unwrap();
+        let alias = workspace_path.join("linked-canary.txt");
+        fs::hard_link(&outside, &alias).unwrap();
+        let root = fs::File::open(&workspace_path).unwrap();
+        let (protected, has_metadata) =
+            workspace_read_only_paths(root.as_raw_fd(), &std::sync::atomic::AtomicBool::new(false))
+                .unwrap();
+        assert!(!has_metadata);
+        assert_eq!(protected.len(), 1);
+        assert_eq!(
+            protected[0].relative_path,
+            std::path::Path::new("linked-canary.txt")
+        );
+        assert_eq!(
+            protected[0].source_fd.metadata().unwrap().ino(),
+            fs::metadata(&outside).unwrap().ino()
+        );
+
+        fs::remove_file(&alias).unwrap();
+        fs::write(workspace_path.join("internal-a"), "workspace file").unwrap();
+        fs::hard_link(
+            workspace_path.join("internal-a"),
+            workspace_path.join("internal-b"),
+        )
+        .unwrap();
+        let internal_root = fs::File::open(&workspace_path).unwrap();
+        let (internal_links, has_metadata) = workspace_read_only_paths(
+            internal_root.as_raw_fd(),
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(internal_links.is_empty());
+        assert!(!has_metadata);
+        assert_eq!(
+            fs::read_to_string(outside).unwrap(),
+            "outside remains private"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires rootless Bubblewrap user/PID/network namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_sandboxed_exec_enforces_filesystem_modes_and_workspace_metadata() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = TempDir::with_prefix("rejentt-real-general-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(workspace_path.join(".git")).unwrap();
+        fs::create_dir_all(workspace_path.join(".aws")).unwrap();
+        fs::write(workspace_path.join("note.txt"), "original").unwrap();
+        let outside_hardlink_canary = temporary.join("outside-hardlink-canary.txt");
+        fs::write(&outside_hardlink_canary, "outside remains private").unwrap();
+        fs::hard_link(
+            &outside_hardlink_canary,
+            workspace_path.join("linked-canary.txt"),
+        )
+        .unwrap();
+        fs::write(workspace_path.join(".git/config"), "protected").unwrap();
+        fs::write(workspace_path.join(".aws/credentials"), "protected").unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let allow_spawn = || -> rejentt_sandbox::SpawnAuthorizationGate {
+            Box::new(|command, spawn| {
+                spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+            })
+        };
+        let read_only_policy = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..TaskExecutionPolicy::default()
+        };
+        let read_only_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf changed > note.txt".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let read_only = run_sandboxed_exec_command_observed(
+            &read_only_request,
+            &workspace,
+            read_only_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert!(
+            matches!(read_only.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "read-only fixture requires a confirmed payload exit with a denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "original"
+        );
+        assert!(read_only.cleanup_confirmed, "{read_only:?}");
+
+        let workspace_write_enabled = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Enabled,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        let workspace_write_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf changed > note.txt; (printf unprotected > .git/config) 2>/dev/null; (printf unprotected > .aws/credentials) 2>/dev/null; (printf unprotected > linked-canary.txt) 2>/dev/null; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected && test \"$(cat .aws/credentials)\" = protected && test \"$(cat linked-canary.txt)\" = \"outside remains private\"".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let workspace_write = run_sandboxed_exec_command_observed(
+            &workspace_write_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            workspace_write.outcome,
+            ProcessOutcome::Exited(0),
+            "{workspace_write:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".git/config")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".aws/credentials")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_hardlink_canary).unwrap(),
+            "outside remains private"
+        );
+        assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
+
+        let hardlink_creation_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "ln note.txt new-hardlink.txt; test ! -e new-hardlink.txt".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let hardlink_creation = run_sandboxed_exec_command_observed(
+            &hardlink_creation_request,
+            &workspace,
+            workspace_write_enabled,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(hardlink_creation.outcome, ProcessOutcome::Exited(0));
+        assert!(!workspace_path.join("new-hardlink.txt").exists());
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        drop(stream);
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let enabled_network = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..workspace_write_enabled
+        };
+        let enabled_network_request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec![
+                "-c".into(),
+                format!(
+                    "import socket; s=socket.create_connection(('127.0.0.1', {port}), timeout=2); s.close()"
+                ),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let enabled_network_result = run_sandboxed_exec_command_observed(
+            &enabled_network_request,
+            &workspace,
+            enabled_network,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(enabled_network_result.outcome, ProcessOutcome::Exited(0));
+        assert!(
+            accept.join().unwrap(),
+            "enabled network did not reach the host listener"
+        );
+        assert!(enabled_network_result.cleanup_confirmed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires rootless Bubblewrap user/PID/network namespaces; unavailable hosts must fail when explicitly run"]
+    fn real_sandboxed_exec_enforces_restricted_network() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = TempDir::with_prefix("rejentt-real-restricted-network-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(&workspace_path).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let request = HostProcessRequest::new(
+            "/usr/bin/python3".into(),
+            vec![
+                "-c".into(),
+                "import socket; socket.socket(socket.AF_INET, socket.SOCK_STREAM)".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+        let spawn_gate: rejentt_sandbox::SpawnAuthorizationGate = Box::new(|command, spawn| {
+            spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn)
+        });
+        let result = run_sandboxed_exec_command_observed(
+            &request,
+            &workspace,
+            policy,
+            Arc::new(AtomicBool::new(false)),
+            spawn_gate,
+            &mut discard_process_output,
+        );
+
+        assert!(
+            matches!(result.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "restricted-network fixture requires a confirmed payload exit with a denied IP socket; setup failures, unknown outcomes, and skipped execution are not passes: {result:?}"
+        );
+        assert!(result.cleanup_confirmed, "{result:?}");
     }
 
     #[cfg(target_os = "macos")]
@@ -1400,6 +2286,7 @@ mod tests {
             process_group,
             Instant::now(),
             1024,
+            crate::ProcessExecutionProfile::DangerFullAccessExecCommandV1,
             "host process output could not be supervised",
         );
 

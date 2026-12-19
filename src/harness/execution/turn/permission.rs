@@ -628,11 +628,20 @@ mod work_mode_tests {
             )
             .expect("shell request"),
         };
-        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, None);
+        let prompt_calls = std::cell::Cell::new(0);
+        let mut prompt = |_: Uuid, _: Uuid, _: &WorkspaceAction| {
+            prompt_calls.set(prompt_calls.get() + 1);
+            Ok(true)
+        };
+        let mut gate = ActionPermissionGate::new(PermissionMode::Ask, false, Some(&mut prompt));
 
         let result = gate.authorize_for_dispatch(&session, task_id, turn_id, &action, None);
 
         assert!(matches!(result, Ok(None)));
+        assert_eq!(prompt_calls.get(), 1);
+        assert!(session
+            .sandboxed_exec_command_cancellation(task_id)
+            .is_some());
     }
 
     #[test]

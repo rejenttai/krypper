@@ -64,6 +64,7 @@ fn session_dispatch_runs_direct_argv_in_an_unfenced_host_directory() {
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn direct_argv_relative_working_directory_keeps_host_current_directory_semantics() {
+    let _process_state = crate::test_support::CurrentDirGuard::hold();
     let workspace = tempfile::tempdir().expect("workspace fixture");
     let host_current_directory = std::env::current_dir().expect("host current directory");
     assert_ne!(workspace.path(), host_current_directory);

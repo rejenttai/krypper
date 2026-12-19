@@ -130,13 +130,15 @@ The pinned technical reference is OpenAI Codex commit
 [`68d847b07bcc38a7ca8cbf623f74bb0abefcf962`](https://github.com/openai/codex/tree/68d847b07bcc38a7ca8cbf623f74bb0abefcf962).
 This change adapts executable discovery and host replacement checks from the
 pinned Linux source into a Linux-only module, called by the existing dispatcher
-and launch path. It has no Codex runtime or CLI dependency. The existing single
+and launch path. The general `exec_command` slice also adapts the pinned
+Bubblewrap namespace/descriptor mount order and seccomp syscall rules. It has
+no Codex runtime or CLI dependency. The existing single
 dispatcher selects the Linux backend and returns the typed unavailable outcome
 on other operating systems; no native macOS or Windows backend is present.
 
 | Platform | Codex source inspected | Integration finding |
 | --- | --- | --- |
-| Linux | `codex-rs/sandboxing`, `codex-rs/linux-sandbox` | The manager transforms Codex permission and network types and launches a separate helper. The helper includes its own mounts, namespace setup, syscall policy, proxy stack and bundled Bubblewrap sealing. It is not a standalone library. Rejentt already has one Bubblewrap dispatcher with directory-handle mounts, fixed execution contracts, seccomp/Landlock, cgroup supervision and recovery. This port adds trusted system-helper discovery to that path; it retains Rejentt enforcement and does not yet adapt bundled-helper sealing or the remaining Codex mechanisms. |
+| Linux | `codex-rs/sandboxing`, `codex-rs/linux-sandbox` | The manager transforms Codex permission and network types and launches a separate helper. The helper includes its own mounts, namespace setup, syscall policy, proxy stack and bundled Bubblewrap sealing. It is not a standalone library. Rejentt adapts general `exec_command` launch arguments, trusted system-helper capability selection, descriptor-pinned workspace/cwd mounts, protected metadata and the general seccomp deny policy inside the existing dispatcher and supervisor. It does not yet adapt complete Codex path grants/alias handling, the bundled-helper sealing path, or remaining process-session mechanisms. |
 | macOS | `codex-rs/sandboxing/src/seatbelt.rs` and adjacent SBPL policies | Seatbelt policy generation consumes Codex filesystem/network policy types and managed-proxy state. Rejentt's current profiles and captured directory descriptors are a different authority contract. A command adapter alone would not preserve path identity, network policy or Rejentt resource and lifecycle controls. |
 | Windows | `codex-rs/mxc-sandbox`, `codex-rs/windows-sandbox-rs` | The source includes a large Windows helper library, setup/provisioning code, account and ACL management, service/elevated execution paths, process and network controls, and an MXC SDK dependency. It is not a self-contained restricted-token adapter. Its setup and host-side effects need a separate authority and lifecycle design before Product integration. |
 
@@ -153,20 +155,29 @@ established.
 
 ## Verification recorded
 
-- The system-helper selection changes are source-adapted from the pinned
-  reference. Static inspection does not establish Bubblewrap runtime behavior or
-  Rejentt sandbox confinement.
+- The general Linux launch builder checks the same required system-Bubblewrap
+  options as the pinned launcher (`--as-pid-1`, namespace, seccomp and native
+  FD mounts). Its seccomp unit test compares every denied syscall and socket
+  family in the adopted network policy. These source and unit checks do not
+  establish Bubblewrap runtime behavior or Rejentt sandbox confinement.
 - A trusted Bubblewrap namespace preflight inside a transient, bounded systemd
   service failed while configuring isolated loopback with
   `RTM_NEWADDR: Operation not permitted`. No persistent Host security setting
   was changed. A subsequent bounded test-service launch was rejected before
   executing its command because the Host could not create the mount namespace
-  (`Operation not supported`). No transient service remains. These Host
-  restrictions block local runtime verification; they do not establish that the
-  implementation passes its security boundary.
-- A previous focused sandbox test run reported 126 passed before the latest
-  fail-closed resolver/test changes. The current revision could not be rerun in
-  the required OS sandbox and that earlier result is not current-head evidence.
+  (`Operation not supported`). No transient service remains. A current-head
+  native fixture also returned `OutcomeUnknown` after the Host denied uid-map
+  setup (`Permission denied`); another run failed at `RTM_NEWADDR` before a
+  command exit. These Host restrictions block local runtime verification; they
+  do not establish that the implementation passes its security boundary.
+- Current focused checks passed for the Linux command builder, required helper
+  feature selection, seccomp policy translation, namespace failure typing,
+  metadata-symlink denial, nested metadata descriptor pinning, hardlink alias
+  detection, hardlink syscall denial, spawn-gate enforcement and separation from
+  the Full-Access result contract. The strict current-head fixture was also run; it
+  returned `OutcomeUnknown` after Bubblewrap reported a startup child but failed
+  namespace setup without reporting a command exit. Payload execution is
+  therefore unverified. Those failures are not runtime acceptance evidence.
 - Exact-head Verify jobs do not enable `REJENTT_REAL_SANDBOX`, so their build and
   unit test results cannot be treated as host confinement evidence or a Codex
   behavior comparison. Existing CI does not provision the Bubblewrap, delegated

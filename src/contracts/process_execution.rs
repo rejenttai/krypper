@@ -185,6 +185,7 @@ impl ProcessResult {
         result
     }
 
+    #[cfg(not(target_os = "linux"))]
     pub(crate) fn sandbox_exec_unavailable(diagnostic: impl Into<String>) -> Self {
         let mut result = Self::empty_for_profile(
             ProcessOutcome::SandboxUnavailable,

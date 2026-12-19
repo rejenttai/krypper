@@ -65,7 +65,7 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-Supported OS set remains Linux-only in code; Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. macOS and Windows behavior is unknown. A broader profile or dispatch path requires separate design, tests and review.
+The general sandboxed `exec_command` backend is currently Linux-only; macOS and Windows return typed unavailable results. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Native macOS and Windows sandbox behavior remains unverified.
 
 ## C3 direct-argv update
 
@@ -309,10 +309,39 @@ checkpoint restore. Native CLI/TUI and process-lifecycle verification is tracked
 by the exact-head platform workflows; it does not establish sandbox boundary
 parity.
 
-This adaptation is not yet Codex unified-exec parity: sandboxed general shell
-execution, rules/scoped grants, PTY, `write_stdin`, yield/resume, background
-process sessions, and matching OS sandbox boundary evidence remain open. No
+On Linux, read-only and workspace-write `exec_command` requests now enter the
+general Bubblewrap wrapper through the same TaskSession authorization,
+supervision, output and cancellation path. The wrapper selects a trusted system
+helper only when its `--as-pid-1`, namespace, seccomp and descriptor-mount
+capabilities match the pinned launcher. It pins the workspace and cwd handles,
+applies the selected filesystem/network profile, and uses the Codex-derived
+general syscall filter. Existing nested `.git`, `.agents`, `.codex` and `.aws`
+paths are mounted read-only. Workspace Write also pins read-only any existing
+workspace hardlink aliases to outside inodes and denies `link`/`linkat` to stop
+new hardlink aliases bypassing those mounts. Missing protected metadata names
+and complete symlink/path-alias equivalence remain open. These extra hardlink
+controls are a Rejentt privacy safeguard beyond the pinned Codex syscall policy.
+The descriptor-relative scan verifies each entry after pinning its inode and
+rejects existing descendant mount IDs because the workspace bind is recursive.
+It does not close the race with a concurrent host mutation after the scan or
+while Bubblewrap is setting up.
+This implementation reports controls as requested; it does not claim they
+were applied before the child actually starts.
+
+The strict Linux host fixtures were run with `REJENTT_REAL_SANDBOX=1`.
+Bubblewrap 0.9.0 passed launcher capability selection, then host namespace setup
+failed at either uid-map configuration (`Permission denied`) or loopback setup
+(`RTM_NEWADDR: Operation not permitted`). Bubblewrap reported a startup child but
+no command exit status, so the request returned `OutcomeUnknown` and payload
+execution remains unverified. The fixtures failed as required; this is blocked
+evidence, not a sandbox pass. No Host security settings were changed and no
 automatic unconfined fallback is provided when a sandboxed request is unavailable.
+
+This adaptation is not yet Codex unified-exec parity: custom filesystem roots and
+the complete path-alias policy, bundled Bubblewrap, native macOS/Windows
+sandboxing, rules/scoped grants, PTY, `write_stdin`, yield/resume, background
+process sessions, and matching OS sandbox boundary evidence remain open. The
+App Server is still initialization-only.
 
 ## Disposable bounded-workspace update
 
