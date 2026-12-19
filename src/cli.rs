@@ -48,8 +48,8 @@ pub use self::session_host::{
     run_tui_work_mode_message_events, tui_full_access_supported, ChatMessageTurn, FinalMessage,
     LocalReadCancellation, LocalReadWorkspace, MessageTurn, SessionTurn, TuiApprovalMode,
     TuiBuildApproval, TuiChatMessageTurn, TuiFinalMessage, TuiFullAccessConfirmation,
-    TuiFullAccessSession, TuiMessageTurn, TuiSandboxScope, TuiSessionTurn, TuiTurnAccess,
-    TuiWorkMode, TuiWorkModeState,
+    TuiFullAccessSession, TuiGranularApprovals, TuiMessageTurn, TuiSandboxScope, TuiSessionTurn,
+    TuiTurnAccess, TuiWorkMode, TuiWorkModeState,
 };
 #[cfg(feature = "tui")]
 pub use self::session_host::{

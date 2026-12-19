@@ -74,7 +74,7 @@ fn show_status_with_readiness(
         Some(paths) => paths,
         None => {
             writeln!(output, "No per-user configuration directory is available.")?;
-            writeln!(output, "Permission mode: ask (default)")?;
+            writeln!(output, "Approval policy: on-request (default)")?;
             writeln!(
                 output,
                 "danger-full-access: supported on Linux, macOS, and Windows; each task requires trusted confirmation"
@@ -102,8 +102,8 @@ fn show_status_with_readiness(
         .flatten()
         .as_ref()
         .map_or(0, |store| store.len());
-    let permission_mode = match load_permission_mode(&paths.permission_mode) {
-        Ok(mode) => mode,
+    let approval_policy = match load_permission_mode(&paths.permission_mode) {
+        Ok(policy) => policy,
         Err(cause) => {
             writeln!(output, "rejentt setup: {cause}")?;
             return Ok(2);
@@ -191,7 +191,7 @@ fn show_status_with_readiness(
                 }
                 item
             }).collect::<Vec<_>>(),
-            "permission_mode": permission_mode.as_str(),
+            "approval_policy": approval_policy.setting_value(),
             "offline_process_profile": {
                 "configured": offline_process_configured,
                 "available": cfg!(target_os = "linux"),
@@ -244,7 +244,11 @@ fn show_status_with_readiness(
     if isolated_unavailable {
         writeln!(output, "Saved NVIDIA NIM credentials: unavailable")?;
     }
-    writeln!(output, "Permission mode: {}", permission_mode.as_str())?;
+    writeln!(
+        output,
+        "Approval policy: {}",
+        approval_policy.setting_value()
+    )?;
     writeln!(
         output,
         "Offline process profile: {}",

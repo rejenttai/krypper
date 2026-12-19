@@ -14,7 +14,7 @@ use super::super::settings::{
 use super::options::TaskArguments;
 use super::repository_context::read_repository_context_json;
 use crate::brain::{ModelDecisionSource, ModelProvider};
-use crate::tools::permission_policy::{PermissionMode, TaskExecutionPolicy};
+use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
 use std::borrow::Cow;
 use std::io::{self, Write};
 use std::net::SocketAddr;
@@ -25,10 +25,7 @@ use std::path::PathBuf;
 pub(super) struct ResolvedTaskOptions {
     pub(super) arguments: TaskArguments,
     pub(super) max_actions: usize,
-    pub(super) permission_mode: PermissionMode,
     pub(super) execution_policy: TaskExecutionPolicy,
-    pub(super) has_explicit_execution_policy: bool,
-    pub(super) has_explicit_approval_policy: bool,
     pub(super) offline_process_configuration: Option<OfflineProcessConfiguration>,
     pub(super) offline_process_settings_path: Option<PathBuf>,
     pub(super) repository_context: Option<serde_json::Value>,
@@ -115,18 +112,18 @@ where
         }
     }
 
-    let permission_mode = match arguments.requested_permission_mode {
-        Some(mode) => mode,
+    let approval_policy = match arguments.requested_permission_mode {
+        Some(mode) => mode.approval_policy(),
         None if use_config && !arguments.no_config => {
             match user_settings_paths().map(|paths| load_permission_mode(&paths.permission_mode)) {
-                Some(Ok(mode)) => mode,
+                Some(Ok(policy)) => policy,
                 Some(Err(cause)) => return Err(TaskOptionError::usage(cause.to_string())),
-                None => PermissionMode::Ask,
+                None => ApprovalPolicy::OnRequest,
             }
         }
-        None => PermissionMode::Ask,
+        None => ApprovalPolicy::OnRequest,
     };
-    let mut execution_policy = TaskExecutionPolicy::from_legacy_mode(permission_mode);
+    let mut execution_policy = TaskExecutionPolicy::for_approval(approval_policy);
     if let Some(approval) = arguments.requested_approval_policy {
         execution_policy.approval = approval;
     }
@@ -144,9 +141,6 @@ where
     execution_policy
         .validate()
         .map_err(TaskOptionError::usage)?;
-    let has_explicit_execution_policy = arguments.has_explicit_execution_policy;
-    let has_explicit_approval_policy = arguments.has_explicit_approval_policy;
-
     let Some(max_actions) = arguments.max_actions else {
         return Err(TaskOptionError::usage(
             "the following argument is required: --max-actions",
@@ -295,10 +289,7 @@ where
     Ok(ResolvedTaskOptions {
         arguments,
         max_actions,
-        permission_mode,
         execution_policy,
-        has_explicit_execution_policy,
-        has_explicit_approval_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -395,8 +386,10 @@ mod execution_policy_tests {
             SandboxMode::DangerFullAccess
         );
         assert_eq!(resolved.execution_policy.network, NetworkPolicy::Enabled);
-        assert!(resolved.has_explicit_execution_policy);
-        assert!(!resolved.has_explicit_approval_policy);
+        assert_eq!(
+            resolved.execution_policy.approval,
+            ApprovalPolicy::OnRequest
+        );
     }
 
     #[test]
@@ -428,13 +421,7 @@ mod execution_policy_tests {
         ])
         .expect("valid independent overrides");
 
-        assert_eq!(resolved.permission_mode, PermissionMode::RiskBased);
-        assert_eq!(
-            resolved.execution_policy.approval,
-            ApprovalPolicy::Granular(
-                crate::tools::permission_policy::GranularApprovalPolicy::default()
-            )
-        );
+        assert_eq!(resolved.execution_policy.approval, ApprovalPolicy::ALL[2]);
         assert_eq!(resolved.execution_policy.sandbox, SandboxMode::ReadOnly);
         assert_eq!(resolved.execution_policy.network, NetworkPolicy::Restricted);
     }

@@ -8,7 +8,7 @@ use super::super::settings::{
     UserSettingsPaths,
 };
 use super::{has_config_override, prompt_yes_no};
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::{ApprovalPolicy, PermissionMode};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 
@@ -109,15 +109,28 @@ pub(super) fn set_permission_mode(
     output: &mut dyn Write,
     error: &mut dyn Write,
 ) -> io::Result<i32> {
-    if arguments.len() != 2 || arguments[0] != "--permission-mode" {
-        return usage_error(error, Some("setup"), "use --permission-mode ask|risk-based");
+    if arguments.len() != 2
+        || !matches!(
+            arguments[0].to_str(),
+            Some("--approval-policy" | "--permission-mode")
+        )
+    {
+        return usage_error(
+            error,
+            Some("setup"),
+            "use --approval-policy untrusted|on-request|granular[:CATEGORIES]|never",
+        );
     }
     let Some(value) = arguments[1].to_str() else {
         return usage_error(error, Some("setup"), "permission mode must be valid UTF-8");
     };
-    let mode = match PermissionMode::parse(value) {
-        Ok(mode) => mode,
-        Err(message) => return usage_error(error, Some("setup"), message),
+    let mode = match value {
+        "ask" => ApprovalPolicy::OnRequest,
+        "risk-based" => PermissionMode::RiskBased.approval_policy(),
+        _ => match ApprovalPolicy::parse(value) {
+            Ok(policy) => policy,
+            Err(message) => return usage_error(error, Some("setup"), message),
+        },
     };
     let Some(paths) = user_settings_paths() else {
         return usage_error(
@@ -131,8 +144,8 @@ pub(super) fn set_permission_mode(
     }
     writeln!(
         output,
-        "Saved {} permission mode for this user.",
-        mode.as_str()
+        "Saved {} approval policy for this user.",
+        mode.setting_value()
     )?;
     Ok(0)
 }

@@ -17,8 +17,6 @@ pub(super) struct TaskArguments {
     pub(super) requested_approval_policy: Option<ApprovalPolicy>,
     pub(super) requested_sandbox_mode: Option<SandboxMode>,
     pub(super) requested_network_policy: Option<NetworkPolicy>,
-    pub(super) has_explicit_execution_policy: bool,
-    pub(super) has_explicit_approval_policy: bool,
     pub(super) sandbox_profile_offline: bool,
     pub(super) workspace: Option<PathBuf>,
     pub(super) checkpoint_out: Option<PathBuf>,
@@ -151,7 +149,7 @@ pub(super) fn parse_task_arguments(
                 }
                 let Some(value) = arguments.get(position).and_then(|value| value.to_str()) else {
                     return Err(Cow::Borrowed(
-                        "--approval-policy needs untrusted, on-request, granular, or never",
+                        "--approval-policy needs untrusted, on-request, granular[:CATEGORIES], or never",
                     ));
                 };
                 requested_approval_policy =
@@ -524,10 +522,6 @@ pub(super) fn parse_task_arguments(
         requested_approval_policy,
         requested_sandbox_mode,
         requested_network_policy,
-        has_explicit_execution_policy: requested_approval_policy.is_some()
-            || requested_sandbox_mode.is_some()
-            || requested_network_policy.is_some(),
-        has_explicit_approval_policy: requested_approval_policy.is_some(),
         sandbox_profile_offline,
         workspace,
         checkpoint_out,
@@ -581,7 +575,6 @@ mod usage_tests {
             parsed.requested_network_policy,
             Some(NetworkPolicy::Enabled)
         );
-        assert!(parsed.has_explicit_execution_policy);
     }
 
     #[test]

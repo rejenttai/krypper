@@ -157,7 +157,7 @@ impl TaskSession {
     ///
     /// Legacy approval presets do not configure sandbox access. Restored checkpoints have no
     /// task policy snapshot and must be configured again by the host.
-    #[allow(dead_code)] // Compatibility adapter used by internal legacy callers and tests.
+    #[cfg(test)]
     pub(crate) fn set_task_permission_mode(
         &self,
         task_id: Uuid,

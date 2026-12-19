@@ -1,5 +1,6 @@
 use crate::agent_loop::WorkspaceAction;
-use std::fs::{File, OpenOptions};
+use crate::tools::permission_policy::{SandboxMode, TaskExecutionPolicy};
+use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
 
 trait ReadWrite: Read + Write {}
@@ -7,30 +8,52 @@ trait ReadWrite: Read + Write {}
 impl<T: Read + Write> ReadWrite for T {}
 
 pub(super) struct OfflinePermissionPrompter {
-    terminal: Option<File>,
+    enabled: bool,
 }
 
 impl OfflinePermissionPrompter {
     pub(super) fn new(enabled: bool) -> Self {
-        let terminal = if enabled {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-                .ok()
-        } else {
-            None
-        };
-        Self { terminal }
+        Self { enabled }
     }
 
-    pub(super) fn confirm(&mut self, action: &WorkspaceAction) -> io::Result<bool> {
-        confirm_offline_profile_action_with_terminal(
-            self.terminal
-                .as_mut()
-                .map(|terminal| terminal as &mut dyn ReadWrite),
-            action,
-        )
+    pub(super) fn confirm(
+        &mut self,
+        action: &WorkspaceAction,
+        policy: TaskExecutionPolicy,
+    ) -> io::Result<bool> {
+        if !self.enabled {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the frontend has no approval channel",
+            ));
+        }
+        #[cfg(unix)]
+        {
+            let mut terminal = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
+            confirm_task_action_with_terminal(Some(&mut terminal), action, policy)
+        }
+        #[cfg(windows)]
+        {
+            use std::io::IsTerminal;
+            let input = io::stdin();
+            let output = io::stderr();
+            if !input.is_terminal() || !output.is_terminal() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotConnected,
+                    "no controlling terminal is available",
+                ));
+            }
+            let mut terminal = TerminalPair { input, output };
+            confirm_task_action_with_terminal(Some(&mut terminal), action, policy)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (action, policy);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "interactive approval is unsupported on this platform",
+            ))
+        }
     }
 }
 
@@ -134,9 +157,10 @@ fn write_direct_argv_intent(
     )
 }
 
-fn confirm_offline_profile_action_with_terminal(
+fn confirm_task_action_with_terminal(
     terminal: Option<&mut dyn ReadWrite>,
     action: &WorkspaceAction,
+    policy: TaskExecutionPolicy,
 ) -> io::Result<bool> {
     let Some(terminal) = terminal else {
         return Err(io::Error::new(
@@ -213,6 +237,24 @@ fn confirm_offline_profile_action_with_terminal(
                 None => writeln!(terminal, "Exact test filter: none")?,
             }
         }
+        WorkspaceAction::ExecCommand { request } => {
+            if policy.sandbox == SandboxMode::DangerFullAccess {
+                writeln!(terminal, "Approve one danger-full-access host command?")?;
+                writeln!(terminal, "This command is not confined by Rejentt's native sandbox; the separate task-level confirmation has already been completed.")?;
+            } else {
+                writeln!(
+                    terminal,
+                    "Approve one command under the selected native sandbox?"
+                )?;
+                writeln!(
+                    terminal,
+                    "Filesystem: {}; network: {}.",
+                    policy.sandbox.as_str(),
+                    policy.network.as_str()
+                )?;
+            }
+            writeln!(terminal, "{}", request.approval_summary().escape_debug())?;
+        }
         _ => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -233,6 +275,14 @@ fn confirm_offline_profile_action_with_terminal(
         }
     }
     Ok(answer.eq_ignore_ascii_case(b"yes"))
+}
+
+#[cfg(test)]
+fn confirm_offline_profile_action_with_terminal(
+    terminal: Option<&mut dyn ReadWrite>,
+    action: &WorkspaceAction,
+) -> io::Result<bool> {
+    confirm_task_action_with_terminal(terminal, action, TaskExecutionPolicy::default())
 }
 
 fn escape_terminal_argument(value: &str) -> String {
@@ -413,5 +463,77 @@ mod offline_profile_prompt_tests {
         assert!(String::from_utf8(terminal.output)
             .unwrap()
             .contains("Exact test filter: \"exact_case\""));
+    }
+}
+
+#[cfg(test)]
+mod sandboxed_command_prompt_tests {
+    use super::confirm_task_action_with_terminal;
+    use crate::agent_loop::WorkspaceAction;
+    use crate::tools::permission_policy::{ApprovalPolicy, TaskExecutionPolicy};
+    use crate::tools::process::HostProcessRequest;
+    use std::io::{self, Cursor, Read, Write};
+
+    struct ScriptedTerminal {
+        input: Cursor<Vec<u8>>,
+        output: Vec<u8>,
+    }
+
+    impl Read for ScriptedTerminal {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            self.input.read(buffer)
+        }
+    }
+
+    impl Write for ScriptedTerminal {
+        fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+            self.output.extend_from_slice(buffer);
+            Ok(buffer.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sandboxed_exec_prompt_discloses_command_and_selected_policy_before_one_shot_approval() {
+        let request = HostProcessRequest::new_shell(
+            "cargo test --lib".into(),
+            Some("crates/example".into()),
+            Some("sh".into()),
+            Some(false),
+        )
+        .unwrap();
+        let action = WorkspaceAction::ExecCommand { request };
+        let mut terminal = ScriptedTerminal {
+            input: Cursor::new(b"yes\n".to_vec()),
+            output: Vec::new(),
+        };
+
+        assert!(confirm_task_action_with_terminal(
+            Some(&mut terminal),
+            &action,
+            TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+        )
+        .unwrap());
+        let prompt = String::from_utf8(terminal.output).unwrap();
+        assert!(prompt.contains("workspace-write; network: restricted"));
+        assert!(prompt.contains("cargo test --lib"));
+        assert!(prompt.contains("crates/example"));
+        assert!(prompt.contains("Type yes to approve this action only"));
+    }
+
+    #[test]
+    fn sandboxed_exec_without_a_terminal_cannot_be_approved() {
+        let action = WorkspaceAction::ExecCommand {
+            request: HostProcessRequest::new_shell("true".into(), None, None, None).unwrap(),
+        };
+        assert!(confirm_task_action_with_terminal(
+            None,
+            &action,
+            TaskExecutionPolicy::for_approval(ApprovalPolicy::OnRequest),
+        )
+        .is_err());
     }
 }

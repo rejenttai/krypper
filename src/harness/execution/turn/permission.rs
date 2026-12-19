@@ -2,9 +2,11 @@ use super::super::{workspace_action_name, GoalTurnError, WorkspaceAction};
 use super::TurnExtensions;
 use crate::task_lifecycle::TaskSession;
 use crate::tools::permission_policy::{
-    classify_registered_operation, decide, decide_with_execution_policy, EffectClass,
-    PermissionDecision, PermissionMode, TaskExecutionPolicy,
+    classify_registered_operation, decide_with_execution_policy, EffectClass, PermissionDecision,
+    TaskExecutionPolicy,
 };
+#[cfg(test)]
+use crate::tools::permission_policy::{decide, PermissionMode};
 use std::any::Any;
 use std::io;
 use std::sync::atomic::AtomicBool;
@@ -29,18 +31,21 @@ pub(crate) type ProcessInterruptRegistrar<'a> =
 /// authority for each process request.
 pub(crate) struct ActionPermissionGate<'a> {
     policy: TaskExecutionPolicy,
-    /// Preserves the behavior of existing callers while they move to the shared policy API.
+    /// Compatibility coverage for the superseded Rejentt approval presets.
+    #[cfg(test)]
     legacy_mode: Option<PermissionMode>,
     offline_process_available: bool,
     workspace_reads_only: bool,
     auto_workspace_build: bool,
     workspace_build_prompt: Option<&'a mut PermissionPrompt<'a>>,
+    workspace_build_uses_shared_prompt: bool,
     offline_policy: Option<&'a crate::OfflineCargoPolicy>,
     prompt: Option<&'a mut PermissionPrompt<'a>>,
     interrupt_registrar: Option<&'a mut ProcessInterruptRegistrar<'a>>,
 }
 
 impl<'a> ActionPermissionGate<'a> {
+    #[cfg(test)]
     pub(crate) fn new(
         mode: PermissionMode,
         offline_process_available: bool,
@@ -64,11 +69,13 @@ impl<'a> ActionPermissionGate<'a> {
     ) -> Self {
         Self {
             policy,
+            #[cfg(test)]
             legacy_mode: None,
             offline_process_available,
             workspace_reads_only: false,
             auto_workspace_build: false,
             workspace_build_prompt: None,
+            workspace_build_uses_shared_prompt: false,
             offline_policy: None,
             prompt,
             interrupt_registrar: None,
@@ -77,6 +84,7 @@ impl<'a> ActionPermissionGate<'a> {
 
     /// Apply only the new sandbox/network axes while preserving the legacy approval preset until
     /// the caller explicitly selects an approval policy.
+    #[cfg(test)]
     pub(crate) fn with_execution_policy_preserving_legacy_approval(
         policy: TaskExecutionPolicy,
         legacy_mode: PermissionMode,
@@ -90,6 +98,7 @@ impl<'a> ActionPermissionGate<'a> {
 
     /// Build the CLI gate around a captured host policy. It forks that immutable template into a
     /// new one-shot grant only after each process action passes this gate.
+    #[cfg(test)]
     pub(crate) fn with_offline_policy(
         mode: PermissionMode,
         offline_policy: &'a crate::OfflineCargoPolicy,
@@ -115,35 +124,19 @@ impl<'a> ActionPermissionGate<'a> {
         gate
     }
 
-    /// Apply the new sandbox/network axes to the offline-profile caller without changing its
-    /// existing approval preset unless an approval policy was also selected explicitly.
-    pub(crate) fn with_offline_policy_preserving_legacy_approval(
-        policy: TaskExecutionPolicy,
-        legacy_mode: PermissionMode,
-        offline_policy: &'a crate::OfflineCargoPolicy,
-        prompt: Option<&'a mut PermissionPrompt<'a>>,
-    ) -> Self {
-        let mut gate = Self::with_execution_policy_preserving_legacy_approval(
-            policy,
-            legacy_mode,
-            true,
-            prompt,
-        );
-        gate.offline_policy = Some(offline_policy);
-        gate
-    }
-
     /// Further restrict an embedding to task control and registered workspace reads.
     /// This cannot grant capabilities or replace the selected permission mode.
     pub(crate) fn with_workspace_reads_only(mut self) -> Self {
         self.workspace_reads_only = true;
         self.auto_workspace_build = false;
         self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = false;
         self
     }
 
     /// Keep the pinned workspace restriction, permitting only explicitly approved
     /// registered file mutations. Never enables process execution or extensions.
+    #[cfg(test)]
     pub(crate) fn with_approved_workspace_build(
         mut self,
         prompt: &'a mut PermissionPrompt<'a>,
@@ -151,11 +144,23 @@ impl<'a> ActionPermissionGate<'a> {
         self.workspace_reads_only = true;
         self.auto_workspace_build = false;
         self.workspace_build_prompt = Some(prompt);
+        self.workspace_build_uses_shared_prompt = false;
+        self
+    }
+
+    /// Restrict workspace authority to approved build edits while routing
+    /// process and edit approvals through one frontend-owned callback.
+    pub(crate) fn with_approved_workspace_build_shared_prompt(mut self) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = false;
+        self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = true;
         self
     }
 
     /// Allow the existing bounded file operations without the frontend
     /// approval prompt. Everything else retains pinned read-only limits.
+    #[cfg(test)]
     pub(crate) fn with_auto_workspace_build(
         mut self,
         prompt: Option<&'a mut PermissionPrompt<'a>>,
@@ -163,11 +168,23 @@ impl<'a> ActionPermissionGate<'a> {
         self.workspace_reads_only = true;
         self.auto_workspace_build = true;
         self.workspace_build_prompt = prompt;
+        self.workspace_build_uses_shared_prompt = false;
+        self
+    }
+
+    /// Use the shared approval callback for higher-risk edits in the
+    /// bounded automatic build lane.
+    pub(crate) fn with_auto_workspace_build_shared_prompt(mut self) -> Self {
+        self.workspace_reads_only = true;
+        self.auto_workspace_build = true;
+        self.workspace_build_prompt = None;
+        self.workspace_build_uses_shared_prompt = true;
         self
     }
 
     pub(super) fn uses_workspace_build_approval(&self, action: &WorkspaceAction) -> bool {
-        self.workspace_build_prompt.is_some()
+        (self.workspace_build_prompt.is_some()
+            || (self.workspace_build_uses_shared_prompt && self.prompt.is_some()))
             && matches!(
                 crate::tools::registry::effect_class_for(workspace_action_name(action)),
                 Some(crate::tools::registry::EffectClass::WorkspaceMutation)
@@ -418,7 +435,12 @@ impl<'a> ActionPermissionGate<'a> {
                     }
                     PermissionDecision::Allow | PermissionDecision::Ask => {}
                 }
-                if let Some(prompt) = self.workspace_build_prompt.as_deref_mut() {
+                let prompt = self.workspace_build_prompt.as_deref_mut().or_else(|| {
+                    self.workspace_build_uses_shared_prompt
+                        .then_some(self.prompt.as_deref_mut())
+                        .flatten()
+                });
+                if let Some(prompt) = prompt {
                     return match prompt(task_id, turn_id, action) {
                         Ok(true) => Ok(true),
                         Ok(false) => Err(GoalTurnError::PermissionDenied {
@@ -489,24 +511,24 @@ impl<'a> ActionPermissionGate<'a> {
     }
 
     fn decide(&self, effect: EffectClass) -> PermissionDecision {
+        #[cfg(test)]
         if let Some(mode) = self.legacy_mode {
             if effect == EffectClass::WorkspaceMutation
                 && self.policy.sandbox == crate::tools::permission_policy::SandboxMode::ReadOnly
             {
                 return PermissionDecision::Deny;
             }
-            match effect {
-                EffectClass::SandboxedProcess
+            return match effect {
+                EffectClass::ProcessExecution
                 | EffectClass::SandboxEscalation
                 | EffectClass::RulePrompt
                 | EffectClass::SkillScript
                 | EffectClass::PermissionRequest
                 | EffectClass::McpElicitation => decide_with_execution_policy(self.policy, effect),
                 _ => decide(mode, effect),
-            }
-        } else {
-            decide_with_execution_policy(self.policy, effect)
+            };
         }
+        decide_with_execution_policy(self.policy, effect)
     }
 }
 

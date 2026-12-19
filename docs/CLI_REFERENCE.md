@@ -91,50 +91,61 @@ caller decision per line from standard input when `--model` is omitted. Enter `r
 `search <directory> <query>`, `search-tree <directory> <query>`, `continue`,
 `complete [result]`, or `cancel`.
 
-### Permission modes
+### Approval and sandbox policy
 
-The default permission mode is `ask`. Save a per-user preference or override it
-for one task:
+Tasks use Codex-compatible `untrusted`, `on-request`, `granular`, and `never`
+approval policies independently from `read-only`, `workspace-write`, and
+`danger-full-access` sandbox modes. The default task profile is `on-request`,
+`workspace-write`, and restricted networking. Save the default per user or
+override each axis for one task:
 
 ```sh
-rejentt setup --permission-mode ask
-rejentt setup --permission-mode risk-based
+rejentt setup --approval-policy on-request
+rejentt setup --approval-policy granular:sandbox_approval,rules
 rejentt setup --offline-process --toolchain-root /opt/rejentt/toolchain --registry-root /opt/rejentt/cargo/registry
-rejentt task --goal "Review this workspace" --max-actions 5 --permission-mode ask
+rejentt task --goal "Review this workspace" --max-actions 5 --approval-policy untrusted
 rejentt task --goal "Review and test this workspace" --max-actions 5 --sandbox-profile offline
 rejentt task --goal "Inspect this workspace" --max-actions 5 --approval-policy on-request --sandbox-mode read-only --network-policy restricted
 ```
 
-Task-level `--approval-policy untrusted|on-request|granular|never`,
+Task-level `--approval-policy untrusted|on-request|granular[:CATEGORIES]|never`,
 `--sandbox-mode read-only|workspace-write|danger-full-access`, and
-`--network-policy restricted|enabled` select independent policy axes. The old
-`full-access` permission-mode preset has been removed; select
-`--sandbox-mode danger-full-access` directly when that sandbox mode is intended.
-An existing saved `full-access` preference is rejected until it is replaced with
-`rejentt setup --permission-mode ask` or `risk-based`.
-The trusted per-task confirmation remains required before unsandboxed host
-execution.
+`--network-policy restricted|enabled` select independent policy axes. The former `--permission-mode ask|risk-based` spelling remains a compatibility
+alias (`ask` maps to `on-request`; `risk-based` maps to granular with all five
+categories enabled); new settings should use `--approval-policy`.
+The legacy `full-access` permission preset is not an approval policy; select
+`--sandbox-mode danger-full-access` instead. Rejentt keeps the separate trusted
+task confirmation before provider startup for that unsandboxed host mode.
 `--approval-policy never` does not change the sandbox mode or bypass the
-separate confirmation required for danger-full-access host execution.
+confirmation required for danger-full-access host execution.
 `granular` enables all five Codex approval categories;
 `granular:none` disables their prompts, and
 `granular:sandbox_approval,rules,skill_approval,request_permissions,mcp_elicitations`
 selects individual categories. Use a comma-separated subset of those exact
 names to enable only the listed categories.
 
-The permission preference is stored in a separate per-user file, independent of
-provider credentials and model defaults. `REJENTT_CONFIG`, workspace files,
-model output, and checkpoints cannot select or elevate a permission mode.
-`task --no-config` uses Ask unless the task has an explicit `--permission-mode`.
-The active mode is printed before the task runs. It is chosen for each
-invocation; a checkpoint does not restore an older mode.
+The approval preference is stored in the dedicated per-user settings file,
+independent of provider credentials and model defaults. `REJENTT_CONFIG`,
+workspace files, model output, and checkpoints cannot select or elevate a
+policy. `task --no-config` uses `on-request`. Every task prints the effective
+approval, sandbox, and network policies before provider work starts; a checkpoint
+does not restore older policy settings.
 
-Both Ask and Risk-based keep the existing workspace boundary for file actions.
-The host policy asks before process or external effects in Ask mode. Risk-based
-automatically permits bounded workspace actions and the fixed offline Cargo
-profile only when its trusted host configuration is present. Ask requires a
-trusted exact-action prompt where an effect supports one; unknown external
-effects remain unavailable. Offline process tools stay unavailable unless the
+`on-request` asks before a command runs under a restricted filesystem profile.
+Codex does not request sandbox escalation for `danger-full-access`, so this
+mode does not add a per-command prompt under `on-request`; Rejentt still asks
+for the required trusted task confirmation before provider startup.
+`untrusted` asks for every applicable process action. `granular` allows a
+category approval flow only when its switch is enabled and rejects it when
+disabled. `sandbox_approval` controls sandbox escalation; unrestricted
+`danger-full-access` does not request that escalation. The five category names
+are `sandbox_approval`, `rules`,
+`skill_approval`, `request_permissions`, and `mcp_elicitations`. `never` removes
+approval prompts but does not expand the selected sandbox or network policy.
+Every approved process action receives an exact one-shot task/turn grant.
+Noninteractive execution fails closed when an approval channel is unavailable.
+The trusted per-task confirmation remains required before unsandboxed host
+execution. Offline process tools stay unavailable unless the
 task opts in with `--sandbox-profile offline`. Configure private user-level
 toolchain and offline registry roots with `rejentt setup --offline-process
 --toolchain-root PATH --registry-root PATH`; setup validates existing roots but
@@ -157,17 +168,17 @@ requests still use the selected provider and may send task data.
 
 With the offline profile selected, each `offline_read_only_exec` request is
 shown as a closed executable identity, separately escaped argv items, and a
-workspace-relative working directory. Ask and Risk-based both require a fresh
-controlling-terminal `yes` for each direct-argv action. The fixed
-`offline_cargo_test` keeps its mode behavior: Ask prompts for that exact filter,
-while Risk-based permits only the fixed offline profile when the user roots
-are configured. Missing TTY or denied approval prevents dispatch.
+workspace-relative working directory. The active approval policy controls each process action. An applicable
+`on-request`, `untrusted`, or enabled granular category requires a fresh local
+approval; disabled granular categories and unavailable approval channels fail
+closed. `never` suppresses the prompt while retaining the selected native
+sandbox and exact host-owned grant checks.
 `danger-full-access` does not auto-grant either offline process action: fixed
 Cargo still requires its exact per-action prompt, and offline direct argv still
 requires its configured profile and exact host approval.
 A resumed task needs the profile flag again and receives new one-shot grants.
 `rejentt setup --status`
-continues to report the selected approval preset and the available host-process path.
+continues to report the selected approval policy and the available host-process path.
 
 The `danger-full-access` direct-argv and `exec_command` shell paths are available
 on Linux, macOS, and Windows; Windows process-tree cleanup uses a Job Object.
@@ -193,9 +204,9 @@ provider or over the process's unrestricted network access.
 `exec_command` accepts Codex's `cmd`, optional `shell`, `login`, `workdir`, and
 `timeout_ms` fields and uses the TaskSession workspace when `workdir` is omitted.
 An explicit `timeout_ms` terminates the supervised process group after that
-wall time. Its current implementation is synchronous and retains a five-minute
-default wall limit when `timeout_ms` is omitted; that default still differs from
-Codex's resumable execution contract. Linux uses Bubblewrap and macOS uses Seatbelt
+wall time. When omitted, Rejentt imposes no command wall-time limit; execution
+remains synchronous and differs from Codex's resumable process-session
+contract. Linux uses Bubblewrap and macOS uses Seatbelt
 for sandboxed `read-only` and `workspace-write`; a missing or failed native
 backend returns a typed error and never falls back to the host. Windows
 filesystem/network sandboxing remains unavailable. PTY, `write_stdin`,

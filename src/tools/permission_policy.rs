@@ -21,17 +21,18 @@ impl Default for PermissionMode {
 }
 
 impl PermissionMode {
-    pub(crate) const fn as_str(self) -> &'static str {
+    /// Translate the superseded Rejentt preset into the reference approval
+    /// model. New Runtime paths carry `ApprovalPolicy` directly.
+    pub(crate) const fn approval_policy(self) -> ApprovalPolicy {
         match self {
-            Self::Ask => "ask",
-            Self::RiskBased => "risk-based",
-        }
-    }
-
-    pub(crate) const fn display_name(self) -> &'static str {
-        match self {
-            Self::Ask => "Ask",
-            Self::RiskBased => "Risk-based approval",
+            Self::Ask => ApprovalPolicy::OnRequest,
+            Self::RiskBased => ApprovalPolicy::Granular(GranularApprovalPolicy {
+                sandbox_approval: true,
+                rules: true,
+                skill_approval: true,
+                request_permissions: true,
+                mcp_elicitations: true,
+            }),
         }
     }
 
@@ -85,6 +86,36 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Stable per-user/CLI representation, including all granular switches.
+    pub(crate) fn setting_value(self) -> String {
+        match self {
+            Self::Granular(settings) => {
+                let mut categories = Vec::new();
+                if settings.mcp_elicitations {
+                    categories.push("mcp_elicitations");
+                }
+                if settings.request_permissions {
+                    categories.push("request_permissions");
+                }
+                if settings.rules {
+                    categories.push("rules");
+                }
+                if settings.sandbox_approval {
+                    categories.push("sandbox_approval");
+                }
+                if settings.skill_approval {
+                    categories.push("skill_approval");
+                }
+                if categories.is_empty() {
+                    "granular:none".to_owned()
+                } else {
+                    format!("granular:{}", categories.join(","))
+                }
+            }
+            policy => policy.as_str().to_owned(),
+        }
+    }
+
     pub(crate) fn parse(value: &str) -> Result<Self, &'static str> {
         match value {
             "untrusted" => Ok(Self::UnlessTrusted),
@@ -95,7 +126,7 @@ impl ApprovalPolicy {
             _ => {
                 let Some(categories) = value.strip_prefix("granular:") else {
                     return Err(
-                        "approval policy must be untrusted, on-request, granular, or never",
+                        "approval policy must be untrusted, on-request, granular[:CATEGORIES], or never",
                     );
                 };
                 let mut policy = GranularApprovalPolicy::default();
@@ -241,6 +272,17 @@ impl Default for TaskExecutionPolicy {
 }
 
 impl TaskExecutionPolicy {
+    /// The reference task preset: workspace-write, restricted network, and
+    /// Codex-compatible default approval, with resources left at reference defaults.
+    pub(crate) fn for_approval(approval: ApprovalPolicy) -> Self {
+        Self {
+            approval,
+            sandbox: SandboxMode::WorkspaceWrite,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn danger_full_access(approval: ApprovalPolicy) -> Self {
         Self {
@@ -251,6 +293,7 @@ impl TaskExecutionPolicy {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn from_legacy_mode(mode: PermissionMode) -> Self {
         let (approval, sandbox) = match mode {
             PermissionMode::Ask => (ApprovalPolicy::OnRequest, SandboxMode::WorkspaceWrite),
@@ -304,7 +347,7 @@ pub(crate) fn decide_with_execution_policy(
             PermissionDecision::Deny
         }
         EffectClass::WorkspaceMutation => sandboxed_effect_decision(policy.approval),
-        EffectClass::SandboxedProcess => sandboxed_process_decision(policy),
+        EffectClass::ProcessExecution => process_execution_decision(policy),
         EffectClass::FixedOfflineProcess => {
             granular_decision(policy.approval, |p| p.sandbox_approval)
         }
@@ -336,12 +379,12 @@ fn sandboxed_effect_decision(approval: ApprovalPolicy) -> PermissionDecision {
     }
 }
 
-/// Codex asks for approval before a command runs under a restricted filesystem profile for
-/// `on-request`; `never` removes the prompt without widening the selected sandbox. Granular mode
-/// rejects that prompt when sandbox approvals are disabled. Danger Full Access follows the
-/// unrestricted-profile approval result here, while TaskSession separately enforces Rejentt's
-/// required trusted per-task confirmation before any host process can start.
-fn sandboxed_process_decision(policy: TaskExecutionPolicy) -> PermissionDecision {
+/// Codex asks before a command runs under a restricted filesystem profile for `on-request` and
+/// granular approval. `untrusted` always asks; `never` never asks. An unrestricted filesystem
+/// profile does not request sandbox escalation, so those policies do not add a per-command prompt
+/// for `danger-full-access`. TaskSession separately enforces Rejentt's required trusted per-task
+/// confirmation before any host process can start.
+fn process_execution_decision(policy: TaskExecutionPolicy) -> PermissionDecision {
     if policy.sandbox == SandboxMode::DangerFullAccess {
         return match policy.approval {
             ApprovalPolicy::UnlessTrusted => PermissionDecision::Ask,
@@ -376,7 +419,7 @@ pub(crate) enum EffectClass {
     Workspace,
     WorkspaceMutation,
     FixedOfflineProcess,
-    SandboxedProcess,
+    ProcessExecution,
     ExternalOrUnclassified,
     SandboxEscalation,
     RulePrompt,
@@ -408,17 +451,18 @@ pub(crate) fn classify_registered_operation(name: &str) -> EffectClass {
             | RegisteredEffect::SandboxedIsolatedLoopbackReadOnlyExec
             | RegisteredEffect::SandboxedManagedConnectReadOnlyExec,
         ) => EffectClass::ExternalOrUnclassified,
-        Some(RegisteredEffect::ExecCommand) => EffectClass::SandboxedProcess,
+        Some(RegisteredEffect::ExecCommand) => EffectClass::ProcessExecution,
         None => EffectClass::ExternalOrUnclassified,
     }
 }
 
 /// Decide whether the trusted host can dispatch an action under the selected mode.
+#[cfg(test)]
 pub(crate) fn decide(mode: PermissionMode, effect: EffectClass) -> PermissionDecision {
     match effect {
         EffectClass::Workspace
         | EffectClass::WorkspaceMutation
-        | EffectClass::SandboxedProcess
+        | EffectClass::ProcessExecution
         | EffectClass::TaskControl => PermissionDecision::Allow,
         EffectClass::FixedOfflineProcess if mode == PermissionMode::RiskBased => {
             PermissionDecision::Allow
@@ -518,18 +562,48 @@ mod tests {
         assert_eq!(policy.network, NetworkPolicy::Enabled);
         assert_eq!(policy.resources, ProcessResourcePolicy::ReferenceDefaults);
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
+            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
             PermissionDecision::Allow,
             "the task session still requires its separate trusted confirmation"
         );
         assert_eq!(
             super::decide_with_execution_policy(
                 TaskExecutionPolicy::danger_full_access(ApprovalPolicy::UnlessTrusted),
-                EffectClass::SandboxedProcess
+                EffectClass::ProcessExecution
             ),
             PermissionDecision::Ask,
             "untrusted approval continues to prompt under full access"
         );
+    }
+
+    #[test]
+    fn danger_full_access_matches_codex_unrestricted_process_approval_rules() {
+        let granular_all = ApprovalPolicy::Granular(GranularApprovalPolicy {
+            sandbox_approval: true,
+            rules: true,
+            skill_approval: true,
+            request_permissions: true,
+            mcp_elicitations: true,
+        });
+        let cases = [
+            (ApprovalPolicy::UnlessTrusted, PermissionDecision::Ask),
+            (ApprovalPolicy::OnRequest, PermissionDecision::Allow),
+            (granular_all, PermissionDecision::Allow),
+            (
+                ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
+                PermissionDecision::Allow,
+            ),
+            (ApprovalPolicy::Never, PermissionDecision::Allow),
+        ];
+
+        for (approval, expected) in cases {
+            let policy = TaskExecutionPolicy::danger_full_access(approval);
+            assert_eq!(
+                super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
+                expected,
+                "the approval policy remains independent of the unrestricted sandbox mode"
+            );
+        }
     }
 
     #[test]
@@ -541,7 +615,7 @@ mod tests {
         };
 
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
+            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
             PermissionDecision::Allow
         );
         assert_eq!(
@@ -571,7 +645,7 @@ mod tests {
                 "contained writes are decided by the workspace sandbox"
             );
             assert_eq!(
-                super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
+                super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
                 if approval == ApprovalPolicy::Never {
                     PermissionDecision::Allow
                 } else {
@@ -585,7 +659,7 @@ mod tests {
             ..sandbox
         };
         assert_eq!(
-            super::decide_with_execution_policy(untrusted, EffectClass::SandboxedProcess),
+            super::decide_with_execution_policy(untrusted, EffectClass::ProcessExecution),
             PermissionDecision::Ask
         );
         assert_eq!(
@@ -599,7 +673,7 @@ mod tests {
                     approval: ApprovalPolicy::Granular(GranularApprovalPolicy::default()),
                     ..sandbox
                 },
-                EffectClass::SandboxedProcess
+                EffectClass::ProcessExecution
             ),
             PermissionDecision::Deny,
             "granular mode rejects sandbox approval when that category is disabled"
@@ -826,7 +900,7 @@ mod tests {
             PermissionDecision::Allow
         );
         assert_eq!(
-            super::decide_with_execution_policy(policy, EffectClass::SandboxedProcess),
+            super::decide_with_execution_policy(policy, EffectClass::ProcessExecution),
             PermissionDecision::Allow
         );
         assert_eq!(
@@ -864,7 +938,7 @@ mod tests {
     fn exec_command_uses_the_single_registered_process_effect() {
         assert_eq!(
             classify_registered_operation("exec_command"),
-            EffectClass::SandboxedProcess,
+            EffectClass::ProcessExecution,
             "exec_command uses the common approval and selected sandbox policy"
         );
     }
@@ -889,7 +963,7 @@ mod tests {
         );
         assert_eq!(
             classify_registered_operation("exec_command"),
-            EffectClass::SandboxedProcess
+            EffectClass::ProcessExecution
         );
     }
 

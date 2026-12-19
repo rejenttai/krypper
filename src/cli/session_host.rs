@@ -362,7 +362,18 @@ pub enum TuiApprovalMode {
     Untrusted,
     OnRequest,
     Granular,
+    GranularCategories(TuiGranularApprovals),
     Never,
+}
+
+/// Independent Codex granular-approval switches exposed to native frontends.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TuiGranularApprovals {
+    pub sandbox_approval: bool,
+    pub rules: bool,
+    pub skill_approval: bool,
+    pub request_permissions: bool,
+    pub mcp_elicitations: bool,
 }
 
 impl TuiApprovalMode {
@@ -370,22 +381,53 @@ impl TuiApprovalMode {
         match self {
             Self::Untrusted => "Untrusted",
             Self::OnRequest => "On request",
-            Self::Granular => "Granular",
+            Self::Granular | Self::GranularCategories(_) => "Granular",
             Self::Never => "Never",
         }
     }
 
-    pub const fn as_str(self) -> &'static str {
+    /// Canonical value accepted by the shared Runtime's `--approval-policy` option.
+    pub fn setting_value(self) -> String {
+        use crate::tools::permission_policy::{ApprovalPolicy, GranularApprovalPolicy};
+
+        let policy = match self {
+            Self::Untrusted => ApprovalPolicy::UnlessTrusted,
+            Self::OnRequest => ApprovalPolicy::OnRequest,
+            Self::Granular => ApprovalPolicy::ALL[2],
+            Self::GranularCategories(settings) => {
+                ApprovalPolicy::Granular(GranularApprovalPolicy {
+                    sandbox_approval: settings.sandbox_approval,
+                    rules: settings.rules,
+                    skill_approval: settings.skill_approval,
+                    request_permissions: settings.request_permissions,
+                    mcp_elicitations: settings.mcp_elicitations,
+                })
+            }
+            Self::Never => ApprovalPolicy::Never,
+        };
+        policy.setting_value()
+    }
+
+    const fn allows_sandbox_approval(self) -> bool {
         match self {
-            Self::Untrusted => "untrusted",
-            Self::OnRequest => "on-request",
-            Self::Granular => "granular",
-            Self::Never => "never",
+            Self::GranularCategories(settings) => settings.sandbox_approval,
+            Self::Granular | Self::Untrusted | Self::OnRequest => true,
+            Self::Never => false,
         }
     }
 
     const fn needs_approval_channel(self) -> bool {
-        !matches!(self, Self::Never)
+        match self {
+            Self::Never => false,
+            Self::GranularCategories(settings) => {
+                settings.sandbox_approval
+                    || settings.rules
+                    || settings.skill_approval
+                    || settings.request_permissions
+                    || settings.mcp_elicitations
+            }
+            Self::Untrusted | Self::OnRequest | Self::Granular => true,
+        }
     }
 }
 
@@ -843,13 +885,14 @@ fn run_tui_access_message_events_internal(
     let approval = match (access.effective_approval(), approval) {
         (TuiApprovalMode::Never, _) => None,
         (TuiApprovalMode::OnRequest, approval) => approval,
-        (TuiApprovalMode::Untrusted | TuiApprovalMode::Granular, Some(approval)) => Some(approval),
-        (TuiApprovalMode::Untrusted | TuiApprovalMode::Granular, None) => {
+        (mode, Some(approval)) if mode.allows_sandbox_approval() => Some(approval),
+        (mode, None) if mode.allows_sandbox_approval() => {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "the selected approval policy requires approval-channel support",
             ));
         }
+        _ => None,
     };
     run_session_message_turn_with_mode(
         workspace,
@@ -1289,9 +1332,10 @@ fn session_turn_arguments_with_policy(
             (SandboxMode::DangerFullAccess, NetworkPolicy::Enabled)
         }
     };
+    let approval = approval_mode.setting_value();
     [
         "--approval-policy",
-        approval_mode.as_str(),
+        &approval,
         "--sandbox-mode",
         sandbox.as_str(),
         "--network-policy",
@@ -1636,6 +1680,41 @@ mod tests {
     }
 
     #[test]
+    fn tui_granular_categories_round_trip_without_collapsing_to_all_enabled() {
+        let approval = TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+            sandbox_approval: false,
+            rules: true,
+            skill_approval: false,
+            request_permissions: true,
+            mcp_elicitations: false,
+        });
+        assert!(TuiWorkModeState::default()
+            .select_build_approval(approval, false)
+            .is_err());
+        assert_eq!(
+            approval.setting_value(),
+            "granular:request_permissions,rules"
+        );
+
+        let route = crate::frontend::session_model::SessionModelRoute {
+            provider: "ollama".to_owned(),
+            model: "fixture-model".to_owned(),
+            connection_binding: None,
+        };
+        let args = session_turn_arguments_with_policy(
+            &route,
+            "Fixture goal",
+            approval,
+            TuiSandboxScope::Workspace,
+        );
+        let index = args
+            .iter()
+            .position(|argument| argument == "--approval-policy")
+            .unwrap();
+        assert_eq!(args[index + 1], "granular:request_permissions,rules");
+    }
+
+    #[test]
     fn independent_sandbox_and_approval_combine_without_widening_read_only() {
         let mut state = TuiWorkModeState::default();
         assert_eq!(state.build_sandbox(), TuiSandboxScope::Workspace);
@@ -1683,6 +1762,13 @@ mod tests {
             TuiApprovalMode::Untrusted,
             TuiApprovalMode::OnRequest,
             TuiApprovalMode::Granular,
+            TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: false,
+                request_permissions: true,
+                mcp_elicitations: false,
+            }),
             TuiApprovalMode::Never,
         ] {
             state.select_build_sandbox(TuiSandboxScope::Workspace);
@@ -1936,6 +2022,13 @@ mod tests {
             TuiApprovalMode::Untrusted,
             TuiApprovalMode::OnRequest,
             TuiApprovalMode::Granular,
+            TuiApprovalMode::GranularCategories(TuiGranularApprovals {
+                sandbox_approval: false,
+                rules: true,
+                skill_approval: false,
+                request_permissions: true,
+                mcp_elicitations: false,
+            }),
             TuiApprovalMode::Never,
         ];
         let sandbox_scopes = [
@@ -1951,7 +2044,7 @@ mod tests {
                     let index = args.iter().position(|arg| arg == flag).expect("flag");
                     args[index + 1].to_str().expect("UTF-8 value")
                 };
-                assert_eq!(value_after("--approval-policy"), approval.as_str());
+                assert_eq!(value_after("--approval-policy"), approval.setting_value());
                 assert_eq!(
                     value_after("--sandbox-mode"),
                     match scope {

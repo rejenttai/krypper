@@ -1,5 +1,6 @@
 {
   "allow_cross_provider_data_transfer": false,
+  "approval_policy": "on-request",
   "catalog": {
     "origin": "embedded",
     "provenance": [
@@ -28,7 +29,6 @@
     "settings_file": "<dynamic>",
     "settings_file_must_be_outside_task_workspace": true
   },
-  "permission_mode": "ask",
   "provider": "openai",
   "provider_profile_count": 0,
   "provider_profiles": [],

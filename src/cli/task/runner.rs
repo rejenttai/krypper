@@ -49,6 +49,7 @@ where
         super::super::model_selection::ConfiguredModelSelectionError,
     >,
 {
+    let pinned_frontend = host.pinned_session.is_some();
     // Pinned host wrappers supply their own known arguments and literal goals.
     // In particular, a goal of "--help" is model data there.
     if host.pinned_session.is_none()
@@ -268,10 +269,7 @@ where
                 ..
             },
         max_actions,
-        permission_mode,
         execution_policy,
-        has_explicit_execution_policy,
-        has_explicit_approval_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -504,93 +502,61 @@ where
         }
     }
     let reader = BufReader::new(input);
-    let mut offline_permission_prompter =
-        OfflinePermissionPrompter::new(offline_process_configuration.is_some());
-    let mut offline_permission_prompt = |_, _, action: &WorkspaceAction| {
-        offline_permission_prompter.confirm(action).map_err(|_| ())
+    let mut permission_prompter = OfflinePermissionPrompter::new(!pinned_frontend);
+    let mut frontend_permission_prompt = host.workspace_build_prompt;
+    let has_frontend_permission_prompt = frontend_permission_prompt.is_some();
+    let mut action_permission_prompt = |task_id, turn_id, action: &WorkspaceAction| {
+        if let Some(prompt) = frontend_permission_prompt.as_deref_mut() {
+            prompt(task_id, turn_id, action)
+        } else {
+            permission_prompter
+                .confirm(action, execution_policy)
+                .map_err(|_| ())
+        }
     };
     let mut offline_interrupt_registrar: &mut ProcessInterruptRegistrar<'_> = &mut |cancellation| {
         TaskCancellationSignal::register(cancellation)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
-    let mut workspace_build_prompt = host.workspace_build_prompt;
-    let has_workspace_build_prompt = workspace_build_prompt.is_some();
-    let mut workspace_build_approval = |task_id, turn_id, action: &WorkspaceAction| {
-        workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
-    };
     let mut permission_gate = match offline_process_configuration.as_ref() {
-        Some(configuration) if has_explicit_approval_policy => {
-            ActionPermissionGate::with_offline_execution_policy(
-                execution_policy,
-                &configuration.policy,
-                Some(&mut offline_permission_prompt),
-            )
-            .with_process_interrupt_registrar(&mut offline_interrupt_registrar)
-        }
-        Some(configuration) if has_explicit_execution_policy => {
-            ActionPermissionGate::with_offline_policy_preserving_legacy_approval(
-                execution_policy,
-                permission_mode,
-                &configuration.policy,
-                Some(&mut offline_permission_prompt),
-            )
-            .with_process_interrupt_registrar(&mut offline_interrupt_registrar)
-        }
-        Some(configuration) => ActionPermissionGate::with_offline_policy(
-            permission_mode,
+        Some(configuration) => ActionPermissionGate::with_offline_execution_policy(
+            execution_policy,
             &configuration.policy,
-            Some(&mut offline_permission_prompt),
+            Some(&mut action_permission_prompt),
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
-        None if has_explicit_approval_policy => {
-            ActionPermissionGate::with_execution_policy(execution_policy, false, None)
-        }
-        None if has_explicit_execution_policy => {
-            ActionPermissionGate::with_execution_policy_preserving_legacy_approval(
-                execution_policy,
-                permission_mode,
-                false,
-                None,
-            )
-        }
-        None => ActionPermissionGate::new(permission_mode, false, None),
+        None => ActionPermissionGate::with_execution_policy(
+            execution_policy,
+            false,
+            Some(&mut action_permission_prompt),
+        )
+        .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
-            permission_gate.with_auto_workspace_build(
-                has_workspace_build_prompt.then_some(&mut workspace_build_approval),
-            )
-        } else if has_workspace_build_prompt {
-            permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
+            permission_gate.with_auto_workspace_build_shared_prompt()
+        } else if has_frontend_permission_prompt {
+            permission_gate.with_approved_workspace_build_shared_prompt()
         } else {
             permission_gate.with_workspace_reads_only()
         };
     }
     let mut writers = TaskOutput::new(output, error, json);
-    if !has_explicit_execution_policy {
-        writeln!(
-            writers.human(),
-            "Permission mode: {}",
-            permission_mode.display_name()
-        )?;
-    }
-    if has_explicit_execution_policy {
-        writeln!(
-            writers.human(),
-            "Approval policy: {}",
-            execution_policy.approval.as_str()
-        )?;
-        writeln!(
-            writers.human(),
-            "Sandbox mode: {}",
-            execution_policy.sandbox.as_str()
-        )?;
-        writeln!(
-            writers.human(),
-            "Network policy: {}",
-            execution_policy.network.as_str()
-        )?;
-    }
+    writeln!(
+        writers.human(),
+        "Approval policy: {}",
+        execution_policy.approval.setting_value()
+    )?;
+    writeln!(
+        writers.human(),
+        "Sandbox mode: {}",
+        execution_policy.sandbox.as_str()
+    )?;
+    writeln!(
+        writers.human(),
+        "Network policy: {}",
+        execution_policy.network.as_str()
+    )?;
     if full_access_confirmed {
         writeln!(
             writers.human(),
