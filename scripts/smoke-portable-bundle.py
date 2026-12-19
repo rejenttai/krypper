@@ -223,7 +223,7 @@ def rehearse_local_install(archive, expected_digest, work, platform_name, script
 
 def main():
     from portable_zip_verifier import verified_snapshot
-    from opentui_notices import NATIVE_NOTICE_FILES
+    from opentui_notices import NATIVE_NOTICE_FILES, WINDOWS_NATIVE_NOTICE_FILES
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("cli", type=Path)
@@ -261,7 +261,8 @@ def main():
     if args.opentui_notices:
         if sys.platform == "darwin":
             del inputs["notices/crossterm/LICENSE"]
-        inputs.update({name: args.opentui_notices / Path(name).name for name in NATIVE_NOTICE_FILES})
+        native_notices = WINDOWS_NATIVE_NOTICE_FILES if os.name == "nt" else NATIVE_NOTICE_FILES
+        inputs.update({name: args.opentui_notices / Path(name).name for name in native_notices})
 
     revision = checkout_revision()
 

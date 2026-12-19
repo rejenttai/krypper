@@ -63,13 +63,16 @@ jobs:
           echo '### Platform selection: full (macOS CI restored)' >> "$GITHUB_STEP_SUMMARY"
   verify-platforms:
     needs: plan-platforms
-    timeout-minutes: 45
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.plan-platforms.outputs.matrix) }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
@@ -131,7 +134,7 @@ jobs:
           bash scripts/smoke-linux-binary-bundle.sh "$RUNNER_TEMP/opentui-bundle"
       - name: Verify installed OpenTUI Windows x64 MSRV preview and console restoration
         if: runner.os == 'Windows'
-        timeout-minutes: 20
+        timeout-minutes: 50
         run: |
           rustup toolchain install 1.89.0-x86_64-pc-windows-msvc --profile minimal
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -143,7 +146,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke-test the installed OpenTUI ZIP and native PTY on macOS ARM64
         if: runner.os == 'macOS'
-        timeout-minutes: 15
+        timeout-minutes: 50
         run: |
           bundle="$RUNNER_TEMP/opentui-bundle"
           bash scripts/build-opentui-bundle.sh "$bundle" debug

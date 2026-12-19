@@ -119,6 +119,7 @@ RUST_TARGETS = {
     "Windows": "x86_64-pc-windows-msvc",
 }
 FFMPEG_SYMBOL = re.compile(r"\b_?(?:avcodec_|avformat_|av_frame_|av_packet_|avfilter_|sws_|swr_)\w+")
+ZLIB_SYMBOL = re.compile(r"\b_?(?:zlibVersion|deflateInit2?_|inflateInit2?_|deflate|inflate|gzopen)\b")
 FFMPEG_LIBRARY = re.compile(r"\b(?:lib)?(?:avcodec|avformat|avutil|avfilter|avdevice|swscale|swresample)(?:[-.0-9]|\b)", re.I)
 
 
@@ -139,47 +140,7 @@ def check_linkage(path, host, *, symbols=False):
     print(report.strip())
 
 
-def prepare_rust_checkout(root, work, upstream):
-    # Build a disposable copy. Normal Verify/Audit inputs remain unchanged.
-    candidate = work / "rust-checkout"
-    candidate.mkdir()
-    snapshot = work / "product-source.tar"
-    revision = run(["git", "rev-parse", "--verify", "HEAD"], cwd=root, capture=True).strip()
-    if not re.fullmatch(r"[0-9a-f]{40}", revision):
-        raise ValueError("expected a full Product revision")
-    expected = os.environ.get("REJENTT_QUALIFICATION_SHA", revision)
-    if expected != revision:
-        raise ValueError("Product checkout does not match the qualification revision")
-    print(f"Qualifying Product revision {revision}", flush=True)
-    run(["git", "archive", "--format=tar", "-o", snapshot, revision], cwd=root)
-    with tarfile.open(snapshot) as source:
-        source.extractall(candidate, filter="data")
-    templates = root / "scripts" / "opentui-rust-candidate"
-    vendor = candidate / "vendor" / "opentui-no-video-0.9.19"
-    shutil.copytree(templates / "vendor", vendor)
-    for name in ("opentui", "opentui-sys"):
-        original = upstream / "packages" / "rust" / "crates" / name
-        copied = vendor / "crates" / name
-        shutil.copytree(original / "src", copied / "src")
-        shutil.copyfile(original / "LICENSE", copied / "LICENSE")
-    shell = candidate / "examples" / "opentui-shell"
-    manifest = shell / "Cargo.toml"
-    old = 'opentui = "=0.9.18"'
-    new = ('opentui = { package = "rejentt-opentui-no-video", '
-           'path = "../../vendor/opentui-no-video-0.9.19/crates/opentui", version = "=0.9.19" }')
-    contents = manifest.read_text(encoding="utf-8")
-    if contents.count(old) != 1:
-        raise ValueError("baseline OpenTUI dependency changed; regenerate the qualification overlay")
-    manifest.write_text(contents.replace(old, new), encoding="utf-8", newline="\n")
-    shutil.copyfile(templates / "Cargo.lock", shell / "Cargo.lock")
-    return candidate
-
-
-def qualify_rust(root, work, upstream, output, archive_sha, host):
-    root = prepare_rust_checkout(root, work, upstream)
-    from stage_native_candidate import stage_qualified_outputs
-    target = RUST_TARGETS[host]
-    stage, run_manifest = stage_qualified_outputs(output, work, target, verified_archive_sha=archive_sha)
+def verify_rust_sources(root, upstream):
     vendor = root / "vendor" / "opentui-no-video-0.9.19" / "crates"
     for name in ("opentui", "opentui-sys"):
         original = upstream / "packages" / "rust" / "crates" / name
@@ -189,9 +150,10 @@ def qualify_rust(root, work, upstream, output, archive_sha, host):
             raise ValueError(f"{name}: vendored source inventory differs from upstream")
         for rel in source_files | {Path("LICENSE")}:
             verify(copied / rel, digest(original / rel))
-    # The manifest is bound to this run's source-built archive and must not exist
-    # before qualification. Do not reuse it or use an externally supplied archive.
-    pin = vendor / "opentui-sys" / "approved-artifacts.tsv"
+
+
+def qualify_rust(root, work, stage, host):
+    target = RUST_TARGETS[host]
     manifest = root / "examples" / "opentui-shell" / "Cargo.toml"
     target_dir = work / "cargo-target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir),
@@ -199,48 +161,55 @@ def qualify_rust(root, work, upstream, output, archive_sha, host):
     cargo = ["cargo", "+1.89.0"]
     args = ["--locked", "--target", target]
     renderer = [*args, "--manifest-path", manifest, "--features", "runtime-host"]
-    with pin.open("xb") as f:
-        f.write(run_manifest.read_bytes())
-    try:
-        run([*cargo, "test", *renderer], cwd=root, env=env)
-        run([*cargo, "build", *renderer], cwd=root, env=env)
-        run([*cargo, "build", *args, "--no-default-features", "--features",
-             "opentui-launcher", "--bin", "rejentt", "--bin", "rejentt-sandbox-runner"], cwd=root, env=env)
-        built = target_dir / target / "debug"
-        pair = work / "paired"
-        pair.mkdir()
-        ext = ".exe" if host == "Windows" else ""
-        cli, tui = pair / f"rejentt{ext}", pair / f"rejentt-tui{ext}"
-        shutil.copy2(built / f"rejentt{ext}", cli)
-        shutil.copy2(built / f"rejentt-opentui-shell{ext}", tui)
-        if host != "Windows":
-            run(["strip", "-S" if host == "Darwin" else "--strip-debug", tui])
-            if host == "Darwin":
-                run(["codesign", "--force", "--sign", "-", tui])
-                run(["codesign", "--verify", tui])
-        check_linkage(tui, host, symbols=host != "Windows")
-        print(json.dumps({"target": target, "cli_bytes": cli.stat().st_size, "tui_bytes": tui.stat().st_size,
-                          "scope": "stripped debug when supported; private binary pair, not a release bundle"}))
-        run([cli, "--help"], cwd=pair)
-        run([tui, "--help"], cwd=pair)
-        if host == "Windows":
-            run([*cargo, "build", *renderer, "--example", "tui_windows_key_probe"], cwd=root, env=env)
-            run([sys.executable, "-u", root / "scripts/smoke-tui-conpty.py", tui,
-                 "--opentui-preview", "--keyboard-probe",
-                 built / "examples/tui_windows_key_probe.exe"], cwd=pair)
-        else:
-            run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair, timeout=120)
-            env["REJENTT_TEST_PAIRED_CLI"] = str(cli)
-            run([*cargo, "test", *renderer, "--test", "checkpoint", "--", "--ignored"], cwd=root, env=env)
-    finally:
-        pin.unlink()
+    run([*cargo, "test", *renderer], cwd=root, env=env)
+    run([*cargo, "build", *renderer], cwd=root, env=env)
+    run([*cargo, "build", *args, "--no-default-features", "--features",
+         "opentui-launcher", "--bin", "rejentt", "--bin", "rejentt-sandbox-runner"], cwd=root, env=env)
+    built = target_dir / target / "debug"
+    pair = work / "paired"
+    pair.mkdir()
+    ext = ".exe" if host == "Windows" else ""
+    cli, tui = pair / f"rejentt{ext}", pair / f"rejentt-tui{ext}"
+    shutil.copy2(built / f"rejentt{ext}", cli)
+    shutil.copy2(built / f"rejentt-opentui-shell{ext}", tui)
+    if host != "Windows":
+        run(["strip", "-S" if host == "Darwin" else "--strip-debug", tui])
+        if host == "Darwin":
+            run(["codesign", "--force", "--sign", "-", tui])
+            run(["codesign", "--verify", tui])
+    check_linkage(tui, host, symbols=host != "Windows")
+    print(json.dumps({"target": target, "cli_bytes": cli.stat().st_size, "tui_bytes": tui.stat().st_size,
+                      "scope": "stripped debug when supported; private binary pair, not a release bundle"}))
+    run([cli, "--help"], cwd=pair)
+    run([tui, "--help"], cwd=pair)
+    if host == "Windows":
+        run([*cargo, "build", *renderer, "--example", "tui_windows_key_probe"], cwd=root, env=env)
+        run([sys.executable, "-u", root / "scripts/smoke-tui-conpty.py", tui,
+             "--opentui-preview", "--keyboard-probe",
+             built / "examples/tui_windows_key_probe.exe"], cwd=pair)
+    else:
+        run([sys.executable, "-u", root / "scripts/smoke-opentui-entrypoint.py", cli], cwd=pair, timeout=120)
+        env["REJENTT_TEST_PAIRED_CLI"] = str(cli)
+        run([*cargo, "test", *renderer, "--test", "checkpoint", "--", "--ignored"], cwd=root, env=env)
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--rust", action="store_true", help="also build and test the Rust companion in this job")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--rust", action="store_true", help="also build and test the Rust companion in this job")
+    mode.add_argument("--stage-native", type=Path, metavar="STAGE_DIR",
+                      help="build and stage native inputs beneath this disposable directory")
+    mode.add_argument("--inspect-binary", type=Path, metavar="BINARY",
+                      help="check the linked Rejentt companion for forbidden dynamic dependencies")
     options = parser.parse_args()
     host = platform.system()
+    if host == "Windows":
+        llvm = Path(os.environ["ProgramFiles"], "LLVM", "bin")
+        if llvm.is_dir():
+            os.environ["PATH"] = str(llvm) + os.pathsep + os.environ.get("PATH", "")
+    if options.inspect_binary:
+        check_linkage(options.inspect_binary, host, symbols=host != "Windows")
+        return
     arch = {"AMD64": "x86_64", "arm64": "aarch64"}.get(platform.machine(), platform.machine())
     zig_host, target, archive_name, zig_sha = TARGETS[host, arch]
     suffix = ".zip" if host == "Windows" else ".tar.xz"
@@ -295,10 +264,13 @@ def main():
         archive_sha = digest(archive)
         archiver = [zig, "ar"] if host == "Windows" else ["ar"]
         check_members(run([*archiver, "t", archive], capture=True))
-        if options.rust:
+        if options.rust or options.stage_native:
             symbols = ["llvm-nm"] if host == "Windows" else ["nm"]
-            if FFMPEG_SYMBOL.search(run([*symbols, archive], capture=True, label="native archive symbols")):
+            listing = run([*symbols, archive], capture=True, label="native archive symbols")
+            if FFMPEG_SYMBOL.search(listing):
                 raise ValueError("unexpected FFmpeg symbol in the static archive")
+            if ZLIB_SYMBOL.search(listing):
+                raise ValueError("unexpected zlib symbol; native notices must be reassessed")
         probe_c = work / "video-unavailable.c"
         probe_c.write_text(PROBE, encoding="utf-8")
         probe = work / ("video-unavailable.exe" if host == "Windows" else "video-unavailable")
@@ -321,8 +293,20 @@ def main():
             "archive_bytes": archive.stat().st_size, "video_unavailable_probe": "pass",
             "scope": "native probe only; no Rust, PTY, package, or distribution acceptance",
         }, sort_keys=True))
-        if options.rust:
-            qualify_rust(Path(__file__).resolve().parents[1], work, upstream, output, archive_sha, host)
+        if options.rust or options.stage_native:
+            from stage_native_candidate import stage_qualified_outputs
+            root = Path(__file__).resolve().parents[1]
+            verify_rust_sources(root, upstream)
+            stage, _ = stage_qualified_outputs(output, options.stage_native or work,
+                                                RUST_TARGETS[host], verified_archive_sha=archive_sha)
+            if options.rust:
+                qualify_rust(root, work, stage, host)
+            else:
+                # Shipping callers must not build a package without the reviewed
+                # notice set generated from this verified source.
+                from opentui_no_video_notices import extract_notices
+                extract_notices(upstream, stage / "notices", source_commit=SOURCE,
+                                target=RUST_TARGETS[host])
 
 
 

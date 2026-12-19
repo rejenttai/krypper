@@ -880,23 +880,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
-name = "opentui"
-version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54f64688b54eaca5ce49ca98e2ea291037565b422d79078d11de0c6b25d64e49"
-dependencies = [
- "libc",
- "opentui-sys",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "opentui-sys"
-version = "0.9.18"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f2ee6eb9f6c783f5f2a26ca43adebbe99f750b44358dd513bd40fe70bbcd98d"
-
-[[package]]
 name = "ordered-stream"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1076,15 +1059,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "rejentt-opentui-no-video"
+version = "0.9.19"
+dependencies = [
+ "libc",
+ "rejentt-opentui-sys-no-video",
+ "unicode-segmentation",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "rejentt-opentui-shell"
 version = "0.0.0"
 dependencies = [
  "crossterm",
- "opentui",
  "rejentt",
+ "rejentt-opentui-no-video",
  "serde_json",
  "tempfile",
  "time",
+]
+
+[[package]]
+name = "rejentt-opentui-sys-no-video"
+version = "0.9.19"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
@@ -1550,6 +1550,12 @@ name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
+
+[[package]]
+name = "unicode-segmentation"
+version = "1.14.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 
 [[package]]
 name = "untrusted"

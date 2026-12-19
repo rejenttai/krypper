@@ -7,8 +7,12 @@ under the executable name `rejentt-tui`.
 
 ## Build a local bundle
 
-Use the native host and a **new** output directory. The build scripts verify
-the pinned native library archive before linking and retain upstream notices.
+Use the native host and a **new** output directory. The build scripts download and verify the pinned OpenTUI v0.9.19 source and
+Zig bootstrap toolchain, build the native library with `-Dvideo=false`,
+check the generated header and archive before linking, and retain notices.
+A builder needs Rust, Python 3.12 or later, Git, and the platform's standard
+build tools (including LLVM tools and Git Bash on Windows). The installed
+binaries do not need Zig, Python or a compiler.
 These are local builds, not a release.
 
 | Host | Debug build |

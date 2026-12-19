@@ -11,7 +11,16 @@ on:
       - 'scripts/tests/test_stage_native_candidate.py'
       - 'scripts/tests/test_opentui_terminal_supervisor.py'
       - 'scripts/stage_native_candidate.py'
-      - 'scripts/opentui-rust-candidate/**'
+      - 'scripts/opentui_no_video_notices.py'
+      - 'scripts/tests/test_opentui_no_video_notices.py'
+      - 'scripts/build-opentui-*'
+      - 'scripts/smoke-*bundle*'
+      - 'scripts/install-*-local*'
+      - 'scripts/opentui_notices.py'
+      - 'scripts/portable_zip_verifier.py'
+      - 'scripts/verify-local-linux-bundle.py'
+      - 'examples/opentui-shell/**'
+      - 'vendor/opentui-no-video-0.9.19/**'
 
 permissions:
   contents: read
@@ -29,7 +38,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -46,6 +55,7 @@ jobs:
           set -e
           python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
           python -m unittest discover -s scripts/tests -p test_stage_native_candidate.py
+          python -m unittest discover -s scripts/tests -p test_opentui_no_video_notices.py
       - name: Verify Unix PTY restoration controls
         if: runner.os != 'Windows'
         run: python -m unittest discover -s scripts/tests -p test_opentui_terminal_supervisor.py
@@ -57,7 +67,34 @@ jobs:
             if (-not (Test-Path (Join-Path $llvm $tool))) { throw "Missing LLVM host tool: $tool" }
           }
           $llvm | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-      - name: Build, statically link and exercise the no-video Rust candidate
+      - name: Build and exercise the installed Linux/macOS no-video bundle
+        if: runner.os != 'Windows'
         env:
-          REJENTT_QUALIFICATION_SHA: ${{ github.event.pull_request.head.sha }}
-        run: python -u scripts/qualify-opentui-no-video.py --rust
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha }}
+          RUSTUP_TOOLCHAIN: '1.89.0'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse --verify HEAD)" = "$GITHUB_SHA"
+          bundle="$RUNNER_TEMP/opentui-no-video-bundle"
+          bash scripts/build-opentui-bundle.sh "$bundle" debug
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            REJENTT_SMOKE_INSTALL_LOCAL_PREFIX=1 bash scripts/smoke-linux-binary-bundle.sh "$bundle"
+          else
+            python -u scripts/smoke-portable-bundle.py "$bundle/rejentt" "$bundle/rejentt-tui" \
+              --opentui-notices "$bundle/notices/opentui" --native-pty
+          fi
+      - name: Build and exercise the installed Windows no-video preview
+        if: runner.os == 'Windows'
+        env:
+          GITHUB_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ((git rev-parse --verify HEAD) -ne $env:GITHUB_SHA) { throw "Wrong Product revision" }
+          $bundle = Join-Path $env:RUNNER_TEMP 'opentui-no-video-bundle'
+          $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-no-video-target'
+          ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
+          python -u scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" `
+            --opentui-notices "$bundle/notices/opentui" --check-workspace-unavailable `
+            --windows-opentui-preview --windows-keyboard-probe "$probe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

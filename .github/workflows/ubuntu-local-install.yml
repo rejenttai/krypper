@@ -8,6 +8,11 @@ on:
       - .github/workflows/ubuntu-local-install.yml
       - scripts/install-local-linux.sh
       - scripts/build-opentui-bundle.sh
+      - scripts/qualify-opentui-no-video.py
+      - scripts/stage_native_candidate.py
+      - scripts/opentui_no_video_notices.py
+      - scripts/opentui_notices.py
+      - vendor/opentui-no-video-0.9.19/**
       - scripts/smoke-opentui-entrypoint.py
       - examples/opentui-shell/**
       - src/main.rs
@@ -28,12 +33,15 @@ concurrency:
 jobs:
   rehearse-local-install:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable

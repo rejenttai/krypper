@@ -1,12 +1,7 @@
-"""Exact native notices supplied by the pinned OpenTUI package."""
+"""Exact no-video notice files accepted in local packages."""
+
+from opentui_no_video_notices import COMMON, WINDOWS
 
 NATIVE_NOTICE_DIR = "notices/opentui"
-NATIVE_NOTICE_FILES = {
-    f"{NATIVE_NOTICE_DIR}/{name}"
-    for name in (
-        "AUTHORS-LIBWEBP", "FFMPEG-SOURCE.md", "LICENSE", "LICENSE-FFMPEG",
-        "LICENSE-GDTOA", "LICENSE-GHOSTTY", "LICENSE-LCMS2", "LICENSE-LIBWEBP",
-        "LICENSE-LLVM", "LICENSE-MINGW-W64", "LICENSE-STB", "LICENSE-WUFFS",
-        "LICENSE-YOGA", "LICENSE-ZIG", "LICENSE-ZLIB", "PATENTS-LIBWEBP",
-    )
-}
+NATIVE_NOTICE_FILES = {f"{NATIVE_NOTICE_DIR}/{name}" for name in COMMON | {"NOTICE-INVENTORY.json": ""}}
+WINDOWS_NATIVE_NOTICE_FILES = NATIVE_NOTICE_FILES | {f"{NATIVE_NOTICE_DIR}/{name}" for name in WINDOWS}

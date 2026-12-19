@@ -18,19 +18,24 @@ fn main() {
         env::var_os("CARGO_FEATURE_STATIC").is_some(),
         "Rejentt's no-video OpenTUI source package supports only static linkage"
     );
-    let (file, digest) = include_str!("approved-artifacts.tsv")
-        .lines()
-        .filter_map(|row| {
-            let mut fields = row.split('\t');
-            Some((fields.next()?, fields.next()?, fields.next()?))
-        })
-        .find_map(|(arch, file, digest)| (arch == target).then_some((file, digest)))
-        .expect("no independently approved OpenTUI no-video archive for this target");
-    assert!(matches!(file, "libopentui.a" | "opentui-static.lib"));
+    let file = match target.as_str() {
+        "x86_64-unknown-linux-gnu" | "aarch64-apple-darwin" => "libopentui.a",
+        "x86_64-pc-windows-msvc" => "opentui-static.lib",
+        _ => panic!("unsupported native OpenTUI Rust target"),
+    };
     let input = PathBuf::from(
         env::var_os("REJENTT_OPENTUI_NO_VIDEO_DIR")
-            .expect("set REJENTT_OPENTUI_NO_VIDEO_DIR to the approved artifact directory"),
+            .expect("build the pinned native OpenTUI with the Rejentt bundle script first"),
     );
+    let manifest = input.join("job-native-inputs.tsv");
+    println!("cargo:rerun-if-changed={}", manifest.display());
+    let entry = fs::read_to_string(manifest).expect("read same-build OpenTUI input inventory");
+    let prefix = format!("{target}\t{file}\t");
+    let digest = entry
+        .strip_suffix('\n')
+        .and_then(|line| line.strip_prefix(&prefix))
+        .filter(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+        .expect("invalid same-build OpenTUI input inventory");
     let header_path = input.join("opentui.h");
     let archive_path = input.join(file);
     for path in [&header_path, &archive_path] {
