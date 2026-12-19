@@ -35,6 +35,12 @@ name = "foldhash"
 version = "=0.2.0"
 allow = ["Zlib"]
 
+# The isolated OpenTUI qualification example is not shipped with Rejentt.
+[[licenses.exceptions]]
+name = "opentui-sys"
+version = "=0.9.18"
+allow = ["LGPL-2.1-or-later"]
+
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"

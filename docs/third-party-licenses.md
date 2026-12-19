@@ -13,6 +13,18 @@ Rejentt's own source is offered under Apache-2.0; see the root [LICENSE](../LICE
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 
+The isolated [`examples/opentui-shell`](../examples/opentui-shell/Cargo.toml)
+qualification executable has a separately locked and audited dependency graph
+and is not included in the Rejentt package. Its CI check uses OpenTUI 0.9.18's Linux native archive; the
+upstream release publishes that archive with its own license and notice files,
+which CI extracts outside the checkout. Those crates and native notices remain
+under their respective upstream terms. Before distributing this optional
+frontend, inventory its separate locked graph and retain the OpenTUI archive's
+required notices with the artifact. OpenTUI's native library statically links
+an LGPL-2.1-or-later FFmpeg build, so distribution of that frontend requires a
+separate LGPL compliance review; the current qualification workflow only builds
+and tests it and does not publish an executable.
+
 The license decision relies on crate-supplied metadata when available; the check cannot verify that metadata against every license or notice in the package contents. It also does not verify project-code ownership, contributor authorization, every bundled source file's notice, or the notice bundle for a specific distribution. Do not treat a passing check as legal clearance.
 
 Crates.io publication is intentionally disabled in `Cargo.toml` (`publish = false`). There is no automated release workflow because no release artifact or distribution policy has been approved. Revisit release automation after the intended artifacts, signing, and notice bundle are defined and reviewed.

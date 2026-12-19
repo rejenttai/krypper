@@ -10,10 +10,19 @@ _REQUEST_SECONDS = 5
 
 
 class OllamaFixture(HTTPServer):
-    def __init__(self, replies, *, port=0, terminal_usage=None, literal_goal=None):
+    def __init__(
+        self,
+        replies,
+        *,
+        port=0,
+        terminal_usage=None,
+        literal_goal=None,
+        expected_messages=None,
+    ):
         super().__init__(("127.0.0.1", port), _OllamaHandler)
         self.terminal_usage = terminal_usage
         self.literal_goal = literal_goal
+        self.expected_messages = expected_messages or []
         self.timeout = _REQUEST_SECONDS
         self.replies = iter(replies)
         self.request_count = 0
@@ -78,6 +87,20 @@ class _OllamaHandler(BaseHTTPRequestHandler):
                 for item in request.get("messages", ())
             ):
                 raise ValueError("unexpected literal goal")
+            expected = (
+                self.server.expected_messages[self.server.request_count]
+                if self.server.request_count < len(self.server.expected_messages)
+                else ()
+            )
+            messages = request.get("messages", ())
+            if any(
+                not any(
+                    token in (item.get("content") or "")
+                    for item in messages
+                )
+                for token in expected
+            ):
+                raise ValueError("unexpected conversation history")
             stage = "fixture reply count"
             reply = next(self.server.replies)
         except (ValueError, KeyError, TypeError, StopIteration, TimeoutError):

@@ -129,41 +129,52 @@ pub(crate) fn action_from_call(
             })?;
             Ok(WorkspaceAction::OfflineReadOnlyExec { request })
         }
-        "full_access_host_process" => {
+        "exec_command" => {
             let arguments = checked_arguments(
                 arguments,
-                &["executable", "argv", "working_directory"],
-                &["executable", "argv", "working_directory"],
+                &["cmd", "shell", "login", "workdir", "timeout_ms"],
+                &["cmd"],
             )?;
-            let executable = string_argument(arguments, "executable")?.to_owned();
-            let argv = arguments
-                .get("argv")
-                .and_then(Value::as_array)
-                .filter(|argv| argv.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENTS)
-                .ok_or(ModelError::InvalidArguments(
-                    "argv must contain at most 32 strings",
-                ))?;
-            let mut checked_argv = Vec::with_capacity(argv.len());
-            for argument in argv {
-                let argument = argument
-                    .as_str()
-                    .filter(|argument| {
-                        argument.len() <= crate::tools::process::MAX_HOST_EXEC_ARGUMENT_BYTES
-                            && !argument.chars().any(char::is_control)
-                    })
-                    .ok_or(ModelError::InvalidArguments(
-                        "argv items must be bounded strings without control characters",
-                    ))?;
-                checked_argv.push(argument.to_owned());
-            }
-            let working_directory = string_argument(arguments, "working_directory")?.to_owned();
-            let request = crate::tools::process::HostProcessRequest::new(
-                executable,
-                checked_argv,
-                working_directory,
+            let shell = arguments
+                .get("shell")
+                .map(|_| string_argument(arguments, "shell").map(str::to_owned))
+                .transpose()?;
+            let login = arguments
+                .get("login")
+                .map(|value| {
+                    value
+                        .as_bool()
+                        .ok_or(ModelError::InvalidArguments("login must be a boolean"))
+                })
+                .transpose()?;
+            let workdir = arguments
+                .get("workdir")
+                .map(|_| string_argument(arguments, "workdir").map(str::to_owned))
+                .transpose()?;
+            let timeout_ms = arguments
+                .get("timeout_ms")
+                .map(|value| {
+                    value
+                        .as_u64()
+                        .filter(|timeout_ms| {
+                            std::time::Instant::now()
+                                .checked_add(std::time::Duration::from_millis(*timeout_ms))
+                                .is_some()
+                        })
+                        .ok_or(ModelError::InvalidArguments(
+                            "timeout_ms must be a supported non-negative integer",
+                        ))
+                })
+                .transpose()?;
+            let request = crate::tools::process::HostProcessRequest::new_shell(
+                string_argument(arguments, "cmd")?.to_owned(),
+                workdir,
+                shell,
+                login,
             )
-            .map_err(ModelError::InvalidArguments)?;
-            Ok(WorkspaceAction::FullAccessHostProcess { request })
+            .map_err(ModelError::InvalidArguments)?
+            .with_timeout_ms(timeout_ms);
+            Ok(WorkspaceAction::ExecCommand { request })
         }
         "read_file" => {
             let arguments = checked_arguments(arguments, &["path"], &["path"])?;

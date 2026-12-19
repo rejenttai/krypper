@@ -146,8 +146,8 @@ pub enum WorkspaceAction {
     OfflineBoundedWorkspaceExec {
         request: rejentt_sandbox::OfflineBoundedWorkspaceExecRequest,
     },
-    /// Run one exact direct-argv host process for a task confirmed for Full Access.
-    FullAccessHostProcess {
+    /// Run one shell command after the task has been explicitly confirmed for Full Access.
+    ExecCommand {
         request: crate::tools::process::HostProcessRequest,
     },
     /// Read one UTF-8 file under the task's workspace safety policy.
@@ -216,7 +216,7 @@ pub(crate) fn workspace_action_name(action: &WorkspaceAction) -> &'static str {
         }
         WorkspaceAction::OfflineReadOnlyExec { .. } => "offline_read_only_exec",
         WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => "offline_bounded_workspace_exec",
-        WorkspaceAction::FullAccessHostProcess { .. } => "full_access_host_process",
+        WorkspaceAction::ExecCommand { .. } => "exec_command",
         WorkspaceAction::ReadFile { .. } => "read_file",
         WorkspaceAction::ReadRange { .. } => "read_range",
         WorkspaceAction::ListDirectory { .. } => "list_directory",
@@ -728,9 +728,7 @@ pub(crate) fn summarize_observation(observation: &WorkspaceObservation) -> TurnA
                 WorkspaceAction::OfflineBoundedWorkspaceExec { .. } => {
                     TurnActivityAction::OfflineBoundedWorkspaceExec
                 }
-                WorkspaceAction::FullAccessHostProcess { .. } => {
-                    TurnActivityAction::FullAccessHostProcess
-                }
+                WorkspaceAction::ExecCommand { .. } => TurnActivityAction::ExecCommand,
                 WorkspaceAction::ReadFile { .. } => TurnActivityAction::ReadFile,
                 WorkspaceAction::ReadRange { .. } => TurnActivityAction::ReadRange,
                 WorkspaceAction::ListDirectory { .. } => TurnActivityAction::ListDirectory,

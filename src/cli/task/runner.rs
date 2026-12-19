@@ -26,7 +26,7 @@ use crate::agent_loop::WorkspaceAction;
 use crate::brain::{ModelDecisionSource, ModelProvider};
 use crate::harness::execution::{ActionPermissionGate, ProcessInterruptRegistrar};
 use crate::task_lifecycle::TaskState;
-use crate::tools::permission_policy::PermissionMode;
+use crate::tools::permission_policy::SandboxMode;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
 use std::net::SocketAddr;
@@ -49,6 +49,7 @@ where
         super::super::model_selection::ConfiguredModelSelectionError,
     >,
 {
+    let pinned_frontend = host.pinned_session.is_some();
     // Pinned host wrappers supply their own known arguments and literal goals.
     // In particular, a goal of "--help" is model data there.
     if host.pinned_session.is_none()
@@ -92,27 +93,28 @@ where
         None
     };
 
-    let full_access_confirmed = if resolved.permission_mode == PermissionMode::FullAccess {
-        if !cfg!(target_os = "linux") {
+    let full_access_confirmed = if resolved.execution_policy.sandbox
+        == SandboxMode::DangerFullAccess
+    {
+        if !cfg!(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "windows"
+        )) {
             return usage_error(
                 error,
                 Some("task"),
-                "Full Access host execution is currently available only on Linux; no task was started",
+                "danger-full-access host execution is unavailable on this platform; no task was started",
             );
         }
         if host.pinned_session.is_some() {
             if !host.frontend_full_access_confirmed
                 || host.workspace_reads_only
                 || host.auto_workspace_build
-                || host.workspace_build_prompt.is_some()
-                || !matches!(
-                    resolved.arguments.provider,
-                    Some(ProviderSelection::BuiltIn(ModelProvider::Ollama))
-                )
             {
                 return Err(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "Full Access requires a trusted confirmation for the pinned local turn",
+                    "danger-full-access requires a trusted confirmation for the pinned turn",
                 ));
             }
             true
@@ -123,7 +125,7 @@ where
                     return usage_error(
                         error,
                         Some("task"),
-                        "Full Access was not confirmed; no task was started",
+                        "danger-full-access was not confirmed; no task was started",
                     );
                 }
                 Err(cause) => {
@@ -131,7 +133,7 @@ where
                     error,
                     Some("task"),
                     &format!(
-                        "Full Access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
+                        "danger-full-access needs a trusted controlling-terminal confirmation ({cause}); no task was started"
                     ),
                 );
                 }
@@ -267,7 +269,7 @@ where
                 ..
             },
         max_actions,
-        permission_mode,
+        execution_policy,
         offline_process_configuration,
         offline_process_settings_path,
         repository_context,
@@ -373,7 +375,7 @@ where
         }
     }
     session
-        .set_task_permission_mode(task_id, permission_mode, full_access_confirmed)
+        .set_task_execution_policy(task_id, execution_policy, full_access_confirmed)
         .map_err(io::Error::other)?;
     let task_cancellation = session.task_cancellation_flag(task_id);
     if let (Some(bind), Some(flag)) = (host.bind_cancellation, task_cancellation.as_ref()) {
@@ -500,36 +502,41 @@ where
         }
     }
     let reader = BufReader::new(input);
-    let mut offline_permission_prompter =
-        OfflinePermissionPrompter::new(offline_process_configuration.is_some());
-    let mut offline_permission_prompt = |_, _, action: &WorkspaceAction| {
-        offline_permission_prompter.confirm(action).map_err(|_| ())
+    let mut permission_prompter = OfflinePermissionPrompter::new(!pinned_frontend);
+    let mut frontend_permission_prompt = host.workspace_build_prompt;
+    let has_frontend_permission_prompt = frontend_permission_prompt.is_some();
+    let mut action_permission_prompt = |task_id, turn_id, action: &WorkspaceAction| {
+        if let Some(prompt) = frontend_permission_prompt.as_deref_mut() {
+            prompt(task_id, turn_id, action)
+        } else {
+            permission_prompter
+                .confirm(action, execution_policy)
+                .map_err(|_| ())
+        }
     };
     let mut offline_interrupt_registrar: &mut ProcessInterruptRegistrar<'_> = &mut |cancellation| {
         TaskCancellationSignal::register(cancellation)
             .map(|registration| Box::new(registration) as Box<dyn std::any::Any>)
     };
-    let mut workspace_build_prompt = host.workspace_build_prompt;
-    let has_workspace_build_prompt = workspace_build_prompt.is_some();
-    let mut workspace_build_approval = |task_id, turn_id, action: &WorkspaceAction| {
-        workspace_build_prompt.as_deref_mut().ok_or(())?(task_id, turn_id, action)
-    };
     let mut permission_gate = match offline_process_configuration.as_ref() {
-        Some(configuration) => ActionPermissionGate::with_offline_policy(
-            permission_mode,
+        Some(configuration) => ActionPermissionGate::with_offline_execution_policy(
+            execution_policy,
             &configuration.policy,
-            Some(&mut offline_permission_prompt),
+            Some(&mut action_permission_prompt),
         )
         .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
-        None => ActionPermissionGate::new(permission_mode, false, None),
+        None => ActionPermissionGate::with_execution_policy(
+            execution_policy,
+            false,
+            Some(&mut action_permission_prompt),
+        )
+        .with_process_interrupt_registrar(&mut offline_interrupt_registrar),
     };
     if host.workspace_reads_only {
         permission_gate = if host.auto_workspace_build {
-            permission_gate.with_auto_workspace_build(
-                has_workspace_build_prompt.then_some(&mut workspace_build_approval),
-            )
-        } else if has_workspace_build_prompt {
-            permission_gate.with_approved_workspace_build(&mut workspace_build_approval)
+            permission_gate.with_auto_workspace_build_shared_prompt()
+        } else if has_frontend_permission_prompt {
+            permission_gate.with_approved_workspace_build_shared_prompt()
         } else {
             permission_gate.with_workspace_reads_only()
         };
@@ -537,13 +544,23 @@ where
     let mut writers = TaskOutput::new(output, error, json);
     writeln!(
         writers.human(),
-        "Permission mode: {}",
-        permission_mode.display_name()
+        "Approval policy: {}",
+        execution_policy.approval.setting_value()
+    )?;
+    writeln!(
+        writers.human(),
+        "Sandbox mode: {}",
+        execution_policy.sandbox.as_str()
+    )?;
+    writeln!(
+        writers.human(),
+        "Network policy: {}",
+        execution_policy.network.as_str()
     )?;
     if full_access_confirmed {
         writeln!(
             writers.human(),
-            "Full Access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
+            "danger-full-access: confirmed for this task; direct host processes run without Rejentt sandbox, workspace boundary, or egress restriction"
         )?;
     }
     let TaskTurnRun {

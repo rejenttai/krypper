@@ -380,9 +380,11 @@ fn checkpoint_restore_does_not_restore_full_access_confirmation_or_mode() {
     let mut session = TaskSession::new_in_workspace(workspace.0.path()).unwrap();
     let task_id = session.create_task("confirmed task").id();
     session
-        .set_task_permission_mode(
+        .set_task_execution_policy(
             task_id,
-            crate::tools::permission_policy::PermissionMode::FullAccess,
+            crate::tools::permission_policy::TaskExecutionPolicy::danger_full_access(
+                crate::tools::permission_policy::ApprovalPolicy::OnRequest,
+            ),
             true,
         )
         .unwrap();
