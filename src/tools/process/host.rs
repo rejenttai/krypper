@@ -2050,7 +2050,11 @@ mod tests {
 
         let read_only_request = HostProcessRequest::new(
             "/bin/sh".into(),
-            vec!["-c".into(), "printf changed > note.txt".into()],
+            vec![
+                "-c".into(),
+                "printf 'rejentt-read-only-payload-started\\n'; set -e; printf changed > note.txt"
+                    .into(),
+            ],
             workspace.path().display().to_string(),
         )
         .unwrap();
@@ -2064,7 +2068,11 @@ mod tests {
         );
         assert!(
             matches!(read_only.outcome, ProcessOutcome::Exited(code) if code != 0),
-            "read-only fixture requires a confirmed payload exit with a denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+            "read-only fixture requires the started payload to fail on its denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert_eq!(
+            read_only.stdout, "rejentt-read-only-payload-started\n",
+            "a stdout marker must prove the payload ran under the requested profile: {read_only:?}"
         );
         assert!(read_only.cleanup_confirmed, "{read_only:?}");
         assert_eq!(
