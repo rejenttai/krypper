@@ -2448,7 +2448,12 @@ def smoke_chat_model_modal(binary, *, capture_dispatch=False):
                     screen.wait_for(master, SAVED_CHAT_FOOTER, row=23)
                     # The first reply replaced the welcome text. Switch without
                     # submitting again; the footer must still track the selection.
-                    os.write(master, b"/model\r")
+                    # Let the TUI consume the command before sending Enter. A
+                    # combined PTY write can race the input loop after a streamed
+                    # reply and leave the model picker unopened on macOS.
+                    os.write(master, b"/model")
+                    screen.wait_for(master, b"/model", row=22, contains=True)
+                    os.write(master, b"\r")
                     wait_for(master, b"Enter: choose", screen=screen)
                     os.write(master, b"gpt-4.1")
                     screen.wait_for(master, b"> openai / gpt-4.1", row=9, contains=True)
