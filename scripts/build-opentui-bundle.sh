@@ -92,8 +92,12 @@ else
   strip --strip-debug "$out/rejentt" "$out/rejentt-tui" "$out/rejentt-sandbox-runner"
 fi
 if [[ -n "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
+  map_inspector_flags=()
+  if [[ "$platform" == darwin-arm64 ]]; then
+    map_inspector_flags+=(--experimental-darwin-witnesses)
+  fi
   ( set -o noclobber
-    python3 "$root/scripts/opentui_elf_link_evidence.py" --link-map "$map" \
+    python3 "$root/scripts/opentui_elf_link_evidence.py" "${map_inspector_flags[@]}" --link-map "$map" \
       --archive "$REJENTT_OPENTUI_NO_VIDEO_DIR/$archive" --link-cwd "$root/examples/opentui-shell" \
       --binary "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell" --packaged-binary "$out/rejentt-tui" \
       > "$REJENTT_OPENTUI_LINK_EVIDENCE" )

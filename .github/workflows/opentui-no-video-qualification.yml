@@ -8,6 +8,7 @@ on:
       - 'scripts/qualify-opentui-no-video.py'
       - 'scripts/opentui_elf_link_evidence.py'
       - 'scripts/tests/test_opentui_elf_link_evidence.py'
+      - 'scripts/tests/test_opentui_darwin_link_evidence.py'
       - 'scripts/smoke-opentui-entrypoint.py'
       - 'scripts/tests/test_qualify_opentui_no_video.py'
       - 'scripts/tests/test_stage_native_candidate.py'
@@ -61,6 +62,12 @@ jobs:
       - name: Test GNU linker attribution against real objects
         if: runner.os == 'Linux'
         run: python3 -m unittest discover -s scripts/tests -p test_opentui_elf_link_evidence.py
+      - name: Test Darwin linker attribution against real objects
+        if: runner.os == 'macOS'
+        run: |
+          test "$(uname -m)" = arm64
+          for tool in cc c++ ar nm; do command -v "$tool" >/dev/null; done
+          python3 -m unittest discover -s scripts/tests -p test_opentui_darwin_link_evidence.py -v
       - name: Verify Unix PTY restoration controls
         if: runner.os != 'Windows'
         run: python -m unittest discover -s scripts/tests -p test_opentui_terminal_supervisor.py

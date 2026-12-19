@@ -66,3 +66,30 @@ class LinkWitness(unittest.TestCase):
             self.assertEqual(metric["source_member_names"], ["YGNode.cpp.o"])
             self.assertEqual(metric["matching_archive_members"], 1)
             self.assertNotIn(str(root), str(report))
+
+    def test_generated_member_names_are_joined_by_unique_symbol_and_bytes(self):
+        with tempfile.TemporaryDirectory() as work:
+            root = pathlib.Path(work)
+            (root / "webp.c").write_text("int WebPGetInfo(void) { return 42; }\n")
+            (root / "main.c").write_text("extern int WebPGetInfo(void); int main(void) { return WebPGetInfo() != 42; }\n")
+
+            def run(*args):
+                subprocess.run(args, cwd=root, check=True, capture_output=True)
+
+            run("cc", "-c", "webp.c", "-o", "generated-Zig-f68a.o")
+            shutil.copyfile(root / "generated-Zig-f68a.o", root / "generated-Rust-8516.o")
+            run("ar", "rcs", "libopentui.a", "generated-Zig-f68a.o")
+            rlib = "librejentt_opentui_sys_no_video-0123abcd.rlib"
+            run("ar", "rcs", rlib, "generated-Rust-8516.o")
+            run("cc", "-fuse-ld=bfd", "main.c", rlib, "-Wl,-Map,live.map", "-o", "live")
+
+            def witness():
+                return inspect(root / "live.map", root / "libopentui.a", root / "live", link_cwd=root)
+
+            report = witness()
+            self.assertEqual([w["notice"] for w in report["witnesses"]], ["LICENSE-LIBWEBP"])
+            self.assertEqual(report["witnesses"][0]["archive_member"], "generated-name")
+            self.assertNotIn("generated-Zig", str(report))
+            self.assertNotIn("generated-Rust", str(report))
+            run("ar", "rcs", "libopentui.a", "generated-Rust-8516.o")
+            self.assertEqual(witness()["witnesses"], [])
