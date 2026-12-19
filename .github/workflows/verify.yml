@@ -181,6 +181,15 @@ jobs:
       - name: Smoke-test an extracted CLI/TUI ZIP and native PTY on macOS
         if: runner.os == 'macOS'
         run: python3 scripts/smoke-portable-bundle.py target/debug/rejentt target/debug/rejentt-tui --native-pty
+      - name: Verify native macOS Seatbelt filesystem and network boundaries
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        env:
+          REJENTT_REAL_SANDBOX: '1'
+        run: >-
+          cargo test --locked --lib
+          tools::process::host::tests::real_macos_sandboxed_exec_enforces_filesystem_and_network_modes
+          -- --ignored --exact --show-output
       - name: Test Linux sandbox crate
         if: runner.os == 'Linux'
         run: cargo test -p rejentt-sandbox --all-targets --locked

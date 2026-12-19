@@ -29,23 +29,9 @@ const MAX_BPF_INSTRUCTIONS: usize = 4096;
 const MFD_CLOEXEC: libc::c_uint = 0x0001;
 const MFD_ALLOW_SEALING: libc::c_uint = 0x0002;
 
-/// Filesystem authority for one sandboxed general command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LinuxExecFilesystemAccess {
-    /// The task workspace is mounted read-only.
-    ReadOnly,
-    /// The task workspace is writable, with protected paths kept read-only.
-    WorkspaceWrite,
-}
-
-/// Network authority for one sandboxed general command.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum LinuxExecNetworkAccess {
-    /// Create a private network namespace and apply Codex's restricted-network syscall filter.
-    Restricted,
-    /// Retain the host network namespace while keeping the filesystem sandbox active.
-    Enabled,
-}
+/// Compatibility names for the shared filesystem/network policy passed to native backends.
+pub type LinuxExecFilesystemAccess = crate::ExecFilesystemAccess;
+pub type LinuxExecNetworkAccess = crate::ExecNetworkAccess;
 
 /// One fully selected and workspace-pinned general command launch.
 #[doc(hidden)]

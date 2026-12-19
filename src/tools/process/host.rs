@@ -692,8 +692,411 @@ fn workspace_read_only_paths(
     rejentt_sandbox::capture_workspace_protections(&root, cancelled)
 }
 
+/// Execute a general command under the pinned Codex-derived macOS Seatbelt profile.
+///
+/// The workspace capability and final spawn authorization stay owned by Rejentt. A private
+/// status pipe proves that the shell trampoline started under Seatbelt before the payload was
+/// allowed to replace it; a missing marker never falls through to host execution.
+#[cfg(target_os = "macos")]
+pub(crate) fn run_sandboxed_exec_command_observed(
+    request: &HostProcessRequest,
+    workspace: &crate::tools::WorkspaceRoot,
+    policy: crate::tools::permission_policy::TaskExecutionPolicy,
+    cancelled: Arc<AtomicBool>,
+    spawn_gate: SpawnAuthorizationGate,
+    observer: &mut dyn ProcessOutputObserver,
+) -> ProcessResult {
+    use rejentt_sandbox::{ExecFilesystemAccess, ExecNetworkAccess};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::process::CommandExt;
+
+    let empty_sandbox_result = |outcome| {
+        ProcessResult::empty_for_profile(
+            outcome,
+            crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+        )
+    };
+    let setup_failed = |message: String| {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxSetupFailed);
+        result.diagnostic = Some(message);
+        result
+    };
+    if cancelled.load(Ordering::SeqCst) {
+        return empty_sandbox_result(ProcessOutcome::Cancelled);
+    }
+    if !std::path::Path::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE).is_file() {
+        let mut result = empty_sandbox_result(ProcessOutcome::SandboxUnavailable);
+        result.diagnostic = Some(format!(
+            "{} is not available on this macOS host",
+            rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE
+        ));
+        return result;
+    }
+    let filesystem = match policy.sandbox {
+        crate::tools::permission_policy::SandboxMode::ReadOnly => ExecFilesystemAccess::ReadOnly,
+        crate::tools::permission_policy::SandboxMode::WorkspaceWrite => {
+            ExecFilesystemAccess::WorkspaceWrite
+        }
+        crate::tools::permission_policy::SandboxMode::DangerFullAccess => {
+            return empty_sandbox_result(ProcessOutcome::Denied);
+        }
+    };
+    let network = match policy.network {
+        crate::tools::permission_policy::NetworkPolicy::Restricted => ExecNetworkAccess::Restricted,
+        crate::tools::permission_policy::NetworkPolicy::Enabled => ExecNetworkAccess::Enabled,
+    };
+    let workspace_path = match std::fs::canonicalize(workspace.path()) {
+        Ok(path) => path,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let workspace_metadata = match std::fs::metadata(&workspace_path) {
+        Ok(metadata) => metadata,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let workspace_identity = match workspace.identity() {
+        Ok(identity) => identity,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    if workspace_metadata.dev() != workspace_identity.volume
+        || workspace_metadata.ino() != workspace_identity.file
+        || !workspace_metadata.is_dir()
+    {
+        return setup_failed(
+            "the task workspace path no longer names its captured directory".into(),
+        );
+    }
+    let protected_paths = if filesystem == ExecFilesystemAccess::WorkspaceWrite {
+        match capture_macos_workspace_protections(&workspace_path, &cancelled) {
+            Ok(paths) => paths,
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && cancelled.load(Ordering::SeqCst) =>
+            {
+                return empty_sandbox_result(ProcessOutcome::Cancelled);
+            }
+            Err(error) => return setup_failed(error.to_string()),
+        }
+    } else {
+        Vec::new()
+    };
+    let Some(working_directory) = request.working_directory.as_deref() else {
+        return setup_failed("task workspace is unavailable for sandboxed execution".into());
+    };
+    let requested_cwd = if working_directory.is_absolute() {
+        working_directory.to_path_buf()
+    } else {
+        workspace_path.join(working_directory)
+    };
+    let cwd = match std::fs::canonicalize(&requested_cwd) {
+        Ok(path) => path,
+        Err(error) => {
+            let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+            result.diagnostic = Some(error.to_string());
+            return result;
+        }
+    };
+    if !cwd.starts_with(&workspace_path)
+        || !std::fs::metadata(&cwd).is_ok_and(|metadata| metadata.is_dir())
+    {
+        let mut result = empty_sandbox_result(ProcessOutcome::Denied);
+        result.diagnostic = Some("sandboxed cwd is outside the task workspace".into());
+        return result;
+    }
+    let temp_directory = match std::fs::canonicalize(std::env::temp_dir()) {
+        Ok(path) => path,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let inner_command = match request.command() {
+        Ok(command) => command,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let (status_reader, status_writer) = match macos_exec_status_pipe() {
+        Ok(pipe) => pipe,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let status_fd = status_writer.as_raw_fd();
+    let payload = std::iter::once(inner_command.get_program().to_os_string())
+        .chain(inner_command.get_args().map(std::ffi::OsStr::to_os_string));
+    let arguments = match rejentt_sandbox::build_macos_exec_arguments_with_protected_paths(
+        payload,
+        &workspace_path,
+        &temp_directory,
+        filesystem,
+        network,
+        status_fd,
+        &protected_paths,
+    ) {
+        Ok(arguments) => arguments,
+        Err(error) => return setup_failed(error.to_string()),
+    };
+    let mut command = Command::new(rejentt_sandbox::MACOS_SEATBELT_EXECUTABLE);
+    command
+        .args(arguments)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.process_group(0);
+    // Keep the marker pipe private to sandbox-exec and its short-lived shell trampoline. The
+    // shell closes it before `exec`, so payload descendants cannot hold the host reader open.
+    // SAFETY: this pre-exec callback uses only async-signal-safe fcntl on a descriptor owned by
+    // this launch and returns an OS error without touching shared Rust state.
+    unsafe {
+        command.pre_exec(move || {
+            let flags = libc::fcntl(status_fd, libc::F_GETFD);
+            if flags < 0 || libc::fcntl(status_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let started = Instant::now();
+    let run_id = uuid::Uuid::new_v4();
+    let mut result = run_prepared_command(PreparedHostProcess {
+        command,
+        cancelled,
+        spawn_gate,
+        wall_limit: HOST_EXEC_WALL_LIMIT,
+        output_limit: HOST_EXEC_OUTPUT_LIMIT,
+        observer,
+        started,
+        run_id,
+        profile: crate::ProcessExecutionProfile::SandboxedExecCommandV1,
+    });
+    drop(status_writer);
+    let payload_started = match read_macos_exec_status(status_reader) {
+        Ok(started) => started,
+        Err(error) => {
+            if !matches!(
+                result.outcome,
+                ProcessOutcome::Denied
+                    | ProcessOutcome::Cancelled
+                    | ProcessOutcome::SpawnFailed
+                    | ProcessOutcome::OutcomeUnknown
+            ) {
+                result.outcome = ProcessOutcome::SandboxSetupFailed;
+                result.diagnostic = Some(error.to_string());
+            }
+            false
+        }
+    };
+    let mut evidence = rejentt_sandbox::SandboxIsolationEvidence::requested_macos_exec(
+        filesystem == ExecFilesystemAccess::WorkspaceWrite,
+        network == ExecNetworkAccess::Restricted,
+    );
+    if payload_started {
+        evidence.mark_macos_exec_applied();
+    } else if !matches!(
+        result.outcome,
+        ProcessOutcome::Denied
+            | ProcessOutcome::Cancelled
+            | ProcessOutcome::SpawnFailed
+            | ProcessOutcome::OutcomeUnknown
+    ) {
+        result.outcome = ProcessOutcome::SandboxSetupFailed;
+        if result.diagnostic.is_none() {
+            result.diagnostic = Some(format!(
+                "Seatbelt did not start the payload under the requested profile{}",
+                if result.stderr.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", result.stderr.trim())
+                }
+            ));
+        }
+    }
+    result.sandbox_evidence = Some(evidence);
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn macos_exec_status_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+
+    let mut descriptors = [-1; 2];
+    // SAFETY: `descriptors` points to two writable raw fds and pipe initializes both on success.
+    if unsafe { libc::pipe(descriptors.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: successful pipe returned two distinct owned descriptors.
+    let reader = unsafe { std::fs::File::from_raw_fd(descriptors[0]) };
+    // SAFETY: successful pipe returned two distinct owned descriptors.
+    let writer = unsafe { std::fs::File::from_raw_fd(descriptors[1]) };
+    for descriptor in [reader.as_raw_fd(), writer.as_raw_fd()] {
+        // SAFETY: fcntl only reads or updates descriptor flags for an owned live pipe endpoint.
+        let flags = unsafe { libc::fcntl(descriptor, libc::F_GETFD) };
+        if flags < 0
+            // SAFETY: F_SETFD updates only the descriptor flags for this owned endpoint.
+            || unsafe { libc::fcntl(descriptor, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((reader, writer))
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_exec_status(reader: std::fs::File) -> io::Result<bool> {
+    let mut bytes = Vec::new();
+    reader.take(8).read_to_end(&mut bytes)?;
+    Ok(bytes == [1])
+}
+
+#[cfg(target_os = "macos")]
+fn capture_macos_workspace_protections(
+    workspace: &std::path::Path,
+    cancelled: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
+    use std::collections::HashMap;
+    use std::os::unix::fs::MetadataExt;
+
+    const PROTECTED_NAMES: [&str; 4] = [".git", ".agents", ".codex", ".aws"];
+
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Snapshot {
+        dev: u64,
+        ino: u64,
+        mode: u32,
+        nlink: u64,
+        size: u64,
+        mtime: i64,
+        mtime_nsec: i64,
+        ctime: i64,
+        ctime_nsec: i64,
+    }
+    impl Snapshot {
+        fn from(metadata: &std::fs::Metadata) -> Self {
+            Self {
+                dev: metadata.dev(),
+                ino: metadata.ino(),
+                mode: metadata.mode(),
+                nlink: metadata.nlink(),
+                size: metadata.size(),
+                mtime: metadata.mtime(),
+                mtime_nsec: metadata.mtime_nsec(),
+                ctime: metadata.ctime(),
+                ctime_nsec: metadata.ctime_nsec(),
+            }
+        }
+    }
+
+    let root_metadata = std::fs::symlink_metadata(workspace)?;
+    if !root_metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "workspace root changed into a non-directory",
+        ));
+    }
+    let root_snapshot = Snapshot::from(&root_metadata);
+    let mut pending = vec![workspace.to_path_buf()];
+    let mut scanned_directories = Vec::<(PathBuf, Snapshot)>::new();
+    let mut hardlinks = HashMap::<(u64, u64), (u64, Vec<(PathBuf, Snapshot)>)>::new();
+    let mut protected = Vec::<(PathBuf, Snapshot)>::new();
+
+    while let Some(directory) = pending.pop() {
+        if cancelled.load(Ordering::SeqCst) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "workspace protection scan was cancelled",
+            ));
+        }
+        let directory_snapshot = Snapshot::from(&std::fs::symlink_metadata(&directory)?);
+        scanned_directories.push((directory.clone(), directory_snapshot));
+        for entry in std::fs::read_dir(&directory)? {
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "workspace protection scan was cancelled",
+                ));
+            }
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = std::fs::symlink_metadata(&path)?;
+            let snapshot = Snapshot::from(&metadata);
+            if snapshot.dev != root_snapshot.dev {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace protection scan crossed a filesystem boundary",
+                ));
+            }
+            if PROTECTED_NAMES.contains(&entry.file_name().to_str().unwrap_or_default()) {
+                if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "workspace metadata path {} is not a regular file or directory",
+                            path.display()
+                        ),
+                    ));
+                }
+                protected.push((path, snapshot));
+                continue;
+            }
+            if metadata.is_file() && snapshot.nlink > 1 {
+                let group = hardlinks
+                    .entry((snapshot.dev, snapshot.ino))
+                    .or_insert_with(|| (snapshot.nlink, Vec::new()));
+                if group.0 != snapshot.nlink {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "workspace hardlink count changed during protection scan",
+                    ));
+                }
+                group.1.push((path, snapshot));
+            } else if metadata.is_dir() {
+                pending.push(path);
+            }
+        }
+        if Snapshot::from(&std::fs::symlink_metadata(&directory)?) != directory_snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace directory changed during protection scan",
+            ));
+        }
+    }
+
+    for (directory, snapshot) in scanned_directories {
+        if Snapshot::from(&std::fs::symlink_metadata(&directory)?) != snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace directory changed during protection scan",
+            ));
+        }
+    }
+    for (path, snapshot) in &protected {
+        if Snapshot::from(&std::fs::symlink_metadata(path)?) != *snapshot {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "workspace metadata path changed during protection scan",
+            ));
+        }
+    }
+    for ((device, inode), (link_count, aliases)) in hardlinks {
+        for (path, snapshot) in &aliases {
+            let current = Snapshot::from(&std::fs::symlink_metadata(path)?);
+            if current.dev != device
+                || current.ino != inode
+                || current.nlink != link_count
+                || current != *snapshot
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "workspace hardlink group changed during protection scan",
+                ));
+            }
+        }
+        if u128::from(link_count) > aliases.len() as u128 {
+            protected.extend(aliases);
+        }
+    }
+    protected.sort_by(|left, right| left.0.cmp(&right.0));
+    protected.dedup_by(|left, right| left.0 == right.0);
+    Ok(protected.into_iter().map(|(path, _)| path).collect())
+}
+
 /// Unsupported platforms return a typed unavailable result and never invoke the host runner.
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn run_sandboxed_exec_command_observed(
     _request: &HostProcessRequest,
     _workspace: &crate::tools::WorkspaceRoot,
@@ -1591,6 +1994,247 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
         Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn unrestricted_test_gate() -> rejentt_sandbox::SpawnAuthorizationGate {
+        Box::new(|command, spawn| spawn(command).map_err(rejentt_sandbox::SpawnGateError::Spawn))
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires native macOS Seatbelt enforcement; unavailable hosts must fail when explicitly run"]
+    fn real_macos_sandboxed_exec_enforces_filesystem_and_network_modes() {
+        use super::run_sandboxed_exec_command_observed;
+        use crate::test_support::TempDir;
+        use crate::tools::process::discard_process_output;
+        use crate::tools::{capture_workspace_root_at, permission_policy::*};
+        use std::fs;
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            std::env::var("REJENTT_REAL_SANDBOX").as_deref(),
+            Ok("1"),
+            "set REJENTT_REAL_SANDBOX=1 to run the native host fixture"
+        );
+
+        let temporary = TempDir::with_prefix("rejentt-real-macos-exec-");
+        let workspace_path = temporary.join("workspace");
+        fs::create_dir_all(workspace_path.join(".git")).unwrap();
+        fs::write(workspace_path.join("note.txt"), "original").unwrap();
+        fs::write(workspace_path.join(".git/config"), "protected").unwrap();
+        let outside_canary = temporary.join("outside-canary.txt");
+        fs::write(&outside_canary, "outside remains private").unwrap();
+        fs::hard_link(&outside_canary, workspace_path.join("linked-canary.txt")).unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside_canary, workspace_path.join("outside-link")).unwrap();
+        let workspace = capture_workspace_root_at(&workspace_path).unwrap();
+        let allow_spawn = unrestricted_test_gate;
+        let base_policy = TaskExecutionPolicy {
+            approval: ApprovalPolicy::OnRequest,
+            sandbox: SandboxMode::ReadOnly,
+            network: NetworkPolicy::Restricted,
+            resources: ProcessResourcePolicy::ReferenceDefaults,
+        };
+
+        let read_only_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec!["-c".into(), "printf changed > note.txt".into()],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let read_only = run_sandboxed_exec_command_observed(
+            &read_only_request,
+            &workspace,
+            base_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert!(
+            matches!(read_only.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "read-only fixture requires a confirmed payload exit with a denied write; setup failures, unknown outcomes, and skipped execution are not passes: {read_only:?}"
+        );
+        assert!(read_only.cleanup_confirmed, "{read_only:?}");
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "original"
+        );
+        assert!(read_only.sandbox_evidence.as_ref().is_some_and(|evidence| {
+            evidence.backend() == Some(rejentt_sandbox::SandboxBackend::Seatbelt)
+                && evidence
+                    .controls()
+                    .iter()
+                    .all(|record| record.status == rejentt_sandbox::SandboxEvidenceStatus::Applied)
+        }));
+
+        let workspace_write_policy = TaskExecutionPolicy {
+            sandbox: SandboxMode::WorkspaceWrite,
+            ..base_policy
+        };
+        let workspace_write_request = HostProcessRequest::new(
+            "/bin/sh".into(),
+            vec![
+                "-c".into(),
+                "printf changed > note.txt; if printf unprotected > .git/config 2>/dev/null; then exit 13; fi; if printf unprotected > linked-canary.txt 2>/dev/null; then exit 14; fi; if printf unprotected > outside-link 2>/dev/null; then exit 15; fi; test \"$(cat note.txt)\" = changed && test \"$(cat .git/config)\" = protected".into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let workspace_write = run_sandboxed_exec_command_observed(
+            &workspace_write_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            workspace_write.outcome,
+            ProcessOutcome::Exited(0),
+            "{workspace_write:?}"
+        );
+        assert!(workspace_write.cleanup_confirmed, "{workspace_write:?}");
+        assert_eq!(
+            fs::read_to_string(workspace_path.join("note.txt")).unwrap(),
+            "changed"
+        );
+        assert_eq!(
+            fs::read_to_string(workspace_path.join(".git/config")).unwrap(),
+            "protected"
+        );
+        assert_eq!(
+            fs::read_to_string(&outside_canary).unwrap(),
+            "outside remains private"
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let restricted_network_request = HostProcessRequest::new(
+            "/usr/bin/curl".into(),
+            vec![
+                "--max-time".into(),
+                "1".into(),
+                "--silent".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                format!("http://127.0.0.1:{port}/").into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let restricted_network = run_sandboxed_exec_command_observed(
+            &restricted_network_request,
+            &workspace,
+            workspace_write_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert!(
+            matches!(restricted_network.outcome, ProcessOutcome::Exited(code) if code != 0),
+            "restricted-network fixture must reach curl and fail its loopback connection: {restricted_network:?}"
+        );
+        assert!(
+            restricted_network.cleanup_confirmed,
+            "{restricted_network:?}"
+        );
+        assert!(
+            !accept.join().unwrap(),
+            "restricted network reached the host listener"
+        );
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 1024];
+                        let _ = stream.read(&mut request);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                        return true;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => return false,
+                }
+            }
+        });
+        let enabled_network_policy = TaskExecutionPolicy {
+            network: NetworkPolicy::Enabled,
+            ..workspace_write_policy
+        };
+        let enabled_network_request = HostProcessRequest::new(
+            "/usr/bin/curl".into(),
+            vec![
+                "--max-time".into(),
+                "2".into(),
+                "--silent".into(),
+                "--fail".into(),
+                "--output".into(),
+                "/dev/null".into(),
+                "--noproxy".into(),
+                "*".into(),
+                format!("http://127.0.0.1:{port}/").into(),
+            ],
+            workspace.path().display().to_string(),
+        )
+        .unwrap();
+        let enabled_network = run_sandboxed_exec_command_observed(
+            &enabled_network_request,
+            &workspace,
+            enabled_network_policy,
+            Arc::new(AtomicBool::new(false)),
+            allow_spawn(),
+            &mut discard_process_output,
+        );
+        assert_eq!(
+            enabled_network.outcome,
+            ProcessOutcome::Exited(0),
+            "{enabled_network:?}"
+        );
+        assert!(enabled_network.cleanup_confirmed, "{enabled_network:?}");
+        assert!(
+            accept.join().unwrap(),
+            "enabled network could not reach the host listener"
+        );
     }
 
     #[cfg(target_os = "linux")]
