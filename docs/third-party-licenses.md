@@ -13,8 +13,11 @@ The root Cargo workspace builds the renderer-free CLI and App Server.
 The OpenTUI companion has its own manifest and lockfile under
 `examples/opentui-shell`. Its Windows build uses the vendored Crossterm
 keyboard decoder, not a second renderer. Each crate retains its own license.
-The pinned native OpenTUI archive includes separate notices; bundle those
-notices with the binaries.
+The companion uses local source-only OpenTUI 0.9.19 Rust bindings and a
+matching native archive built from the pinned upstream source with
+`-Dvideo=false`. The bundle build collects separate, target-specific native
+notices from those sources and keeps them with the binaries. See the
+[vendor provenance](../vendor/opentui-no-video-0.9.19/README.md).
 
 `deny.toml` defines the automated dependency policy. The CI check examines the locked graph with all features, development dependencies, and the Linux, macOS, and Windows targets listed there. It rejects unknown licenses, dependency sources, advisories, yanked crates, and wildcard requirements. The current policy accepts Apache-2.0, BSD-3-Clause, CDLA-Permissive-2.0, ISC, MIT, Unicode-3.0, and Unlicense terms. Duplicate dependency versions are warnings so compatibility-driven pairs remain visible for review.
 
@@ -75,12 +78,16 @@ cross-compiled build or proof a binary works on the selected target.
 
   inventory cli Cargo.toml --features opentui-launcher
   inventory tui examples/opentui-shell/Cargo.toml --features runtime-host
-  if grep -Eq '^(ratatui|crossterm|opentui) v' "$report/cli.txt"; then
+  if grep -Eq '^(ratatui([_-][^ ]+)?|crossterm([_-][^ ]+)?|opentui(-[^ ]+)?|rejentt-opentui(-[^ ]+)?) v' "$report/cli.txt"; then
     printf '%s\n' 'Unexpected TUI dependency in the renderer-free CLI inventory.' >&2
     exit 1
   fi
-  grep -E '^opentui v' "$report/tui.txt"
-  ! grep -Eq '^ratatui(-[^ ]+)? v' "$report/tui.txt"
+  grep -E '^rejentt-opentui-no-video v' "$report/tui.txt"
+  grep -E '^rejentt-opentui-sys-no-video v' "$report/tui.txt"
+  if grep -Eq '^(ratatui([_-][^ ]+)?|opentui(-[^ ]+)?) v' "$report/tui.txt"; then
+    printf '%s\n' 'Unexpected stock OpenTUI or Ratatui dependency in the TUI inventory.' >&2
+    exit 1
+  fi
 )
 ```
 
