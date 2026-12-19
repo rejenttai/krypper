@@ -65,7 +65,7 @@ Requested requirements are distinct from `SandboxIsolationEvidence`, which remai
 
 ### Current unknowns
 
-The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Exact-head strict Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed in [full-platform run 50442703063](https://github.com/rejenttai/rejentt/actions/runs/50442703063) on head `87ba2adb51643f391449e51968a007654be1cf82`. Those results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
+The general sandboxed `exec_command` backend uses Bubblewrap on Linux and Seatbelt on macOS; Windows returns a typed unavailable result for filesystem/network sandboxing. The macOS launcher starts with an empty environment, a private per-run `HOME` and `TMPDIR`, and no broad shared temporary-directory grant. Strict native Linux Bubblewrap filesystem/network and macOS Seatbelt filesystem/network fixtures passed on implementation head `1aca2f3` in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950). A Linux test in that run also reached public HTTPS only after trusted task confirmation for `danger-full-access`. These results establish only the tested runner behavior, not complete Codex parity or race-free path identity. Bubblewrap feature/version detection, in-payload namespace assertions, PID-reuse protection, an authenticated approval token and cross-process recovery after a supervisor crash are not established by ordinary CI. Process output now has bounded, per-run sequence identifiers through the opt-in TaskSession observer and stream-event adapter described in [`offline-cargo-profile.md`](offline-cargo-profile.md); this does not add process output to durable history or checkpoint state. Windows sandbox behavior remains unverified.
 
 ## C3 direct-argv update
 
@@ -333,9 +333,9 @@ On the local development host, strict Linux fixtures with
 configuration (`Permission denied`) or loopback setup (`RTM_NEWADDR: Operation
 not permitted`). Bubblewrap reported a startup child but no command exit status,
 so those local outcomes were `OutcomeUnknown`, not passes. On exact head
-`87ba2adb51643f391449e51968a007654be1cf82`, the strict filesystem/workspace and
-restricted-network fixtures each executed and passed on the GitHub Ubuntu
-runner in [full-platform run 50442703063](https://github.com/rejenttai/rejentt/actions/runs/50442703063).
+`1aca2f3198fd156e0ad4c363c6147aedebbf36d6`, the strict filesystem/workspace,
+restricted-network, and public-HTTPS-after-confirmation fixtures each executed
+and passed on the GitHub Ubuntu runner in [full-platform run 50445321950](https://github.com/rejenttai/rejentt/actions/runs/50445321950).
 The strict Seatbelt fixture also executed and passed on macOS 15 in that run,
 including actual payload start, filesystem/network assertions, cleanup,
 sibling-temp read denial and parent-environment exclusion. No Host security

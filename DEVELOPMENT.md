@@ -43,8 +43,8 @@ process supervision require a separate reviewed port.
 The Verify workflow currently selects Linux and Windows for ordinary PRs and
 main pushes under the temporary macOS CI pause. macOS support and native
 tests remain intact; a manual Verify run explicitly requesting
-`full_platforms: true` passed the native Seatbelt fixture on exact head
-`87ba2adb51643f391449e51968a007654be1cf82`. Restore the
+`full_platforms: true` passed the native Seatbelt fixture on implementation
+head `1aca2f3198fd156e0ad4c363c6147aedebbf36d6`. Restore the
 full three-platform matrix for PRs and main pushes through the reviewed
 workflow switch described in [CI queue and recovery](CONTRIBUTING.md#ci-queue-and-recovery).
 Selected Linux and macOS jobs run all-target tests and documentation examples. On Windows it compiles all Rust targets, runs the focused TUI tests,
