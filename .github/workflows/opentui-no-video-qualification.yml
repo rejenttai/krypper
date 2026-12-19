@@ -56,6 +56,9 @@ jobs:
           python -m unittest discover -s scripts/tests -p test_qualify_opentui_no_video.py
           python -m unittest discover -s scripts/tests -p test_stage_native_candidate.py
           python -m unittest discover -s scripts/tests -p test_opentui_no_video_notices.py
+      - name: Test GNU linker attribution against real objects
+        if: runner.os == 'Linux'
+        run: python3 -m unittest discover -s scripts/tests -p test_opentui_elf_link_evidence.py
       - name: Verify Unix PTY restoration controls
         if: runner.os != 'Windows'
         run: python -m unittest discover -s scripts/tests -p test_opentui_terminal_supervisor.py
@@ -77,7 +80,9 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse --verify HEAD)" = "$REHEARSAL_SOURCE"
           bundle="$RUNNER_TEMP/opentui-no-video-bundle"
+          export REJENTT_OPENTUI_LINK_EVIDENCE="$RUNNER_TEMP/opentui-link-evidence.json"
           bash scripts/build-opentui-bundle.sh "$bundle" debug
+          cat "$REJENTT_OPENTUI_LINK_EVIDENCE"
           if [[ "$RUNNER_OS" == Linux ]]; then
             GITHUB_SHA="$REHEARSAL_SOURCE" REJENTT_SMOKE_INSTALL_LOCAL_PREFIX=1 bash scripts/smoke-linux-binary-bundle.sh "$bundle"
           else
@@ -92,7 +97,9 @@ jobs:
           if ((git rev-parse --verify HEAD) -ne $env:REHEARSAL_SOURCE) { throw "Wrong Product revision" }
           $bundle = Join-Path $env:RUNNER_TEMP 'opentui-no-video-bundle'
           $env:CARGO_TARGET_DIR = Join-Path $env:RUNNER_TEMP 'opentui-no-video-target'
+          $env:REJENTT_OPENTUI_LINK_EVIDENCE = Join-Path $env:RUNNER_TEMP 'opentui-link-evidence.json'
           ./scripts/build-opentui-windows-bundle.ps1 -OutputDirectory $bundle
+          Get-Content -LiteralPath $env:REJENTT_OPENTUI_LINK_EVIDENCE
           $probe = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/debug/examples/tui_windows_key_probe.exe'
           $env:GITHUB_SHA = $env:REHEARSAL_SOURCE
           python -u scripts/smoke-portable-bundle.py "$bundle/rejentt.exe" "$bundle/rejentt-tui.exe" `

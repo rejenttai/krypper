@@ -49,7 +49,14 @@ try {
         Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host --example tui_windows_key_probe
     }
 
-    Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host @release
+    $evidence = $env:REJENTT_OPENTUI_LINK_EVIDENCE
+    if ($evidence) {
+        if (Test-Path -LiteralPath $evidence) { throw 'Choose a new linkage evidence file.' }
+        $map = Join-Path $stage 'renderer.map'
+        Invoke-Cargo rustc --locked --target $target --manifest-path $shell --features runtime-host @release --bin rejentt-opentui-shell -- -C "link-arg=/MAP:$map"
+    } else {
+        Invoke-Cargo build --locked --target $target --manifest-path $shell --features runtime-host @release
+    }
     Invoke-Cargo build --locked --target $target --manifest-path $cli --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner @release
     $built = Join-Path (Join-Path $env:CARGO_TARGET_DIR $target) $Profile
     & python.exe $qualifier --inspect-binary (Join-Path $built 'rejentt-opentui-shell.exe')
@@ -59,6 +66,14 @@ try {
     Copy-Item -LiteralPath (Join-Path $built 'rejentt-opentui-shell.exe') -Destination (Join-Path $out 'rejentt-tui.exe')
     foreach ($entry in @('rejentt.exe', 'rejentt-sandbox-runner.exe')) {
         Copy-Item -LiteralPath (Join-Path $built $entry) -Destination $out
+    }
+    if ($evidence) {
+        $report = & python.exe (Join-Path $root 'scripts/opentui_elf_link_evidence.py') `
+            --link-map $map --archive (Join-Path $native 'opentui-static.lib') `
+            --link-cwd (Split-Path -Parent $shell) --binary (Join-Path $built 'rejentt-opentui-shell.exe') `
+            --packaged-binary (Join-Path $out 'rejentt-tui.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'OpenTUI linkage evidence generation failed.' }
+        $report | Out-File -LiteralPath $evidence -Encoding utf8 -NoClobber
     }
     Get-ChildItem -LiteralPath (Join-Path $native 'notices') -File | Copy-Item -Destination $notices
 } finally {

@@ -54,12 +54,25 @@ if [[ "$profile" == debug ]]; then
   cargo_profile=dev
   cargo test --locked --manifest-path "$manifest" --features runtime-host
 fi
-cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
+if [[ -z "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
+  cargo build --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile"
+fi
 cargo build --locked --manifest-path "$root/Cargo.toml" \
   --no-default-features --features opentui-launcher --bin rejentt --bin rejentt-sandbox-runner --profile "$cargo_profile"
 if [[ "$profile" == debug ]]; then
   REJENTT_TEST_PAIRED_CLI="$CARGO_TARGET_DIR/debug/rejentt" \
     cargo test --locked --manifest-path "$manifest" --features runtime-host --test checkpoint -- --ignored
+fi
+if [[ -n "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
+  map="$stage/renderer.map"
+  archive=libopentui.a
+  if [[ "$platform" == linux-x64 ]]; then
+    map_argument="-Wl,-Map,$map"
+  else
+    map_argument="-Wl,-map,$map"
+  fi
+  cargo rustc --locked --manifest-path "$manifest" --features runtime-host --profile "$cargo_profile" \
+    --bin rejentt-opentui-shell -- -C "link-arg=$map_argument"
 fi
 python3 "$root/scripts/qualify-opentui-no-video.py" \
   --inspect-binary "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell"
@@ -77,4 +90,11 @@ if [[ "$platform" == darwin-arm64 ]]; then
   done
 else
   strip --strip-debug "$out/rejentt" "$out/rejentt-tui" "$out/rejentt-sandbox-runner"
+fi
+if [[ -n "${REJENTT_OPENTUI_LINK_EVIDENCE:-}" ]]; then
+  ( set -o noclobber
+    python3 "$root/scripts/opentui_elf_link_evidence.py" --link-map "$map" \
+      --archive "$REJENTT_OPENTUI_NO_VIDEO_DIR/$archive" --link-cwd "$root/examples/opentui-shell" \
+      --binary "$CARGO_TARGET_DIR/$profile/rejentt-opentui-shell" --packaged-binary "$out/rejentt-tui" \
+      > "$REJENTT_OPENTUI_LINK_EVIDENCE" )
 fi
