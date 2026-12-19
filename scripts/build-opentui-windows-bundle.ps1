@@ -75,7 +75,7 @@ try {
         $report = & python.exe (Join-Path $root 'scripts/opentui_elf_link_evidence.py') `
             --link-map $map --archive (Join-Path $native 'opentui-static.lib') `
             --link-cwd (Split-Path -Parent $shell) --binary (Join-Path $built 'rejentt-opentui-shell.exe') `
-            --packaged-binary (Join-Path $out 'rejentt-tui.exe')
+            --packaged-binary (Join-Path $out 'rejentt-tui.exe') --windows-target-dir $env:CARGO_TARGET_DIR
         if ($LASTEXITCODE -ne 0) { throw 'OpenTUI linkage evidence generation failed.' }
         $report | Out-File -LiteralPath $evidence -Encoding utf8 -NoClobber
     }

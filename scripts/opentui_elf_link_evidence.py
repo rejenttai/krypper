@@ -268,6 +268,7 @@ if __name__ == "__main__":
     for argument in ("link-map", "archive", "binary", "link-cwd"):
         parser.add_argument("--" + argument, type=Path, required=True)
     parser.add_argument("--packaged-binary", type=Path, required=True)
+    parser.add_argument("--windows-target-dir", type=Path)
     parser.add_argument("--experimental-darwin-witnesses", action="store_true")
     args = parser.parse_args()
     host = platform.system()
@@ -298,4 +299,25 @@ if __name__ == "__main__":
     else:
         raise ValueError("unqualified native evidence host")
     bind_packaged_binary(report, args.binary, args.packaged_binary, host)
+    if host == "Windows":
+        from opentui_msvc_link_evidence import msvc_public_diagnostics, verified_member
+
+        def verified(owner, symbol):
+            if args.windows_target_dir is None:
+                return None
+            return verified_member(owner, symbol, native_archive=args.archive,
+                                   target_dir=args.windows_target_dir, archive_sha256=report["archive_sha256"])
+
+        diagnostics = msvc_public_diagnostics(args.link_map.read_text(encoding="utf-8", errors="replace"),
+                                             args.packaged_binary, archive_sha256=report["archive_sha256"],
+                                             trusted_path=verified)
+        report["msvc_public_diagnostics"] = diagnostics
+        for symbol, record in diagnostics.items():
+            if "member_sha256" in record:
+                notice, _, source = WITNESSES[symbol]
+                report["witnesses"].append({"notice": notice, "defined_text_symbol": symbol,
+                                            "member_sha256": record["member_sha256"],
+                                            "upstream": "packages/native/" + source})
+        if report["witnesses"]:
+            report["scope"] = "positive witnesses only; absent evidence does not mean absent linkage"
     print(json.dumps(report, indent=2, sort_keys=True))
