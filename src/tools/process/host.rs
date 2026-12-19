@@ -16,6 +16,7 @@ use rejentt_sandbox::{ProcessOutputDelivery, ProcessOutputStream};
 use rejentt_sandbox::{ProcessOutputObserver, SpawnAuthorizationGate};
 #[cfg(unix)]
 use rejentt_sandbox::{SpawnAction, SpawnGateError};
+#[cfg(target_os = "linux")]
 use std::ffi::OsStr;
 use std::io;
 #[cfg(unix)]
@@ -1398,7 +1399,7 @@ fn host_result(details: HostResultDetails) -> ProcessResult {
     )
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn host_result_for_profile(
     details: HostResultDetails,
     profile: crate::ProcessExecutionProfile,

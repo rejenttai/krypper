@@ -758,9 +758,15 @@ mod tests {
     }
 
     fn decode_general_filter(network_restricted: bool, workspace_write: bool) -> Vec<sock_filter> {
-        compile_general_exec_filter(network_restricted, workspace_write)
-            .expect("compile Codex-derived general execution filter")
-            .chunks_exact(8)
+        let instructions = compile_general_exec_filter(network_restricted, workspace_write)
+            .expect("compile Codex-derived general execution filter");
+        let (instructions, remainder) = instructions.as_chunks::<8>();
+        assert!(
+            remainder.is_empty(),
+            "seccomp bytecode must align to BPF instructions"
+        );
+        instructions
+            .iter()
             .map(|instruction| sock_filter {
                 code: u16::from_ne_bytes([instruction[0], instruction[1]]),
                 jt: instruction[2],
