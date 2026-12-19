@@ -42,8 +42,13 @@ def main():
     def windows_input(name):
         return name == "crossterm" or name.startswith("crossterm_")
 
-    def native(name):
+    no_video_packages = {"rejentt-opentui-no-video", "rejentt-opentui-sys-no-video"}
+
+    def stock_native(name):
         return name == "opentui" or name.startswith("opentui-")
+
+    def native(name):
+        return stock_native(name) or name in no_video_packages
 
     for features in ((), ("--all-features",)):
         cli = packages("Cargo.toml", "rejentt", *features)
@@ -52,11 +57,11 @@ def main():
 
     shell = packages("examples/opentui-shell/Cargo.toml", "rejentt-opentui-shell",
                      "--features", "runtime-host")
-    if "opentui" not in shell or any(removed_graph(n) for n in shell):
-        raise SystemExit("The TUI companion must use OpenTUI without Ratatui")
+    if not no_video_packages <= shell or any(removed_graph(n) or stock_native(n) for n in shell):
+        raise SystemExit("The TUI companion must use only the local no-video OpenTUI graph, without Ratatui")
     if (os.name == "nt") != ("crossterm" in shell):
         raise SystemExit("Only the Windows companion may link the Crossterm keyboard decoder")
-    print("CLI is renderer-free; companion uses OpenTUI and only Windows uses the input decoder.")
+    print("CLI is renderer-free; companion uses local no-video OpenTUI and only Windows uses the input decoder.")
 
 
 if __name__ == "__main__":
