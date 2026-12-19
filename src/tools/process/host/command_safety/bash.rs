@@ -11,8 +11,7 @@ use tree_sitter_bash::LANGUAGE as BASH;
 pub fn try_parse_shell(shell_lc_arg: &str) -> Option<Tree> {
     let lang = BASH.into();
     let mut parser = Parser::new();
-    #[expect(clippy::expect_used)]
-    parser.set_language(&lang).expect("load bash grammar");
+    parser.set_language(&lang).ok()?;
     let old_tree: Option<&Tree> = None;
     parser.parse(shell_lc_arg, old_tree)
 }
